@@ -462,7 +462,7 @@ async function executeOwner(row) {
         profile.bindSealedInvocation(row.profile,row.requestHandle,witness,{args,invocation});if(row.enrollment.live)profile.assertSealedIntent(row.profile);else profile.assertLaunchAdmission(row.profile);
         row.sealed={schema_version:1,dispatch_id:row.dispatch,tool:'Agent',arguments:structuredClone(args),invocation_sha256:sha(binding.invocation_sha256),binding};
         writeImmutable(row,'sealed',path.join(row.directory,'sealed-invocation.json'),json(row.sealed));
-        row.originalInvocation=invocation;writeReference(row);
+        row.originalInvocation=invocation;writeReference(row);if(row.enrollment.live)publishOwnerLocator(row);
         emitOriginalPrepared(row,{kind:'prepared',reference_file:row.referenceFile,reference:reference(row),arguments_file:path.join(row.directory,'sealed-invocation.json'),...(row.enrollment.live?{status:'pending-host',arguments:issueAgentWire(row,args),control_commands:liveControlCommands(row)}:{})});
         // The callback acknowledges an actual retained invocation. Its subscription
         // emits the captured result only after candidate equality and all known joins.
@@ -805,6 +805,39 @@ function currentLiveHost(row){const fresh=liveBootstrap(contextFacts(row.context
 function liveKeyDirectory(attempt){return path.join(fs.realpathSync.native(os.tmpdir()),'forge-native463-auth-'+id(attempt));}
 function liveKey(row){const dir=liveKeyDirectory(row.attempt),file=path.join(dir,'ingress.key');livePair([{action:'acl',file:dir,directory:true},{action:'acl',file}]);const bytes=read(file,32);if(bytes.length!==32||hash(bytes)!==row.keySha)fail('native-host-key-changed');return copyBuffer(bytes);}
 function createLiveKey(row){const dir=liveKeyDirectory(row.attempt);if(rootList(contextFacts(row.context)).some(p=>inside(p,dir))||fs.existsSync(dir))fail('native-host-key-location');fs.mkdirSync(dir,{mode:0o700});liveOS({action:'protect',file:dir});liveACL(dir,true);const key=Buffer.alloc(32);crypto.randomFillSync(key);try{fs.writeFileSync(path.join(dir,'ingress.key'),key,{flag:'wx',mode:0o600});row.keySha=hash(key);liveKey(row).fill(0);}finally{key.fill(0);}}
+// Immutable routing DATA, never a capability or a cached attempt/claim.
+function ownerLocatorFile(sessionId){
+ if(typeof sessionId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(sessionId))fail('native-host-owner-locator-session');
+ const options=typeof process.env.CLAUDE_CONFIG_DIR==='string'&&process.env.CLAUDE_CONFIG_DIR.trim()?{claudeHome:process.env.CLAUDE_CONFIG_DIR}:{};
+ return path.join(api('home').resolveRuntimeHome('claude',options),'session-env','forge-native-owner-'+hash(Buffer.from(sessionId)),'owner.json');
+}
+function publishOwnerLocator(row){
+ currentChannel(row);liveWindow(row);const facts=contextFacts(row.context),sessionId=row.enrollment.observation.host_session;
+ if(!row.enrollment.live||facts.actor.hostRuntime!=='claude'||facts.actor.sessionId!==sessionId||!row.sealed||!row.originalInvocation)fail('native-host-owner-locator-producer');
+ const owner=physical(facts.owner,true),file=ownerLocatorFile(sessionId),directory=path.dirname(file),parent=physical(path.dirname(directory),true);
+ if(rootList(facts).some(root=>inside(root,directory)))fail('native-host-owner-locator-location');
+ const parentIdentity=fs.statSync(parent);if(!fs.existsSync(directory)){fs.mkdirSync(directory,{mode:0o700});physical(directory,true);liveOS({action:'protect',file:directory});}
+ physical(directory,true);liveACL(directory,true);const identity=fs.statSync(directory),bytes=json({schema_version:1,kind:'native-host-owner-locator-v1',host_runtime:'claude',session_id:sessionId,owner});if(bytes.length>8192)fail('native-host-owner-locator-bound');
+ if(fs.existsSync(file)){liveACL(file);if(!read(file,8192).equals(bytes))fail('native-host-owner-locator-conflict');}
+ else{let fd;try{fd=fs.openSync(file,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|(fs.constants.O_NOFOLLOW||0),0o600);fs.writeFileSync(fd,bytes);}finally{if(fd!==undefined)fs.closeSync(fd);}physical(file);liveACL(file);if(!read(file,8192).equals(bytes))fail('native-host-owner-locator-changed');}
+ const after=fs.statSync(physical(directory,true)),parentAfter=fs.statSync(physical(parent,true));if(after.dev!==identity.dev||after.ino!==identity.ino||parentAfter.dev!==parentIdentity.dev||parentAfter.ino!==parentIdentity.ino)fail('native-host-owner-locator-changed');currentChannel(row);liveWindow(row);return true;
+}
+function routeOwnerLocator(ancestor,routing){
+ closed(routing,['cwd','session_id'],'native-host-owner-locator-routing');if(typeof routing.cwd!=='string'||!path.isAbsolute(routing.cwd))fail('native-host-owner-locator-routing');
+ const file=ownerLocatorFile(routing.session_id);try{fs.lstatSync(file);}catch(error){if(error.code==='ENOENT')return{owner:ancestor||null,window_sha256:null,locator:false};throw error;}
+ const directory=physical(path.dirname(file),true);physical(file);livePair([{action:'acl',file:directory,directory:true},{action:'acl',file}]);const value=parse(read(file,8192),8192);
+ closed(value,['schema_version','kind','host_runtime','session_id','owner'],'native-host-owner-locator-schema');if(value.schema_version!==1||value.kind!=='native-host-owner-locator-v1'||value.host_runtime!=='claude'||value.session_id!==routing.session_id)fail('native-host-owner-locator-binding');
+ const owner=physical(value.owner,true);if(!api('workspace').isProject(owner))fail('native-host-owner-locator-project');const observed=api('owner-transport-window').observed(owner),binding=observed?.binding;
+ // Valid routing DATA outlives a Native attempt; without a live window it is
+ // not authority and must not pin an ordinary session to a retired run/claim.
+ if(!binding?.native_host_relay)return{owner:ancestor||null,window_sha256:null,locator:true};
+ const roots=api('code-roots'),run=api('runs').resolveBySessionOwner(owner,{hostRuntime:'claude',sessionId:routing.session_id});
+ if(!run||run.active!==true||run.host_runtime!=='claude'||run.session_id!==routing.session_id||binding.kind!=='unit-execution'||binding.coordination!=='native-host-profile-v1'||binding.task_id!==run.id||binding.host_runtime!=='claude'||binding.host_session_sha256!==roots.digest(routing.session_id))fail('native-host-owner-locator-current');
+ const claim=api('write-claim').readClaim(run);api('write-claim').validateHeldClaim(claim);const contract=roots.validateContract(claim.execution_contract,{owner,revalidate:true}),primary=contract.code_roots.find(root=>root.id===contract.primary_root_id),cwd=physical(routing.cwd,true);
+ if(!primary||physical(run.code_dir,true)!==physical(primary.path,true)||ancestor&&physical(ancestor,true)!==owner||!inside(owner,cwd)&&!contract.code_roots.some(root=>inside(root.path,cwd)))fail('native-host-owner-locator-scope');
+ if(api('owner-transport-window').observed(owner)?.sha256!==observed.sha256)fail('native-host-owner-locator-window-changed');return{owner,window_sha256:observed.sha256,locator:true};
+}
+
 function liveWindow(row){const value=api('owner-transport-window').observed(contextFacts(row.context).owner),b=value?.binding;if(!b||b.dispatch_id!==row.dispatch||b.request_sha256!==nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle))||b.host_session_sha256!==nativeDigest(row.enrollment.observation.host_session)||nativeDigest(b.native_host_relay)!==nativeDigest(liveRelayReference(row)))fail('native-host-live-window-required');return value;}
 function liveRelayReference(row){return{protocol_version:1,kind:'native-host-live-relay',directory:row.directory,endpoint:endpoint(row.directory),attempt_id:row.attempt,dispatch_id:row.dispatch,request_sha256:nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle)),host_session_sha256:nativeDigest(row.enrollment.observation.host_session),profile_id:LIVE_ID};}
 function assertLiveRelayReference(witness,context,request){const enrollment=hostWitnesses.get(witness);if(!enrollment?.live||enrollment.context!==context||!enrollment.liveChannel)fail('native-host-live-channel-required');currentLiveHost(enrollment);const row=enrollment.liveChannel;if(nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle))!==nativeDigest(request))fail('native-host-live-request');return liveRelayReference(row);}
@@ -917,8 +950,9 @@ function serveLiveHook(row,socket,first){
  });
 }
 
-async function relayCurrentHostHook({owner,phase,capture,hookSource}={}){
- const observed=api('owner-transport-window').observed(owner),ref=observed?.binding?.native_host_relay;if(!ref)return{exit_code:0,hook_output:{}};
+async function relayCurrentHostHook({owner,phase,capture,hookSource,routing}={}){
+ let routed=null,routeCapture=null;if(routing!==undefined){if(typeof capture!=='string'||Buffer.byteLength(capture)>2*LIMIT.body)fail('native-host-owner-locator-routing');routeCapture=parse(Buffer.from(capture),2*LIMIT.body);if(routeCapture.cwd!==routing.cwd||routeCapture.session_id!==routing.session_id)fail('native-host-owner-locator-routing');routed=routeOwnerLocator(owner,routing);owner=routed.owner;if(!owner){if(routeCapture.tool_name==='Agent'&&typeof routeCapture.tool_input?.prompt==='string'&&routeCapture.tool_input.prompt.startsWith(AGENT_WIRE_PREFIX))fail('native-host-agent-wire-unbound');return{exit_code:0,hook_output:{}};}}
+ const observed=api('owner-transport-window').observed(owner),ref=observed?.binding?.native_host_relay;if(!ref){if(routeCapture?.tool_name==='Agent'&&typeof routeCapture.tool_input?.prompt==='string'&&routeCapture.tool_input.prompt.startsWith(AGENT_WIRE_PREFIX))fail('native-host-agent-wire-unbound');return{exit_code:0,hook_output:{}};}if(routed?.window_sha256&&routed.window_sha256!==observed.sha256)fail('native-host-owner-locator-window-changed');
  if(typeof capture!=='string'||Buffer.byteLength(capture)>LIMIT.body||!LIVE_PHASES.includes(phase))fail('native-host-live-capture-bound');
  const who=originalHook(phase,hookSource),raw=parse(Buffer.from(capture),LIMIT.body),carrier=originalHookBinding(who,raw);if(raw.session_id!==carrier.sessionId||nativeDigest(raw.session_id)!==ref.host_session_sha256||who.parent.pid!==carrier.pid||who.parent.started!==carrier.started||ref.profile_id!==LIVE_ID||ref.endpoint!==endpoint(physical(ref.directory,true)))fail('native-host-live-hook-binding');
  const projection=phase==='pre'?clientAgentInput(ref,raw,who):null;const keyDir=liveKeyDirectory(ref.attempt_id);livePair([{action:'acl',file:keyDir,directory:true},{action:'acl',file:path.join(keyDir,'ingress.key')}]);const key=copyBuffer(read(path.join(keyDir,'ingress.key'),32));if(key.length!==32)fail('native-host-key-length');

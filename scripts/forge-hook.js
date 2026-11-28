@@ -597,14 +597,13 @@ if (phase === 'native-live') {
       }
       const owner = resolveOwnerDir(data.cwd, data.session_id);
       const wireIntent = data.tool_name === 'Agent' && typeof data.tool_input?.prompt === 'string' && data.tool_input.prompt.startsWith('forge-native-agent-input:v1:');
-      if (!owner) { if (wireIntent) throw Object.assign(new Error('native-host-agent-wire-unbound'), { code: 'native-host-agent-wire-unbound' }); if (!done) { done = true; process.stdout.write('{}\n'); } return; }
+      // Missing owner uses the bounded session locator inside the Bridge.
       const windows = loadCoreModule('forge-owner-transport-window.js');
       if (typeof windows?.observed !== 'function') throw Object.assign(new Error('native-host-hook-window-unavailable'), { code: 'native-host-hook-window-unavailable' });
-      const observed = windows.observed(owner);
-      if (!observed?.binding?.native_host_relay) { if (wireIntent) throw Object.assign(new Error('native-host-agent-wire-unbound'), { code: 'native-host-agent-wire-unbound' }); if (!done) { done = true; process.stdout.write('{}\n'); } return; }
+      // Bridge rechecks the current Native window after DATA-only routing.
       const bridge = loadCoreModule('forge-native-host-bridge.js');
       if (typeof bridge?.relayCurrentHostHook !== 'function') throw Object.assign(new Error('native-host-live-relay-unavailable'), { code: 'native-host-live-relay-unavailable' });
-      const reply = await bridge.relayCurrentHostHook({ owner, phase: livePhase, capture, hookSource: __filename });
+      const reply = await bridge.relayCurrentHostHook({ owner, phase: livePhase, capture, hookSource: __filename, routing: { cwd: data.cwd, session_id: data.session_id } });
       if (!reply || typeof reply !== 'object' || ![0, 2].includes(reply.exit_code)
           || !reply.hook_output || typeof reply.hook_output !== 'object' || Array.isArray(reply.hook_output))
         throw Object.assign(new Error('native-host-live-relay-response'), { code: 'native-host-live-relay-response' });
