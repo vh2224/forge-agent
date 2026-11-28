@@ -287,26 +287,31 @@ function relayObservation(row,messageId,bytes) {
   row.wake?.();return retained;
 }
 function lifecycleAdapter(row) {
-  const profile=api('native-host-profile'),handle='pending-'+row.attempt;
+  const profile=api('native-host-profile'),handle='pending-'+row.attempt;let subscriptionState=null;
   row.pendingHandle=handle;row.toolWorkers=new Set();
   return own({capabilities:own({result:true,remote_events:false,open_tools:true,cancel:false,resume:false,stop_proof:false}),
     acknowledge(value){currentChannel(row);if(value!==handle||!row.sealed)fail('native-host-acknowledgment-foreign');return handle;},
     subscribe(value,emit,{identity}){
-      currentChannel(row);if(value!==handle||typeof emit!=='function')fail('native-host-subscription-foreign');let sequence=0,disposed=false;
-      row.progress=event=>{if(disposed)return;emit({identity,sequence:++sequence,kind:'tool',open:event.open});};
+      currentChannel(row);if(value!==handle||typeof emit!=='function')fail('native-host-subscription-foreign');let sequence=0;const state={identity,disposed:false};
+      row.progress=event=>{if(state.disposed)return;emit({identity,sequence:++sequence,kind:'tool',open:event.open});};
       const unsubscribe=profile.subscribe(row.profile,captured=>queueMicrotask(async()=>{
-        if(disposed)return;
+        if(state.disposed)return;
         try{row.joined=captured;terminalAdmission(row);
           if(typeof row.activity?.observeJoined!=='function'||typeof row.activity?.reconcile!=='function')fail('native-host-activity-join-unavailable');
           await row.activity.observeJoined(row.profile);await row.activity.reconcile();
-          if(disposed)return;terminalAdmission(row);
+          if(state.disposed)return;terminalAdmission(row);
           const parsed=api('worker-result').parseJsonEnvelope(captured.raw.toString('utf8'));
           if(!parsed.ok||parsed.status!==parsed.payload?.status)fail('native-host-capture-contract');
           emit({identity,sequence:++sequence,kind:'terminal',result:parsed.payload});
         }catch(error){row.lastError=safeError(error);row.subscriptionError=error;
           try{checkpoint(row,'failed',{...row.lastError,writer_join:'unknown'});}catch(checkpointError){row.checkpointError=safeError(checkpointError);}}
       }));
-      return()=>{disposed=true;row.progress=null;unsubscribe();};
+      if(typeof unsubscribe!=='function')fail('native-observer-cleanup-required');subscriptionState=state;
+      return()=>{state.disposed=true;row.progress=null;unsubscribe();};
+    },
+    subscriptionReady(value,{identity}={}){
+      currentChannel(row);if(value!==handle||!subscriptionState||subscriptionState.disposed||subscriptionState.identity!==identity||!row.sealed||!row.originalInvocation)fail('native-host-prepared-subscription-required');
+      publishStagedOriginalPrepared(row);
     }});
 }
 function endpoint(directory) {return process.platform==='win32'?'\\\\.\\pipe\\forge-native-'+hash(directory):path.join(directory,'owner.sock');}
@@ -468,7 +473,7 @@ async function executeOwner(row) {
         row.sealed={schema_version:1,dispatch_id:row.dispatch,tool:'Agent',arguments:structuredClone(args),invocation_sha256:sha(binding.invocation_sha256),binding};
         writeImmutable(row,'sealed',path.join(row.directory,'sealed-invocation.json'),json(row.sealed));
         row.originalInvocation=invocation;writeReference(row);if(row.enrollment.live)publishOwnerLocator(row);
-        emitOriginalPrepared(row,{kind:'prepared',reference_file:row.referenceFile,reference:reference(row),arguments_file:path.join(row.directory,'sealed-invocation.json'),...(row.enrollment.live?{status:'pending-host',arguments:issueAgentWire(row,args),control_commands:liveControlCommands(row)}:{})});
+        stageOriginalPrepared(row,{kind:'prepared',reference_file:row.referenceFile,reference:reference(row),arguments_file:path.join(row.directory,'sealed-invocation.json'),...(row.enrollment.live?{status:'pending-host',arguments:issueAgentWire(row,args),control_commands:liveControlCommands(row)}:{})});
         // The callback acknowledges an actual retained invocation. Its subscription
         // emits the captured result only after candidate equality and all known joins.
         return row.pendingHandle;
@@ -1178,6 +1183,14 @@ function assertNativePreSettings(settings,bootstrap){
 }
 
 
+function stageOriginalPrepared(row,payload){
+ const bytes=json(payload);if(bytes.length>LIMIT.body)fail('native-host-initial-prepare-output-bound');if(row.originalPreparedBytes||row.pendingOriginalPrepared)fail('native-host-initial-prepare-output-conflict');
+ row.pendingOriginalPrepared=Object.freeze({bytes:copyBuffer(bytes),sha256:hash(bytes)});
+}
+function publishStagedOriginalPrepared(row){
+ const staged=row.pendingOriginalPrepared;if(!staged||hash(staged.bytes)!==staged.sha256)fail('native-host-initial-prepare-output-changed');const payload=parse(staged.bytes,LIMIT.body);if(!json(payload).equals(staged.bytes))fail('native-host-initial-prepare-output-changed');
+ emitOriginalPrepared(row,payload);row.pendingOriginalPrepared=null;
+}
 function emitOriginalPrepared(row,payload){const bytes=json(payload);if(bytes.length>LIMIT.body)fail('native-host-initial-prepare-output-bound');if(row.originalPreparedBytes)fail('native-host-initial-prepare-output-conflict');row.originalPreparedBytes=copyBuffer(bytes);row.originalPreparedSHA=hash(bytes);checkpoint(row,'awaiting_host',{invocation_sha256:row.sealed.invocation_sha256,prepared_stdout_bytes:bytes.length,prepared_stdout_sha256:row.originalPreparedSHA});tellParent(payload);}
 function validateInitialPreparePost(post,expected,expectedSHA){
  if(!plain(post)||post.hook_event_name!=='PostToolUse'||post.tool_name!=='Bash'||post.agent_id!==undefined)fail('native-host-original-prepare-post-schema');const toolUseId=id(post.tool_use_id),v=post.tool_response;closed(v,['stdout','stderr','interrupted','isImage',...(plain(v)&&Object.hasOwn(v,'noOutputExpected')?['noOutputExpected']:[])],'native-host-original-prepare-post-schema');if(Object.hasOwn(v,'noOutputExpected')&&typeof v.noOutputExpected!=='boolean')fail('native-host-original-prepare-post-schema');

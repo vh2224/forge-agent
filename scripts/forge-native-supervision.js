@@ -235,7 +235,24 @@ async function supervise(options, invoke) {
     state.handle_sha256 = digest(handle); state.phase = 'acknowledged'; save();
     const cleanup = adapter.subscribe(handle, event, { identity });
     if (typeof cleanup !== 'function') { finish(false, 'native-observer-cleanup-required'); return; }
-    if (finished) cleanup(); else dispose = cleanup;
+    if (finished) cleanup(); else {
+      dispose = cleanup;
+      // Administrative publication boundary: observer cleanup is now installed.
+      // This does not report work, Agent admission, join or terminal readiness.
+      const ready = Object.getOwnPropertyDescriptor(adapter, 'subscriptionReady');
+      if (ready) {
+        if (!Object.hasOwn(ready, 'value') || typeof ready.value !== 'function') fail('native-subscription-ready-invalid');
+        tick(); // Preserve clock/deadline/liveness checks before any publication.
+        if (!finished) {
+          const value = ready.value.call(adapter, handle, { identity });
+          if (value !== undefined) {
+            // Reject asynchronous/returned approval without reading a then getter.
+            try { Promise.prototype.then.call(value, () => {}, () => {}); } catch {}
+            fail('native-subscription-ready-sync-required');
+          }
+        }
+      }
+    }
   };
   tick();
   if (!finished) Promise.resolve().then(() => {

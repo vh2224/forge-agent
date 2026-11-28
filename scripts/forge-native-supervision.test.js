@@ -42,6 +42,22 @@ async function run() {
   emit({ identity: opts.identity, sequence: 1, kind: 'work', text: 'working' });
   emit({ identity: opts.identity, sequence: 2, kind: 'terminal', result: { status: 'done' } });
   const done = await ack; assert.equal(done.ok, true); assert.equal(disposed, 1); assert.equal(c2.size(), 0);
+  // Pending observer readiness is administrative; it is not work or an Agent ACK.
+  async function pendingReadyCase(mode) {
+    const cx=clock(),opts=base(cx),events=[];opts.route={...opts.route,workers_timeout:180};let send,disposed=0,readyCalls=0,published=0,getters=0;
+    opts.adapter={capabilities:{result:true,remote_events:false},acknowledge(value){events.push('ack');assert.equal(value,'worker');if(mode==='ack-throws')throw Object.assign(Error('TEST ack'),{code:'test-ack-failed'});cx.jump(40000);return value;},subscribe(handle,callback){events.push('subscribe');assert.equal(handle,'worker');send=callback;cx.jump(mode==='deadline'?181000:35000);if(mode==='invalid-cleanup')return null;if(mode==='subscribe-terminal')callback({identity:opts.identity,sequence:1,kind:'terminal',result:{status:'done'}});return()=>{disposed++;events.push('cleanup');};}};
+    if(mode!=='legacy')opts.adapter.subscriptionReady=function(handle,{identity}){readyCalls++;events.push('ready');assert.equal(handle,'worker');assert.equal(identity,opts.identity);const journal=JSON.parse(fs.readFileSync(opts.journal.file));assert.equal(journal.phase,'acknowledged');assert.equal(journal.first_remote_ms,null);assert.equal(journal.last_remote_ms,null);if(mode==='ready-throws')throw Object.assign(Error('TEST ready'),{code:'test-ready-failed'});if(mode==='async-return')return Promise.resolve();if(mode==='then-getter')return Object.defineProperty({},'then',{get(){getters++;throw Error('TEST getter');}});published++;events.push('prepared');};
+    if(mode==='callback-getter')Object.defineProperty(opts.adapter,'subscriptionReady',{get(){getters++;throw Error('TEST callback getter');}});
+    const pending=api.supervise(opts,async()=>{events.push('invoke-stage');return 'worker';});await cx.advance(0);
+    if(mode==='normal'||mode==='legacy'){assert.equal(published,mode==='normal'?1:0);if(mode==='normal')assert.deepEqual(events,['invoke-stage','ack','subscribe','ready','prepared']);send({identity:opts.identity,sequence:1,kind:'terminal',result:{status:'done'}});}
+    const result=await pending;
+    if(mode==='normal'||mode==='legacy'||mode==='subscribe-terminal')assert.equal(result.ok,true);else assert.equal(result.ok,false);
+    const expected={'ack-throws':'test-ack-failed','invalid-cleanup':'native-observer-cleanup-required',deadline:'native-safety-ceiling','ready-throws':'test-ready-failed','async-return':'native-subscription-ready-sync-required','then-getter':'native-subscription-ready-sync-required','callback-getter':'native-subscription-ready-invalid'}[mode];if(expected)assert.equal(result.reason_code,expected);
+    if(['ack-throws','invalid-cleanup','deadline','subscribe-terminal','callback-getter'].includes(mode))assert.equal(readyCalls,0);
+    assert.equal(disposed,['ack-throws','invalid-cleanup'].includes(mode)?0:1);assert.equal(getters,0);if(mode!=='normal')assert.equal(published,0);assert.equal(cx.size(),0);
+  }
+  for(const mode of ['normal','legacy','ack-throws','invalid-cleanup','deadline','subscribe-terminal','ready-throws','async-return','then-getter','callback-getter'])await pendingReadyCase(mode);
+  console.log('PASS pending subscription-ready: staged before init, publish after cleanup installed, sync-only, failures/deadline clean once, legacy unchanged; TEST clock not Agent/I6');
   const c3 = clock(), o3 = base(c3); let cancelled = 0;
   o3.adapter = { capabilities: { cancel: true }, cancel() { cancelled++; return new Promise(() => {}); } };
   const cancel = api.supervise(o3, () => new Promise(() => {})); await c3.advance(0); await c3.advance(1000);
