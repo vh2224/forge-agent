@@ -458,8 +458,13 @@ async function executeOwner(row) {
     const actualResult=await native.run({request,invocationOptions:options,nativeHostAdmission:row.admission,...requestApi.ownerAdapters(row.context),
       persistDeliveryReceipt:pointer=>persistReceipt(row,pointer),
       invokeNative:async(args,invocation,observer,witness)=>{
-        const binding=native.assertOriginalCallbackWitness(witness,{request});
-        profile.bindSealedInvocation(row.profile,row.requestHandle,witness,{args,invocation});if(row.enrollment.live)profile.assertSealedIntent(row.profile);else profile.assertLaunchAdmission(row.profile);
+        const sealedProfile=profile.bindSealedInvocation(row.profile,row.requestHandle,witness,{args,invocation}),binding=sealedProfile?.original_callback_binding;
+        // Binding DATA comes only from the existing synchronous Profile operation,
+        // which freshly consumes the branded callback witness before returning.
+        closed(binding,['request_sha256','dispatch_id','arguments_sha256','invocation_sha256'],'native-host-original-callback-required');
+        for(const key of ['request_sha256','arguments_sha256','invocation_sha256'])sha(binding[key]);
+        if(binding.dispatch_id!==row.dispatch)fail('native-host-original-callback-required');
+        if(row.enrollment.live)profile.assertSealedIntent(row.profile);else profile.assertLaunchAdmission(row.profile);
         row.sealed={schema_version:1,dispatch_id:row.dispatch,tool:'Agent',arguments:structuredClone(args),invocation_sha256:sha(binding.invocation_sha256),binding};
         writeImmutable(row,'sealed',path.join(row.directory,'sealed-invocation.json'),json(row.sealed));
         row.originalInvocation=invocation;writeReference(row);if(row.enrollment.live)publishOwnerLocator(row);
@@ -839,12 +844,18 @@ function routeOwnerLocator(ancestor,routing){
  const roots=api('code-roots'),run=api('runs').resolveBySessionOwner(owner,{hostRuntime:'claude',sessionId:routing.session_id});
  if(!run||run.active!==true||run.host_runtime!=='claude'||run.session_id!==routing.session_id||binding.kind!=='unit-execution'||binding.coordination!=='native-host-profile-v1'||binding.task_id!==run.id||binding.host_runtime!=='claude'||binding.host_session_sha256!==roots.digest(routing.session_id))fail('native-host-owner-locator-current');
  const claim=api('write-claim').readClaim(run);api('write-claim').validateHeldClaim(claim);const contract=roots.validateContract(claim.execution_contract,{owner,revalidate:true}),primary=contract.code_roots.find(root=>root.id===contract.primary_root_id),cwd=physical(routing.cwd,true);
- if(!primary||physical(run.code_dir,true)!==physical(primary.path,true)||ancestor&&physical(ancestor,true)!==owner||!inside(owner,cwd)&&!contract.code_roots.some(root=>inside(root.path,cwd)))fail('native-host-owner-locator-scope');
+ const primaryPath=primary&&physical(primary.path,true);
+ if(!primaryPath||claim.code_dir!=null&&physical(claim.code_dir,true)!==primaryPath||run.code_dir!=null&&physical(run.code_dir,true)!==primaryPath||ancestor&&physical(ancestor,true)!==owner||!inside(owner,cwd)&&!contract.code_roots.some(root=>inside(root.path,cwd)))fail('native-host-owner-locator-scope');
  if(api('owner-transport-window').observed(owner)?.sha256!==observed.sha256)fail('native-host-owner-locator-window-changed');return{owner,window_sha256:observed.sha256,locator:true};
 }
 
-function liveWindow(row){const value=api('owner-transport-window').observed(contextFacts(row.context).owner),b=value?.binding;if(!b||b.dispatch_id!==row.dispatch||b.request_sha256!==nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle))||b.host_session_sha256!==nativeDigest(row.enrollment.observation.host_session)||nativeDigest(b.native_host_relay)!==nativeDigest(liveRelayReference(row)))fail('native-host-live-window-required');return value;}
-function liveRelayReference(row){return{protocol_version:1,kind:'native-host-live-relay',directory:row.directory,endpoint:endpoint(row.directory),attempt_id:row.attempt,dispatch_id:row.dispatch,request_sha256:nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle)),host_session_sha256:nativeDigest(row.enrollment.observation.host_session),profile_id:LIVE_ID};}
+function liveWindow(row){const facts=contextFacts(row.context),value=api('owner-transport-window').observed(facts.owner),b=value?.binding;
+ if(!b||b.dispatch_id!==row.dispatch)fail('native-host-live-window-required');
+ // One complete current request validation within this synchronous observation.
+ const requestSHA=nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle)),sessionSHA=nativeDigest(row.enrollment.observation.host_session);
+ if(b.request_sha256!==requestSHA||b.host_session_sha256!==sessionSHA||nativeDigest(b.native_host_relay)!==nativeDigest(relayReferenceData(row,requestSHA,sessionSHA)))fail('native-host-live-window-required');return value;}
+function relayReferenceData(row,requestSHA,sessionSHA){return{protocol_version:1,kind:'native-host-live-relay',directory:row.directory,endpoint:endpoint(row.directory),attempt_id:row.attempt,dispatch_id:row.dispatch,request_sha256:requestSHA,host_session_sha256:sessionSHA,profile_id:LIVE_ID};}
+function liveRelayReference(row){return relayReferenceData(row,nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle)),nativeDigest(row.enrollment.observation.host_session));}
 function assertLiveRelayReference(witness,context,request){const enrollment=hostWitnesses.get(witness);if(!enrollment?.live||enrollment.context!==context||!enrollment.liveChannel)fail('native-host-live-channel-required');currentLiveHost(enrollment);const row=enrollment.liveChannel;if(nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle))!==nativeDigest(request))fail('native-host-live-request');return liveRelayReference(row);}
 function liveShellAtom(value){if(typeof value!=='string'||/[\x00-\x1f]/.test(value))fail('native-host-live-command');return "'"+value.replace(/\\/g,'/').replace(/'/g,"'\\''")+"'";}
 function liveControlCommands(row){if(!row.referenceFile)fail('native-host-live-reference-required');const prefix=liveShellAtom(process.execPath)+' '+liveShellAtom(__filename);return Object.fromEntries(['accept','status','replay'].map(command=>[command,prefix+' '+command+' --attempt '+liveShellAtom(row.referenceFile)]));}

@@ -189,7 +189,7 @@ function bindSealedInvocation(handle,requestHandle,witness,call){return withProf
  if(!rebuilt.ok||rootsDigest(rebuilt)!==rootsDigest(invocation))fail('native-host-sealed-arguments-mismatch');
  const sealed={request_sha256:proof.request_sha256,dispatch_id:proof.dispatch_id,arguments_sha256:proof.arguments_sha256,invocation_sha256:proof.invocation_sha256};
  if(row.sealed&&rootsDigest(row.sealed)!==rootsDigest(sealed))fail('native-host-sealed-conflict');
- row.sealed=sealed;row.requestHandle=requestHandle;row.request=request;if(row.state.live)row.liveArgs=structuredClone(args);return describeProfileRow(row);
+ row.sealed=sealed;row.requestHandle=requestHandle;row.request=request;if(row.state.live)row.liveArgs=structuredClone(args);return{...describeProfileRow(row),original_callback_binding:proof};
 });}
 function assertSealedIntent(handle){const row=current(handle);if(!row.sealed)fail('native-host-sealed-invocation-required');requestApi().assertExecutionRequest(row.requestHandle,{context:row.context});return describeProfile(handle);}
 function assertLaunchAdmission(handle){const row=current(handle);assertSealedIntent(handle);if(row.state.live&&!row.executionAdmitted)fail('native-host-original-pretooluse-required');return describeProfile(handle);}
