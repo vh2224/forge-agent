@@ -635,9 +635,9 @@
     },
     "scripts/forge-native-host-bridge.test.js": {
       "before": null,
-      "after": "7ebca714784e13831bb6b139b2760d4157fc5fa31974da3afd34283f4ed654a1",
+      "after": "c4c489160a0a264b11cc5e06b13166b154f38f09389d146d1e6577f1182a1e9e",
       "attributed_before": null,
-      "attributed_after": "7ebca714784e13831bb6b139b2760d4157fc5fa31974da3afd34283f4ed654a1",
+      "attributed_after": "c4c489160a0a264b11cc5e06b13166b154f38f09389d146d1e6577f1182a1e9e",
       "before_gzip_base64": null
     },
     "scripts/forge-native-host-profile.js": {
@@ -8633,7 +8633,7 @@
   },
   "provenance": {
     "logical_after_inventory_excludes_current_own4": true,
-    "physical_after_inventory_sha256": "70fecec1184a6ee228dd0ca3662e8452b4b3a21fe94d8d09ebfeeacf72086173",
+    "physical_after_inventory_sha256": "91c580cb59e0b19ee99809307fe0a7ae586d3aeb3f3620253ebd59f7abd05e73",
     "current_own4_exclusion": {
       "schema_version": 1,
       "files": {
@@ -8642,11 +8642,11 @@
           "bytes": 3577
         },
         "scripts/fixtures/issue-463/distribution-delta.json": {
-          "sha256": "180327bc82bcaa5dfdf100e8d613724744662bf472581a08651560e0f4277bd7",
+          "sha256": "f636a6d772a8d090ca2f4b7534a7e142b76866ed0381fcad414d9b5e8c4fc4ab",
           "bytes": 5109236
         },
         "scripts/fixtures/issue-463/distribution.cjs": {
-          "sha256": "f1cafd99537437c73c5e6234c0cd38934e961b276a064ceccbc5c204d683c02c",
+          "sha256": "5ddcfefe5b6a15242671518e3ef52bf1bbcee35df7e33771d9fb0b2c83cbcb00",
           "bytes": 20163
         },
         "scripts/forge-issue-463-distribution.test.js": {
@@ -8658,8 +8658,8 @@
     "baseline_version": "4.52.5",
     "baseline_pin_sha256": "6b90f5919d91f86a34d63b09cc7eb752380fe7effa13f63d9932408927ee6938",
     "before_inventory_sha256": "69a97ad785244aec822a5ba9406f9e6dfaf08f38aaf4a9edde49160370200516",
-    "after_inventory_sha256": "04cca696903c5b16b341e3257d345db952ba9cbc3dd33e62f4fa6648a71b7c8c",
-    "render_proof_sha256": "62e0f57fc0206c580ad39d08a5982664fac975a2a4a923b10a776b95ef9bb770",
+    "after_inventory_sha256": "342d54ded1214335a386348e06a0a5547e71fdc10b2be15d9dae09a75b4eb01a",
+    "render_proof_sha256": "20c791965dc5132dde1f7aab466272e0a1679e8015b468afdae1ce6b8de81a11",
     "artifact_inventory_sha256": "267c443aa8bae0da2fe10ec37e47ef9988182c145759b7023d80bf40a7a08aad",
     "surface_sha256": "ba7a8fef4f1a6b65350255f98db870d857c3d6c79fa3d3589c5be6cf4a80e349",
     "rendered_changes": 14,
