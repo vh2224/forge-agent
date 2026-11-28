@@ -628,16 +628,16 @@
     },
     "scripts/forge-native-host-bridge.js": {
       "before": null,
-      "after": "997823a9669244421482fd09acff0ef94ccab367434faaf81274ad838668f9bb",
+      "after": "7e6167a35bba333c1845b523464853a2ac80e66b22d12fd90c0a6c4fb54d79af",
       "attributed_before": null,
-      "attributed_after": "997823a9669244421482fd09acff0ef94ccab367434faaf81274ad838668f9bb",
+      "attributed_after": "7e6167a35bba333c1845b523464853a2ac80e66b22d12fd90c0a6c4fb54d79af",
       "before_gzip_base64": null
     },
     "scripts/forge-native-host-bridge.test.js": {
       "before": null,
-      "after": "dd4e03cccea52796db0dd9f69740af776926da1a2689ab1004180e98b0defbcc",
+      "after": "0ec01afdd664cf49e419141f11bc3ee9483438f2abcc44eefcf79f46e5e4c6df",
       "attributed_before": null,
-      "attributed_after": "dd4e03cccea52796db0dd9f69740af776926da1a2689ab1004180e98b0defbcc",
+      "attributed_after": "0ec01afdd664cf49e419141f11bc3ee9483438f2abcc44eefcf79f46e5e4c6df",
       "before_gzip_base64": null
     },
     "scripts/forge-native-host-profile.js": {
@@ -8633,7 +8633,7 @@
   },
   "provenance": {
     "logical_after_inventory_excludes_current_own4": true,
-    "physical_after_inventory_sha256": "bc98ab5f849c85c9a1f081344819657e1b2858a68611caf00ce4b0be627238a6",
+    "physical_after_inventory_sha256": "be713c67b7b1cff6f570b29ddd95e10833e2d90a0ee4382ad0871eabdeeb986c",
     "current_own4_exclusion": {
       "schema_version": 1,
       "files": {
@@ -8642,11 +8642,11 @@
           "bytes": 3577
         },
         "scripts/fixtures/issue-463/distribution-delta.json": {
-          "sha256": "d26e997611fc03169068e272717afa373fa3371670ab3008837ca7adb4c3ebf4",
-          "bytes": 5109244
+          "sha256": "19aef8d14cb1b3e7a8bb9249983a1bb42be5ca846c6c91b9538002e36a5b3a80",
+          "bytes": 5109236
         },
         "scripts/fixtures/issue-463/distribution.cjs": {
-          "sha256": "01c8f56542a397cf073cc7a63f6994438394d173b025d9e45102bb3565ba537c",
+          "sha256": "dabf2b8f02b85fc6c34965948b92d3266e250d5ac08cbd0c51ede067fb0aceb0",
           "bytes": 20163
         },
         "scripts/forge-issue-463-distribution.test.js": {
@@ -8658,8 +8658,8 @@
     "baseline_version": "4.52.5",
     "baseline_pin_sha256": "6b90f5919d91f86a34d63b09cc7eb752380fe7effa13f63d9932408927ee6938",
     "before_inventory_sha256": "69a97ad785244aec822a5ba9406f9e6dfaf08f38aaf4a9edde49160370200516",
-    "after_inventory_sha256": "d66d827055a6248a6b5ae23891a1adb4a162a2488093ac0bb65b5ee34525f56d",
-    "render_proof_sha256": "588e126b275bad9eb1e1feb40ff9987a1ec0fc2722d82633290062a9c1dcec7f",
+    "after_inventory_sha256": "f7618745e33467f42d45a8565d675308ca68ed0ab02ec7edf0a42fe9b95cd7ee",
+    "render_proof_sha256": "7cd6ce58b674a9ef2c665d8af502507e8ce53f9a7d90faced368b253809356b4",
     "artifact_inventory_sha256": "267c443aa8bae0da2fe10ec37e47ef9988182c145759b7023d80bf40a7a08aad",
     "surface_sha256": "ba7a8fef4f1a6b65350255f98db870d857c3d6c79fa3d3589c5be6cf4a80e349",
     "rendered_changes": 14,

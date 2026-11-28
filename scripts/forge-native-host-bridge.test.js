@@ -439,6 +439,13 @@ function assertEmptyChannelProtectionContract(){
    data.liveOS({action:'protect',file:empty});data.liveACL(empty,true);const inherited=path.join(empty,'inherited');put(inherited,'fixture');data.liveACL(inherited);
    for(const target of [empty,populated,file])assert.throws(()=>data.liveOS({action:'protect',file:target}),error=>{assert.equal(error.code,'native-host-os-observation-refused');assert.equal(error.os_diagnostic.action,'protect');assert.equal(error.os_diagnostic.status,2);return true;});
    assert.equal(fs.readFileSync(inherited,'utf8'),'fixture');console.log('PASS actual Windows protect API: empty directory/private inherited leaf; populated directory/file refuse; no protect widening');
+   // A parent launched from PowerShell 7 puts its Core-only Security module first
+   // in PSModulePath; the 5.1 child must still resolve Get-Acl/Set-Acl.
+   const shadow=path.join(root,'pwsh-modules'),shadowEmpty=path.join(root,'real-empty-shadowed'),oldModulePath=process.env.PSModulePath;
+   put(path.join(shadow,'Microsoft.PowerShell.Security','Microsoft.PowerShell.Security.psd1'),"@{ModuleVersion='7.0.0.0';PowerShellVersion='7.0';CompatiblePSEditions=@('Core');GUID='a94c8c7e-9810-47c0-b8af-65089c13a35a';CmdletsToExport=@('Get-Acl','Set-Acl')}\n");fs.mkdirSync(shadowEmpty);
+   try{process.env.PSModulePath=shadow+(oldModulePath?path.delimiter+oldModulePath:'');data.liveOS({action:'protect',file:shadowEmpty});data.liveACL(shadowEmpty,true);}
+   finally{if(oldModulePath===undefined)delete process.env.PSModulePath;else process.env.PSModulePath=oldModulePath;}
+   console.log('PASS actual Windows protect API with a PowerShell 7 PSModulePath parent: system modules pinned');
   }else console.log('SKIP actual Windows ACL probe on non-Windows; strict ordering DATA still checked');
  }finally{assert.equal(fs.readFileSync(path.join(root,'OWNED'),'utf8'),marker);assert.equal(path.dirname(root),fs.realpathSync.native(os.tmpdir()));assert(!fs.lstatSync(root).isSymbolicLink());fs.rmSync(root,{recursive:true,force:true});}
 }

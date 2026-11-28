@@ -668,9 +668,14 @@ try {
  }
 }catch{@{error='native-host-os-observation-refused';exception_type=$_.Exception.GetType().FullName;hresult=$_.Exception.HResult;action=[string]$p.action}|ConvertTo-Json -Compress;exit 2}
 `;
+// Windows PowerShell 5.1 resolves Get-Acl/Set-Acl through PSModulePath. A parent
+// started from PowerShell 7 (pwsh, also the GitHub Actions default shell) leaves
+// the Core-only Microsoft.PowerShell.Security first in that path and 5.1 then
+// fails with CommandNotFoundException. Pin the child to its own system modules.
+function liveOSEnv(){const root=process.env.SystemRoot||'C:\\Windows',env={};for(const [k,v] of Object.entries(process.env))if(k.toLowerCase()!=='psmodulepath')env[k]=v;env.PSModulePath=path.join(root,'System32','WindowsPowerShell','v1.0','Modules');return env;}
 function liveOS(packet){
  if(process.platform!=='win32')fail('native-host-live-os-unsupported');
- let result;try{result=child.spawnSync(path.join(process.env.SystemRoot||'C:\\Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(LIVE_OS_SCRIPT,'utf16le').toString('base64')],{input:JSON.stringify(packet),encoding:'utf8',stdio:['pipe','pipe','pipe'],maxBuffer:16384,timeout:10000,windowsHide:true});}catch(error){throw Object.assign(new Error('native-host-os-observation-refused'),{code:'native-host-os-observation-refused',os_diagnostic:osFailureFacts(packet,{error,stderr:'',status:null,signal:null})});}
+ let result;try{result=child.spawnSync(path.join(process.env.SystemRoot||'C:\\Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(LIVE_OS_SCRIPT,'utf16le').toString('base64')],{input:JSON.stringify(packet),encoding:'utf8',env:liveOSEnv(),stdio:['pipe','pipe','pipe'],maxBuffer:16384,timeout:10000,windowsHide:true});}catch(error){throw Object.assign(new Error('native-host-os-observation-refused'),{code:'native-host-os-observation-refused',os_diagnostic:osFailureFacts(packet,{error,stderr:'',status:null,signal:null})});}
  if(result.error||result.status!==0)throw Object.assign(new Error('native-host-os-observation-refused'),{code:'native-host-os-observation-refused',os_diagnostic:osFailureFacts(packet,result)});return parse(Buffer.from(result.stdout.replace(/^\uFEFF/,'')),16384);
 }
 function liveArgv(command){const out=[];let i=0;while(i<command.length){while(/\s/.test(command[i]||''))i++;if(i===command.length)break;let value='',q=false;while(i<command.length&&(q||!/\s/.test(command[i]))){let n=0;while(command[i]==='\\'){n++;i++;}if(command[i]==='"'){value+='\\'.repeat(n>>1);if(n%2)value+='"';else q=!q;i++;}else{value+='\\'.repeat(n);if(i<command.length)value+=command[i++];}}if(q)fail('native-host-live-argv');out.push(value);}return out;}
