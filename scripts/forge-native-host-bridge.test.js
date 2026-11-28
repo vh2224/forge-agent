@@ -21,6 +21,7 @@ function fixtureSourceError(value){
  const frames=[];for(const row of value.frames){if(!exact(row,['file','line','column'])||!SOURCE_ERROR_FILES.has(row.file)||!Number.isSafeInteger(row.line)||row.line<1||row.line>9999999||!Number.isSafeInteger(row.column)||row.column<1||row.column>999999)return null;frames.push({file:row.file,line:row.line,column:row.column});}
  return{kind:value.kind,error_class:value.error_class,frames};
 }
+function fixtureOSDiagnostic(error){try{return readonlyBridgeData().safeError(error).os_diagnostic||null;}catch{return null;}}
 async function cli(command,args,{expect=0,env=process.env}={}){
   const r=await start(path.join(__dirname,'forge-native-host-bridge.js'),[command,...args],{env}).closed;
   try{assert.equal(r.code,expect,'CLI exit; stderr SHA '+hash(r.stderr));}catch(error){
@@ -93,7 +94,7 @@ async function waitReady(attempt){
 
 // Data-only access to ORIGINAL private normalizers/policy. No channel, profile,
 // witness factory, mock producer or approved handle is exposed or used here.
-function readonlyBridgeData(){const Module=require('node:module'),filename=require.resolve('./forge-native-host-bridge'),raw=fs.readFileSync(filename);assert(raw.length<2*1024*1024);const copy=new Module(filename+'#readonly-data',module);copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));copy._compile(raw.toString('utf8').replace(/^\uFEFF/,'').replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__readonlyData={normalizeReference,liveRuntimeHome,liveHistoricalStatusAllowed,safeError,validateInitialPrepareCommand,assertClosedPrepareShell,assertNativePreSettings,validateInitialPreparePost,parseObservedPrepareBody,canonicalPrepareSessionExports,canonicalPrepareSessionValues,checkedHookCarrier,assertOriginalHookSession,validateObservedPrepareSnapshot,calculatePrepareBudget,assertInitialPrepareTimeout,unverifiedPrechallengeRefusal,macLive,checkLiveMac};\n',filename);assert.equal(hash(fs.readFileSync(filename)),hash(raw));return copy.exports.__readonlyData;}
+function readonlyBridgeData(){const Module=require('node:module'),filename=require.resolve('./forge-native-host-bridge'),raw=fs.readFileSync(filename);assert(raw.length<2*1024*1024);const copy=new Module(filename+'#readonly-data',module);copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));copy._compile(raw.toString('utf8').replace(/^\uFEFF/,'').replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__readonlyData={originalHook,ORIGINAL_HOOK_CARRIER_KEYS,normalizeReference,liveRuntimeHome,liveHistoricalStatusAllowed,safeError,validateInitialPrepareCommand,assertClosedPrepareShell,assertNativePreSettings,validateInitialPreparePost,parseObservedPrepareBody,canonicalPrepareSessionExports,canonicalPrepareSessionValues,checkedHookCarrier,assertOriginalHookSession,validateObservedPrepareSnapshot,calculatePrepareBudget,assertInitialPrepareTimeout,unverifiedPrechallengeRefusal,macLive,checkLiveMac};\n',filename);assert.equal(hash(fs.readFileSync(filename)),hash(raw));return copy.exports.__readonlyData;}
 function assertPrepareBudgetRegressions(data=readonlyBridgeData()){
  const cap=require('./forge-native-host-profile').prepareTimeoutCapMs();assert.equal(cap,1800000);
  assert.equal(data.calculatePrepareBudget(1800000,{}).prepare_timeout_ms,600000);
@@ -345,7 +346,30 @@ async function assertAutoManifestStart(f,observationFile){
  }finally{execution.protectedSnapshot=originalSnapshot;execution.assertProtected=originalAssert;delivery.prepare=originalPrepare;if(cached)require.cache[filename]=cached;else delete require.cache[filename];}
 }
 
+function assertOriginalHookAbsentENVData(){
+ // Exact selected production function; explicit OS/process/binary DATA facades,
+ // no genuine hook enrollment, executable invocation, SDK or provider call.
+ const data=readonlyBridgeData(),vm=require('node:vm'),hook=path.resolve('fixture-hook-home/forge-hook.js'),exe=path.resolve('fixture-claude.exe'),version='2.1.322',self={pid:101,ppid:202,started:'1100',sid:'S-fixture',command_line:'HOOK'},parent={pid:202,ppid:303,started:'2200',sid:'S-fixture',exe,command_line:'HOST'},bootstrap={pid:202,started:'2200',exe,exe_sha256:'a'.repeat(64),exe_version:version,hook,hook_sha256:hash(Buffer.from('hook')),config:path.dirname(hook)},actor={hostRuntime:'claude',sessionId:'fixture-session'},values=data.canonicalPrepareSessionValues(actor,bootstrap),complete=Object.fromEntries(values);
+ assert.deepEqual(data.ORIGINAL_HOOK_CARRIER_KEYS,values.map(([key])=>key));
+ function run(env,{phase='pre',binaryDrift=null,processDrift=null,probeFailure=false}={}){
+  const calls=[],expected=phase==='session-start'?[process.execPath,hook,'session-start']:[process.execPath,hook,'native-live',phase],fakeProcess={execPath:process.execPath,execArgv:[],env,argv:expected,pid:self.pid,ppid:parent.pid};let measures=0;
+  const context={path,process:fakeProcess,require:{main:{filename:hook}},LIVE_PHASES:['pre','post','failure'],ORIGINAL_HOOK_CARRIER_KEYS:data.ORIGINAL_HOOK_CARRIER_KEYS,__filename:require.resolve('./forge-native-host-bridge'),fail:code=>{throw Object.assign(Error(code),{code});},physical:file=>{assert.equal(file,hook);return file;},liveRuntimeHome:()=>path.dirname(hook),livePair:items=>{assert.equal(items.length,2);assert.equal(items[0].pid,self.pid);assert.equal(items[1].pid,parent.pid);return[self,parent];},liveArgv:command=>{assert(['HOOK','HOST'].includes(command));return command==='HOOK'?expected:[exe,'--session-id',actor.sessionId];},binaryMeasure:file=>{assert.equal(file,exe);calls.push('measure');measures++;return{sha256:binaryDrift==='sha'&&measures===2?'b'.repeat(64):bootstrap.exe_sha256,identity:{dev:1,ino:2,size:3,mtimeMs:4,ctimeMs:binaryDrift==='identity'&&measures===2?6:5}};},observeHostVersion:file=>{assert.equal(file,exe);calls.push('version');if(probeFailure)throw Object.assign(Error('native-host-binary-version-unobserved'),{code:'native-host-binary-version-unobserved'});return version;},liveProcess:pid=>{assert.equal(pid,parent.pid);calls.push('process');return{...parent,...(processDrift||{})};},nativeDigest:digest,api:name=>{assert.equal(name,'native-host-profile');return require('./forge-native-host-profile');},hash,read:file=>{assert([hook,require.resolve('./forge-native-host-bridge')].includes(file));return Buffer.from(file===hook?'hook':'bridge');}};
+  const original=vm.runInNewContext('('+data.originalHook.toString()+')',context);try{return{value:original(phase,hook),calls};}catch(error){error.fixture_calls=calls;throw error;}
+ }
+ const absent=run({});assert.equal(absent.value.exe_version,version);assert.deepEqual(absent.calls,['measure','version','measure','process']);assert.equal(data.checkedHookCarrier(actor.sessionId,bootstrap,{}).source_kind,'original-hook-current-os');
+ const full=run(complete);assert.equal(full.value.exe_version,version);assert.deepEqual(full.calls,['measure']);assert.equal(data.checkedHookCarrier(actor.sessionId,bootstrap,complete).source_kind,'sessionstart-env-current-os');
+ assert.deepEqual(run({},{phase:'session-start'}).calls,['measure','version','measure','process']);
+ for(const[key]of values){const partial={...complete};delete partial[key];assert.throws(()=>run(partial),e=>e.code==='native-host-live-hook-binding'&&e.fixture_calls.length===0);assert.throws(()=>run({[key]:complete[key]}),e=>e.code==='native-host-live-hook-binding'&&e.fixture_calls.length===0);assert.throws(()=>data.checkedHookCarrier(actor.sessionId,bootstrap,partial),e=>e.code==='native-host-live-hook-binding');}
+ for(const[key,value]of values)assert.throws(()=>data.checkedHookCarrier(actor.sessionId,bootstrap,{...complete,[key]:value+'foreign'}),e=>e.code==='native-host-live-hook-binding');
+ assert.throws(()=>run({...complete,FORGE_NATIVE_HOST_EXE_VERSION:'invalid'}),e=>e.code==='native-host-live-hook-binding'&&e.fixture_calls.join(',')==='measure');
+ for(const binaryDrift of ['sha','identity'])assert.throws(()=>run({},{binaryDrift}),e=>e.code==='native-host-binary-version-unbound');
+ for(const processDrift of [{pid:203},{started:'2201'},{exe:exe+'changed'},{sid:'S-other'}])assert.throws(()=>run({},{processDrift}),e=>e.code==='native-host-binary-version-unbound');
+ assert.throws(()=>run({},{probeFailure:true}),e=>e.code==='native-host-binary-version-unobserved'&&e.fixture_calls.join(',')==='measure,version');
+ console.log('PASS original hook entire ENV absent observes bound parent version; full strict, partial/changed carrier and OS/binary drift refuse; DATA not genuine enrollment');
+}
+
 async function assertAgentMaterializationData(){
+ assertOriginalHookAbsentENVData();
  // Real selected producer/consumer functions; TEST-only OS/current-row facades
  // are explicit and confer no Native enrollment, HMAC sender or Agent authority.
  const Module=require('module'),filename=require.resolve('./forge-native-host-bridge'),source=fs.readFileSync(filename,'utf8'),copy=new Module(filename+'#agent-input-data',module);
@@ -686,11 +710,11 @@ if(require.main===module){
   const kind=process.argv[2],file=process.argv[3];
   if(kind==='--fixture-worker')fixtureWorker(JSON.parse(fs.readFileSync(file,'utf8')));
   else if(kind==='--manifest-spool-only')assertManifestSpoolBounds().then(()=>main({manifestOnly:true})).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
-  else if(kind==='--channel-acl-failure-only')assertAgentMaterializationData().then(()=>assertChannelACLAndPrimaryFailure()).catch(e=>{console.error(e.code||'channel-acl-fixture-failed');process.exitCode=1;});
+  else if(kind==='--channel-acl-failure-only')assertAgentMaterializationData().then(()=>assertChannelACLAndPrimaryFailure()).catch(e=>{const osDiagnostic=fixtureOSDiagnostic(e);console.error(JSON.stringify({code:typeof e.code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(e.code)?e.code:'channel-acl-fixture-failed',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{})}));process.exitCode=1;});
   else if(kind==='--owner-os-failure-fixture')main({osFailureOnly:true}).catch(e=>{console.error(e.code||'canonical-owner-failure-fixture-failed');process.exitCode=1;});
   else if(kind==='--agent-materialization-data-only')assertAgentMaterializationData().catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
   else if(kind==='--prepare-budget-only')assertPrepareBudgetRegressions();
   else if(kind==='--synchronous-prelude-only')assertSynchronousPreludeWiring().catch(e=>{console.error(e.code||'prelude-data-failed');process.exitCode=1;});
   else if(kind==='--fixture-host')fixtureHost(JSON.parse(fs.readFileSync(file,'utf8'))).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
-  else runBridgeCohort(process.argv.slice(2)).catch(e=>{const code=typeof e.code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(e.code)?e.code:'native463-fixture-failed';const testSourceError=fixtureTestSourceError(e);console.error(JSON.stringify({code,...(testSourceError?{test_source_error:testSourceError}:{}),...(e.native463_diagnostic?{diagnostic:e.native463_diagnostic}:{})}));process.exitCode=1;});
+  else runBridgeCohort(process.argv.slice(2)).catch(e=>{const code=typeof e.code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(e.code)?e.code:'native463-fixture-failed';const testSourceError=fixtureTestSourceError(e),osDiagnostic=fixtureOSDiagnostic(e);console.error(JSON.stringify({code,...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(testSourceError?{test_source_error:testSourceError}:{}),...(e.native463_diagnostic?{diagnostic:e.native463_diagnostic}:{})}));process.exitCode=1;});
 }

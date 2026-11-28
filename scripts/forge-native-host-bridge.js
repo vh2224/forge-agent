@@ -699,6 +699,7 @@ function livePair(items){
 }
 function liveProcess(pid){if(!Number.isSafeInteger(pid)||pid<=0)fail('native-host-process-id');return checkedProcess(pid,liveOS({action:'process',pid}));}
 function liveACL(file,directory=false){physical(file,directory);return checkedACL(file,directory,liveOS({action:'acl',file}));}
+const ORIGINAL_HOOK_CARRIER_KEYS=Object.freeze(["FORGE_CLAUDE_OWNER_SESSION_ID","FORGE_CLAUDE_OWNER_SOURCE","FORGE_NATIVE_HOST_PID","FORGE_NATIVE_HOST_STARTED","FORGE_NATIVE_HOST_EXE","FORGE_NATIVE_HOST_EXE_SHA256","FORGE_NATIVE_HOST_EXE_VERSION","FORGE_NATIVE_HOST_HOOK","FORGE_NATIVE_HOST_HOOK_SHA256","FORGE_NATIVE_HOST_CONFIG_DIR","FORGE_NATIVE_HOST_BOOTSTRAP_SOURCE"]);
 function originalHook(phase,hookSource){
  const hook=path.join(liveRuntimeHome(),'forge-hook.js'),main=require.main?.filename;
  const expected=phase==='session-start'?[process.execPath,hook,'session-start']:[process.execPath,hook,'native-live',phase];
@@ -708,13 +709,16 @@ function originalHook(phase,hookSource){
  if(p.ppid!==parent.pid||p.sid!==parent.sid||args.length!==expected.length||args.some((v,i)=>i<2?path.resolve(v).toLowerCase()!==path.resolve(expected[i]).toLowerCase():v!==expected[i]))fail('native-host-hook-process-unproved');
  // In-memory argv is used only to refuse ambiguous source/mode overrides.
  if(liveArgv(parent.command_line).some(v=>/^--(?:agents|plugin-dir|agent|settings|setting-sources)(?:=|$)/.test(v)))fail('native-host-agent-source-override-unsupported');
+ const present=ORIGINAL_HOOK_CARRIER_KEYS.filter(key=>Object.hasOwn(process.env,key)).length;
+ if(phase!=='session-start'&&present!==0&&present!==ORIGINAL_HOOK_CARRIER_KEYS.length)fail('native-host-live-hook-binding');
  const measured=binaryMeasure(parent.exe);let version;
- if(phase==='session-start'){version=observeHostVersion(parent.exe);const after=binaryMeasure(parent.exe),current=liveProcess(parent.pid);if(measured.sha256!==after.sha256||nativeDigest(measured.identity)!==nativeDigest(after.identity)||['pid','started','exe','sid'].some(k=>current[k]!==parent[k]))fail('native-host-binary-version-unbound');}
+ if(phase==='session-start'||present===0){version=observeHostVersion(parent.exe);const after=binaryMeasure(parent.exe),current=liveProcess(parent.pid);if(measured.sha256!==after.sha256||nativeDigest(measured.identity)!==nativeDigest(after.identity)||['pid','started','exe','sid'].some(k=>current[k]!==parent[k]))fail('native-host-binary-version-unbound');}
  else{try{version=api('native-host-profile').normalizeObservedHostVersion(process.env.FORGE_NATIVE_HOST_EXE_VERSION);}catch{fail('native-host-live-hook-binding');}}
  return{p,parent,hook,hook_sha256:hash(read(hook)),bridge_sha256:hash(read(__filename)),exe_sha256:measured.sha256,exe_version:version};
 }
 // Shared LOWLEVEL packaging only. Only the actual original SessionStart observes
-// the version; a later hook compares complete carrier data and fresh OS bytes.
+// the version, or an original later hook with the ENTIRE carrier absent does
+// the same bounded observation. Complete carriers retain exact comparisons.
 function originalHookBootstrap(who){
  const {parent,hook,hook_sha256}=who,config=liveRuntimeHome();
  return{schema_version:1,kind:'claude-hook-bootstrap',pid:parent.pid,started:parent.started,exe:parent.exe,exe_sha256:who.exe_sha256,exe_version:who.exe_version,hook_source:hook,hook_sha256,config_dir:config};
