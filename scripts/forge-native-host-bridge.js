@@ -157,6 +157,9 @@ function createOwnedChannel(context, hostWitness) {
   const directory = fs.mkdtempSync(path.join(base, 'forge-native-')), attempt = crypto.randomUUID(), dispatch = 'native-' + crypto.randomUUID();
   if (rootList(facts).some(root => inside(root, directory))) fail('native-host-channel-inside-root');
   const identity = fs.statSync(directory), channel = own({}), admission = own({});
+  // Protect only our newly-created EMPTY directory, before any channel file.
+  // Children inherit its user-only ACL; protect never accepts populated dirs/files.
+  if(enrollment.live){physical(directory,true);liveOS({action:'protect',file:directory});liveACL(directory,true);const protectedIdentity=fs.statSync(directory);if(protectedIdentity.dev!==identity.dev||protectedIdentity.ino!==identity.ino)fail('native-host-channel-replaced');}
   const row = {context,channel,admission,directory,identity,attempt,dispatch,sequence:0,checkpointCount:0,
     reservations:new Set(),counts:{candidate:0,return:0,evidence:0},dedup:new Map(),phase:'preparing',lastCheckpoint:null,
     profile:null,requestHandle:null,sealed:null,accepted:null,joined:null,ready:null,activity:null,receipt:null};
@@ -465,6 +468,12 @@ async function executeOwner(row) {
         // emits the captured result only after candidate equality and all known joins.
         return row.pendingHandle;
       }});
+    // Still inside the activity action: a persisted native failure is primary.
+    // Never enter successful/joined settlement for an unpublished failed result.
+    if(actualResult.status==='failed'&&actualResult.published===false&&actualResult.outcome?.ok===false){
+      const outcome=actualResult.outcome,code=typeof outcome.reason_code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(outcome.reason_code)?outcome.reason_code:'native-host-native-failed',stage=typeof outcome.diagnostic?.layer==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(outcome.diagnostic.layer)?outcome.diagnostic.layer:'native-lifecycle';
+      const failure=Object.assign(new Error(code),{code,stage,provider_called:[true,false].includes(outcome.provider_called)?outcome.provider_called:'unknown'}),diagnostic=safeOSDiagnostic(outcome.diagnostic?.os_diagnostic);if(diagnostic)failure.os_diagnostic=diagnostic;throw failure;
+    }
     if(actualResult.published===true){
       const witness=publicationCurrent(row,actualResult,request);
       row.publicationReadback=readback(row,actualResult.delivery);
@@ -831,7 +840,7 @@ function issueAgentWire(row,args){
  const wire={...structuredClone(full),prompt:AGENT_WIRE_PREFIX+nonce};
  const pointer={schema_version:1,kind:'native-host-agent-input-pointer-v1',nonce,attempt_id:ref.attempt_id,dispatch_id:ref.dispatch_id,request_sha256:ref.request_sha256,host_session_sha256:ref.host_session_sha256,claim_generation:ref.claim_generation,begin_checksum:ref.begin_checksum,lease_generation:ref.lease_generation,host_pid:row.enrollment.bootstrap.pid,host_started:row.enrollment.bootstrap.started,source_sha256:nativeDigest(row.enrollment.liveSources),sealed_file:'sealed-invocation.json',sealed_bytes:sealedBytes.length,sealed_sha256:hash(sealedBytes),raw_arguments_sha256:digest(wire),effective_arguments_sha256:digest(full)};
  if(json(pointer).length>LIMIT.header||json({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',permissionDecisionReason:'Native files profile admitted',updatedInput:full}}).length>LIMIT.body)fail('native-host-agent-input-bound');
- liveOS({action:'protect',file:row.directory});liveOS({action:'protect',file:sealedFile});
+ livePair([{action:'acl',file:row.directory,directory:true},{action:'acl',file:sealedFile}]);
  const file=path.join(row.directory,'agent-input-pointer.json'),written=writeImmutable(row,'agent-input-pointer',file,json(pointer));livePair([{action:'acl',file:row.directory,directory:true},{action:'acl',file}]);liveACL(sealedFile);
  row.agentWire={pointer:structuredClone(pointer),pointer_sha256:written.sha256,wire:structuredClone(wire),tool_use_id:null};return structuredClone(wire);
 }

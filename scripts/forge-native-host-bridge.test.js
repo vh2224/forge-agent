@@ -356,11 +356,11 @@ async function assertAgentMaterializationData(){
  const row={directory:path.join(root,'spool'),attempt:'attempt-data',dispatch:'dispatch-data',reservations:new Set(),sealed:{schema_version:1,dispatch_id:'dispatch-data',tool:'Agent',arguments:full,invocation_sha256:'2'.repeat(64),binding:{}},enrollment:{bootstrap:{pid:101,started:'1000'},liveSources:{fixture:'3'.repeat(64)}}};fs.mkdirSync(row.directory);
  const ref={schema_version:1,attempt_id:row.attempt,directory:row.directory,endpoint:path.join(row.directory,'channel.sock'),owner_identity_sha256:'4'.repeat(64),execution_contract_sha256:'5'.repeat(64),run_id:'run-data',claim_generation:'claim-data',begin_checksum:'6'.repeat(64),lease_generation:'lease-data',host_session_sha256:'7'.repeat(64),dispatch_id:row.dispatch,invocation_sha256:'2'.repeat(64),channel_identity_sha256:'8'.repeat(64),request_sha256:'9'.repeat(64)};
  const failACL=()=>{if(aclRefused)throw Object.assign(Error('TEST_ACL'),{code:'TEST_ACL'});};
- a.configure({reference:r=>{assert.strictEqual(r,row);return structuredClone(ref);},currentChannel:r=>{assert.strictEqual(r,row);},liveOS:p=>{assert.equal(p.action,'protect');protectCalls++;},livePair:p=>{assert.equal(p.length,2);failACL();},liveACL:failACL,api:name=>{if(name==='code-roots')return require('./forge-code-roots');assert.equal(name,'owner-transport-window');return{observed:()=>({sha256:windowSHA})};}});
+ a.configure({reference:r=>{assert.strictEqual(r,row);return structuredClone(ref);},currentChannel:r=>{assert.strictEqual(r,row);},liveOS:()=>{protectCalls++;assert.fail('WIRE must only observe ACL, never protect populated directories/files');},livePair:p=>{assert.equal(p.length,2);failACL();},liveACL:failACL,api:name=>{if(name==='code-roots')return require('./forge-code-roots');assert.equal(name,'owner-transport-window');return{observed:()=>({sha256:windowSHA})};}});
  ref.endpoint=a.endpoint(row.directory);const sealedFile=path.join(row.directory,'sealed-invocation.json'),pointerFile=path.join(row.directory,'agent-input-pointer.json');put(sealedFile,row.sealed);put(path.join(row.directory,'attempt.json'),ref);
  try{
   const wire=a.issueAgentWire(row,full),raw={tool_name:'Agent',tool_use_id:'agent-data-id',tool_input:wire},who={parent:{pid:101,started:'1000'}};
-  assert(wire.prompt.length<128);assert.equal(full.prompt.length,41477);assert.equal(protectCalls,2);assert.equal(hash(fs.readFileSync(sealedFile)),row.agentWire.pointer.sealed_sha256);
+  assert(wire.prompt.length<128);assert.equal(full.prompt.length,41477);assert.equal(protectCalls,0);assert.equal(hash(fs.readFileSync(sealedFile)),row.agentWire.pointer.sealed_sha256);
   const projection=a.clientAgentInput(ref,raw,who);assert.deepEqual(projection.effective_arguments,full);assert.notEqual(projection.raw_arguments_sha256,projection.effective_arguments_sha256);assert.deepEqual(a.checkedAgentProjection(row,'pre',raw,projection),projection);
   const ack={exit_code:0,hook_output:{hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',permissionDecisionReason:'Native files profile admitted'}}};assert(Buffer.byteLength(JSON.stringify(ack))<2048);
   const output=a.materializedAgentReply(ack,projection,root,{sha256:windowSHA},ref,raw,who);assert.deepEqual(output.hook_output.hookSpecificOutput.updatedInput,full);assert(Buffer.byteLength(JSON.stringify(output.hook_output))>16384);assert.equal(a.agentInputOutputLimit(output),1048576);
@@ -390,11 +390,75 @@ async function assertAgentMaterializationData(){
  }finally{assert.equal(fs.readFileSync(path.join(root,'OWNED'),'utf8'),marker);assert.equal(path.dirname(root),fs.realpathSync.native(os.tmpdir()));assert(!fs.lstatSync(root).isSymbolicLink());fs.rmSync(root,{recursive:true,force:true});}
 }
 
-async function main({partialPublication=false,manifestOnly=false}={}){
+function channelACLTestData(){
+ const Module=require('node:module'),filename=require.resolve('./forge-native-host-bridge'),raw=fs.readFileSync(filename,'utf8'),copy=new Module(filename+'#empty-channel-acl-data',module);copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
+ copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+`
+module.exports.__channelACL={liveOS,liveACL,order(root){
+ const original={currentHost,contextFacts,rootList,createLiveKey,liveOS,liveACL},events=[],context={},witness={},protectedDirectories=new Set(),enrollment={context,live:true,fixture:{root}};
+ try{currentHost=e=>{if(e!==enrollment)throw Error('TEST enrollment mismatch');};contextFacts=c=>{if(c!==context)throw Error('TEST context mismatch');return{};};rootList=()=>[require('path').join(root,'fixture-owner')];
+ liveOS=p=>{if(p.action!=='protect'||!fs.lstatSync(p.file).isDirectory()||fs.readdirSync(p.file).length)throw Error('TEST protect requires empty directory');protectedDirectories.add(p.file);events.push('protect-empty');return{};};
+ liveACL=(file,directory)=>{if(!directory||!protectedDirectories.has(file))throw Error('TEST private directory must already be protected');events.push('checked-private-directory');return{};};
+ createLiveKey=row=>{if(!protectedDirectories.has(row.directory))throw Error('TEST file before protection');fs.writeFileSync(path.join(row.directory,'first-canonical-file'),'synthetic',{flag:'wx'});events.push('first-file');};
+ hostWitnesses.set(witness,enrollment);const channel=createOwnedChannel(context,witness),row=channels.get(channel);return{events,directory:row.directory,files:fs.readdirSync(row.directory)};
+ }finally{({currentHost,contextFacts,rootList,createLiveKey,liveOS,liveACL}=original);}
+}};
+`,filename);assert.equal(hash(fs.readFileSync(filename)),hash(raw));return copy.exports.__channelACL;
+}
+function assertEmptyChannelProtectionContract(){
+ const root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-channel-acl-'))),marker=crypto.randomBytes(16).toString('hex');put(path.join(root,'OWNED'),marker);
+ try{
+  const data=channelACLTestData(),ordered=data.order(root);
+  assert.deepEqual(ordered.events,['protect-empty','checked-private-directory','first-file']);assert.deepEqual(ordered.files,['first-canonical-file']);
+  if(process.platform==='win32'){
+   // Actual unchanged PowerShell API, in a fresh owned private fixture only.
+   const empty=path.join(root,'real-empty'),populated=path.join(root,'real-populated'),file=path.join(root,'real-file');fs.mkdirSync(empty);fs.mkdirSync(populated);put(path.join(populated,'leaf'),'fixture');put(file,'fixture');
+   data.liveOS({action:'protect',file:empty});data.liveACL(empty,true);const inherited=path.join(empty,'inherited');put(inherited,'fixture');data.liveACL(inherited);
+   for(const target of [empty,populated,file])assert.throws(()=>data.liveOS({action:'protect',file:target}),error=>{assert.equal(error.code,'native-host-os-observation-refused');assert.equal(error.os_diagnostic.action,'protect');assert.equal(error.os_diagnostic.status,2);return true;});
+   assert.equal(fs.readFileSync(inherited,'utf8'),'fixture');console.log('PASS actual Windows protect API: empty directory/private inherited leaf; populated directory/file refuse; no protect widening');
+  }else console.log('SKIP actual Windows ACL probe on non-Windows; strict ordering DATA still checked');
+ }finally{assert.equal(fs.readFileSync(path.join(root,'OWNED'),'utf8'),marker);assert.equal(path.dirname(root),fs.realpathSync.native(os.tmpdir()));assert(!fs.lstatSync(root).isSymbolicLink());fs.rmSync(root,{recursive:true,force:true});}
+}
+async function assertNativeOSFailureOwnerFixture(f,observationFile){
+ const Module=require('node:module'),filename=require.resolve('./forge-native-host-bridge'),source=fs.readFileSync(filename,'utf8'),cached=require.cache[filename],copy=new Module(filename+'#canonical-failed-owner',module);copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
+ copy._compile(source.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__failedOwner={enrollHost,originalOwnerChannel,row:c=>channels.get(c),executeOwner,safeError};\n',filename);require.cache[filename]=copy;
+ const requestApi=require('./forge-native-host-request'),profile=require('./forge-native-host-profile'),windows=require('./forge-owner-transport-window'),lease=require('./forge-unit-lease'),originalBind=profile.bindSealedInvocation,originalJoined=profile.assertJoined;
+ const diagnostic={action:'protect',status:2,hresult:-2146233087,typed_error:'native-host-os-observation-refused',exception_type:'System.Management.Automation.RuntimeException',stderr_captured_bytes:0,stderr_captured_sha256:'d'.repeat(64)};let callbackCalls=0,joinedCalls=0;
+ try{
+  const context=requestApi.buildOwnerContext(f.input),host=copy.exports.__failedOwner.enrollHost(context,observationFile),channel=copy.exports.__failedOwner.originalOwnerChannel(context,host,'synthetic-owner-input'),row=copy.exports.__failedOwner.row(channel);
+  row.profile=profile.enrollForegroundProfile(context,host);row.requestHandle=requestApi.buildExecutionRequest(context,channel);
+  const leaseBefore=lease.readLease(lease.leaseFile(f.owner,'execute-task/T01')).record;assert(lease.validRecord(leaseBefore,'execute-task/T01'));
+  profile.bindSealedInvocation=(...args)=>{originalBind(...args);callbackCalls++;throw Object.assign(Error('SECRET_SYNTHETIC_OS_MESSAGE'),{code:'native-host-os-observation-refused',os_diagnostic:{...diagnostic,packet:'SECRET_PACKET',path:'SECRET_PATH'}});};
+  profile.assertJoined=(...args)=>{joinedCalls++;return originalJoined(...args);};
+  await assert.rejects(()=>copy.exports.__failedOwner.executeOwner(row),error=>{
+   assert.equal(error.code,'native-host-os-observation-refused');assert.equal(error.stage,'native-lifecycle');assert.deepEqual(error.os_diagnostic,diagnostic);
+   assert.equal(error.owner_window.status,'held');assert.equal(error.owner_window.possible_native_writers,'unknown');assert.equal(error.owner_window.reason_code,'native-host-os-observation-refused');
+   assert(!JSON.stringify(copy.exports.__failedOwner.safeError(error)).includes('SECRET_'));return true;
+  });
+  assert.equal(callbackCalls,1);assert.equal(joinedCalls,0,'failed action never enters assertJoined settlement');assert(windows.observed(f.owner),'canonical private owner window remains held');
+  const leaseAfter=lease.readLease(lease.leaseFile(f.owner,'execute-task/T01')).record;assert(lease.validRecord(leaseAfter,'execute-task/T01'));assert.equal(leaseAfter.generation,leaseBefore.generation);
+  assert.equal(profile.describeProfile(row.profile).joined,false);assert.equal(profile.describeProfile(row.profile).known_workers,0);assert.equal(row.ready,null);assert.equal(row.joined,null);
+  const files=fs.readdirSync(row.directory).filter(name=>/^native-result\.invocation\.[a-f0-9]{64}\.json$/.test(name));assert.equal(files.length,1);const persisted=JSON.parse(fs.readFileSync(path.join(row.directory,files[0])));
+  assert.equal(persisted.reason_code,'native-host-os-observation-refused');assert.deepEqual(persisted.diagnostic.os_diagnostic,diagnostic);assert.equal(persisted.lifecycle.possible_writer,true);assert.equal(persisted.lifecycle.stopped,'unknown');assert(!JSON.stringify(persisted).includes('SECRET_'));
+  console.log(JSON.stringify({fixture_os_failure:true,primary_preserved:true,canonical_window_held:true,lease_generation_preserved:true,writer_stopped:'unknown',profile_joined:false,assertJoined_calls:0,Agent_calls:0,scope:'isolated fixture, not Original/I6'}));
+ }finally{profile.bindSealedInvocation=originalBind;profile.assertJoined=originalJoined;if(cached)require.cache[filename]=cached;else delete require.cache[filename];}
+}
+async function assertChannelACLAndPrimaryFailure(){
+ assertEmptyChannelProtectionContract();
+ // Real child join stops only this fixture process. It is not an Agent join.
+ const child=cp.spawnSync(process.execPath,[__filename,'--owner-os-failure-fixture'],{encoding:'utf8',windowsHide:true,maxBuffer:4*1024*1024});
+ assert.equal(child.status,0,'isolated canonical owner failure fixture must join naturally');assert.equal(child.signal,null);assert.equal(child.stderr,'');
+ const lines=child.stdout.split(/\r?\n/).filter(line=>line.startsWith('{"fixture_os_failure":')),proof=lines.map(line=>JSON.parse(line));assert.equal(proof.length,1);assert.equal(proof[0].canonical_window_held,true);assert.equal(proof[0].profile_joined,false);assert.equal(proof[0].Agent_calls,0);
+ console.log('PASS canonical failed owner child JOIN0: primary OS detail retained, private window/lease held, stopped unknown, no fabricated joined writer');
+}
+
+async function main({partialPublication=false,manifestOnly=false,osFailureOnly=false}={}){
+ if(!osFailureOnly){
   await assertAgentMaterializationData();
   await assertSynchronousPreludeWiring();
   await assertLiveIPCTimeoutDiagnostics();
   assertBridgeCohortSelectors();
+  await assertChannelACLAndPrimaryFailure();
+ }
   // Unix socket paths have a small OS byte limit. Keep the entirely owned
   // fixture parent short even when the CI worker's TMPDIR is deeply nested.
   const old={...process.env},tempParent=process.platform==='win32'?os.tmpdir():fs.realpathSync.native('/tmp');
@@ -460,6 +524,7 @@ async function main({partialPublication=false,manifestOnly=false}={}){
       effort_observation:{transport:'agent-argument',value:'high',source_fingerprint:hash(fs.readFileSync(effortFile)),observation_reference:effortFile},
       agent_definition:{agent_type:'forge-executor',physical_path:agentFile,sha256:hash(fs.readFileSync(agentFile))},provenance:'fixture-origin'};
     const observationFile=path.join(root,'host-observation.json');put(observationFile,observation);
+    if(osFailureOnly){await assertNativeOSFailureOwnerFixture(f,observationFile);return;}
     if(manifestOnly){await assertAutoManifestStart(f,observationFile);return;}
     const ownerDigest=()=>{const rows=[];function walk(dir){for(const name of fs.readdirSync(dir).sort()){const file=path.join(dir,name),st=fs.lstatSync(file);assert(!st.isSymbolicLink());if(st.isDirectory())walk(file);else rows.push([path.relative(f.owner,file),hash(fs.readFileSync(file))]);}}walk(f.owner);return digest(rows);};
     const beforeBudget=ownerDigest(),budget=await cli('prepare-budget',['--input',input],{env:{...process.env,BASH_DEFAULT_TIMEOUT_MS:'240_000',BASH_MAX_TIMEOUT_MS:'120000'}});
@@ -621,6 +686,8 @@ if(require.main===module){
   const kind=process.argv[2],file=process.argv[3];
   if(kind==='--fixture-worker')fixtureWorker(JSON.parse(fs.readFileSync(file,'utf8')));
   else if(kind==='--manifest-spool-only')assertManifestSpoolBounds().then(()=>main({manifestOnly:true})).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
+  else if(kind==='--channel-acl-failure-only')assertAgentMaterializationData().then(()=>assertChannelACLAndPrimaryFailure()).catch(e=>{console.error(e.code||'channel-acl-fixture-failed');process.exitCode=1;});
+  else if(kind==='--owner-os-failure-fixture')main({osFailureOnly:true}).catch(e=>{console.error(e.code||'canonical-owner-failure-fixture-failed');process.exitCode=1;});
   else if(kind==='--agent-materialization-data-only')assertAgentMaterializationData().catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
   else if(kind==='--prepare-budget-only')assertPrepareBudgetRegressions();
   else if(kind==='--synchronous-prelude-only')assertSynchronousPreludeWiring().catch(e=>{console.error(e.code||'prelude-data-failed');process.exitCode=1;});

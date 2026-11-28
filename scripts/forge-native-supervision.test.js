@@ -278,6 +278,21 @@ async function run() {
       { nativeHostAdmission: forged, nativeHostRequest: {} }), /native-host-native-admission-required/);
     assert.equal(fs.existsSync(denied.journal.file), false);
   }
+  // OS diagnostics are bounded data, never a joined/stop observation.
+  for (const malformed of [false, true]) {
+    let getterCalls=0;
+    const opts=base(clock()), diagnostic={action:'protect',status:2,hresult:-2146233087,typed_error:'native-host-os-observation-refused',exception_type:'System.Management.Automation.RuntimeException',item_index:null,stderr_captured_bytes:0,stderr_captured_sha256:'a'.repeat(64),packet:'SECRET_PACKET',message:'SECRET_MESSAGE',path:'SECRET_PATH'};
+    Object.defineProperty(diagnostic,'stdout_captured_bytes',{get(){getterCalls++;throw Error('must not evaluate diagnostic getter');}});
+    const error=Object.assign(Error('SECRET_ERROR'),{code:'native-host-os-observation-refused',os_diagnostic:malformed?new Proxy({}, {getOwnPropertyDescriptor(){throw Error('SECRET_PROXY');}}):diagnostic});
+    const result=await api.supervise(opts,()=>{throw error;});
+    assert.equal(result.ok,false);assert.equal(result.reason_code,'native-host-os-observation-refused');assert.equal(result.provider_called,'unknown');
+    assert.equal(result.lifecycle.possible_writer,true);assert.equal(result.lifecycle.stopped,'unknown');assert.equal(getterCalls,0);
+    if(malformed)assert(!Object.hasOwn(result,'os_diagnostic'));
+    else assert.deepEqual(result.os_diagnostic,{action:'protect',typed_error:'native-host-os-observation-refused',exception_type:'System.Management.Automation.RuntimeException',status:2,hresult:-2146233087,stderr_captured_bytes:0,stderr_captured_sha256:'a'.repeat(64),item_index:null});
+    assert(!JSON.stringify(result).includes('SECRET_'));
+  }
+  console.log('PASS closed OS callback diagnostics: primary code/status/HResult retained, raw/getters omitted, writer remains unknown');
+
   console.log('native supervision discriminating tests passed');
 }
 if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });

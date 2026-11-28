@@ -71,7 +71,7 @@ function invocationDiagnostic(outcome, binding, prompt) {
   return { schema_version: 1, kind: 'native-invocation-diagnostic', ok: outcome.ok === true,
     provider_called: typeof outcome.provider_called === 'boolean' ? outcome.provider_called : 'unknown',
     reason_code: telemetry.code(outcome.reason_code), host_runtime: telemetry.code(outcome.host_runtime),
-    diagnostic: { reason_code: telemetry.code(outcome.diagnostic?.reason_code), layer: telemetry.code(outcome.diagnostic?.layer) },
+    diagnostic: { reason_code: telemetry.code(outcome.diagnostic?.reason_code), layer: telemetry.code(outcome.diagnostic?.layer), ...(outcome.diagnostic?.os_diagnostic?{os_diagnostic:{...outcome.diagnostic.os_diagnostic}}:{}) },
     invocation: telemetry.measure(binding, 'native-binding', true), prompt: telemetry.measure(prompt, 'effective-native-prompt'),
     result: { worker_status: ['done', 'partial', 'blocked'].includes(outcome.result?.status) ? outcome.result.status : null,
       ...telemetry.measure(outcome.result, 'native-returned-result', true) },

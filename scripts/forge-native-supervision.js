@@ -11,6 +11,16 @@ const { writeJsonAtomic } = require('./forge-surgical-reset');
 const { key } = require('./forge-code-roots');
 const digest = value => crypto.createHash('sha256').update(String(value)).digest('hex');
 function fail(code) { throw Object.assign(new Error(code), { code }); }
+// Closed diagnostic data only. No message, path, packet, token or raw stack.
+function failureOSDiagnostic(error){
+  try{const value=error&&Object.getOwnPropertyDescriptor(error,'os_diagnostic')?.value;if(!value||typeof value!=='object'||Array.isArray(value)||![Object.prototype,null].includes(Object.getPrototypeOf(value)))return null;
+  const result={},field=key=>{const d=Object.getOwnPropertyDescriptor(value,key);return d&&Object.hasOwn(d,'value')?d.value:undefined;};
+  for(const key of ['action','spawn_code','signal','typed_error','exception_type']){const v=field(key);if(v===null||typeof v==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(v))result[key]=v;}
+  for(const key of ['status','hresult','stderr_captured_bytes','stdout_captured_bytes']){const v=field(key);if(v===null||Number.isSafeInteger(v))result[key]=v;}
+  for(const key of ['stderr_captured_sha256','stdout_captured_sha256']){const v=field(key);if(typeof v==='string'&&/^[a-f0-9]{64}$/.test(v))result[key]=v;}
+  const index=field('item_index');if(index===null||Number.isSafeInteger(index)&&index>=0&&index<=2)result.item_index=index;const truncated=field('stderr_may_be_truncated');if(typeof truncated==='boolean')result.stderr_may_be_truncated=truncated;
+  return Object.keys(result).length?Object.freeze(result):null;}catch{return null;}
+}
 const systemClock = { wall: Date.now, monotonic: () => performance.now(), setTimeout, clearTimeout };
 
 function hostAdmission(options) {
@@ -129,7 +139,7 @@ async function supervise(options, invoke) {
   } });
   const clean = () => { if (timer !== null) clock.clearTimeout(timer); timer = null;
     if (dispose) { try { dispose(); } catch { /* no host text in evidence */ } dispose = null; } };
-  const finish = (ok, reason, result) => {
+  const finish = (ok, reason, result, osDiagnostic = null) => {
     if (finished) return;
     let provider = state.provider_called ?? 'unknown';
     if (ok) {
@@ -145,7 +155,7 @@ async function supervise(options, invoke) {
     state.reason_code = reason; if (ok) { state.possible_writer = false; state.stopped = 'terminal'; }
     try { save(); } catch { ok = false; reason = 'native-journal-write-failed'; }
     resolveOutcome({ ok, reason_code: reason, provider_called: provider,
-      ...(ok ? { result } : {}), lifecycle: snapshot() });
+      ...(ok ? { result } : {}), ...(!ok&&osDiagnostic?{os_diagnostic:osDiagnostic}:{}), lifecycle: snapshot() });
   };
   const terminalResult = value => { try { return terminal(value) === true; } catch { return false; } };
   const receiveTerminal = value => {
@@ -238,7 +248,7 @@ async function supervise(options, invoke) {
   })
     .then(accept).catch(error => {
       state.provider_called = typeof error?.provider_called === 'boolean' ? error.provider_called : 'unknown';
-      finish(false, /^[a-z0-9-]{1,100}$/.test(error?.code || '') ? error.code : 'native-invocation-failed');
+      finish(false, /^[a-z0-9-]{1,100}$/.test(error?.code || '') ? error.code : 'native-invocation-failed', undefined, failureOSDiagnostic(error));
     });
   return outcome;
 }

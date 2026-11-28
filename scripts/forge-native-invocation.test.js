@@ -84,7 +84,19 @@ function boundedAgentSourceObservations() {
   } finally {fs.openSync=saved.open;fs.readSync=saved.read;fs.readFileSync=saved.readFile;fs.rmSync(f.dir,{recursive:true,force:true});}
 }
 
+async function osDiagnosticFailureCases() {
+  const options={hostRuntime:'codex',resolvedDispatch:dispatch('gpt-6-luna','medium','codex'),activeCapabilities:codexCapabilities,agentType:'forge-worker',prompt:'Synthetic OS failure fixture only.',forkTurns:'none'};
+  const diagnostic={action:'protect',status:2,hresult:-2146233087,typed_error:'native-host-os-observation-refused',exception_type:'System.Management.Automation.RuntimeException',stderr_captured_bytes:0,stderr_captured_sha256:'b'.repeat(64)};
+  let calls=0;
+  const failed=await invokeNative(options,()=>{calls++;throw Object.assign(Error('SECRET_OS_MESSAGE'),{code:'native-host-os-observation-refused',os_diagnostic:{...diagnostic,packet:'SECRET_PACKET',path:'SECRET_PATH'}});});
+  assert.equal(calls,1);assert.equal(failed.ok,false);assert.equal(failed.reason_code,'native-host-os-observation-refused');assert.equal(failed.provider_called,'unknown');
+  assert.deepEqual(failed.diagnostic,{reason_code:'native-host-os-observation-refused',layer:'native-lifecycle',os_diagnostic:diagnostic});
+  assert.equal(failed.lifecycle.possible_writer,true);assert.equal(failed.lifecycle.stopped,'unknown');assert(!JSON.stringify(failed).includes('SECRET_'));
+  console.log('PASS native invocation preserves closed OS failure details without raw payload or joined-writer claims');
+}
+
 async function main() {
+  await osDiagnosticFailureCases();
   // These are forgery negatives, not a live-host positive. The actual positive
   // requires the original Bridge/Profile/Hook flow and cannot be minted here.
   for (const intent of [null, {}, { profile_id: 'claude-agent-files-foreground-v1', execution_admitted: false }]) {
@@ -899,7 +911,7 @@ async function main() {
   process.stdout.write('forge-native-invocation: ok\n');
 }
 
-if(process.argv[2]==='--bounded-agent-source-only')boundedAgentSourceObservations();
+if(process.argv[2]==='--bounded-agent-source-only')Promise.resolve().then(()=>boundedAgentSourceObservations()).then(()=>osDiagnosticFailureCases()).catch(error=>{console.error(error.code||'bounded-os-diagnostic-fixture-failed');process.exitCode=1;});
 else main().catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exit(1);
