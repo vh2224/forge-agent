@@ -345,7 +345,53 @@ async function assertAutoManifestStart(f,observationFile){
  }finally{execution.protectedSnapshot=originalSnapshot;execution.assertProtected=originalAssert;delivery.prepare=originalPrepare;if(cached)require.cache[filename]=cached;else delete require.cache[filename];}
 }
 
+async function assertAgentMaterializationData(){
+ // Real selected producer/consumer functions; TEST-only OS/current-row facades
+ // are explicit and confer no Native enrollment, HMAC sender or Agent authority.
+ const Module=require('module'),filename=require.resolve('./forge-native-host-bridge'),source=fs.readFileSync(filename,'utf8'),copy=new Module(filename+'#agent-input-data',module);
+ copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
+ copy._compile(source.replace(/^#![^\n]*(?:\n|$)/,'')+`\nmodule.exports.__agentData={issueAgentWire,clientAgentInput,checkedAgentProjection,materializedAgentReply,agentInputOutputLimit,validateInitialPreparePost,macLive,checkLiveMac,endpoint,configure(f){reference=f.reference;currentChannel=f.currentChannel;liveOS=f.liveOS;livePair=f.livePair;liveACL=f.liveACL;api=f.api;}};\n`,filename);
+ const a=copy.exports.__agentData,root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-agent-input-data-'))),marker=crypto.randomBytes(16).toString('hex');put(path.join(root,'OWNED'),marker);
+ let aclRefused=false,windowSHA='1'.repeat(64),protectCalls=0;const full={description:'fixture',subagent_type:'forge-native-files',prompt:'mandatory '+ 'x'.repeat(41467),model:'sonnet',effort:'medium',run_in_background:false};
+ const row={directory:path.join(root,'spool'),attempt:'attempt-data',dispatch:'dispatch-data',reservations:new Set(),sealed:{schema_version:1,dispatch_id:'dispatch-data',tool:'Agent',arguments:full,invocation_sha256:'2'.repeat(64),binding:{}},enrollment:{bootstrap:{pid:101,started:'1000'},liveSources:{fixture:'3'.repeat(64)}}};fs.mkdirSync(row.directory);
+ const ref={schema_version:1,attempt_id:row.attempt,directory:row.directory,endpoint:path.join(row.directory,'channel.sock'),owner_identity_sha256:'4'.repeat(64),execution_contract_sha256:'5'.repeat(64),run_id:'run-data',claim_generation:'claim-data',begin_checksum:'6'.repeat(64),lease_generation:'lease-data',host_session_sha256:'7'.repeat(64),dispatch_id:row.dispatch,invocation_sha256:'2'.repeat(64),channel_identity_sha256:'8'.repeat(64),request_sha256:'9'.repeat(64)};
+ const failACL=()=>{if(aclRefused)throw Object.assign(Error('TEST_ACL'),{code:'TEST_ACL'});};
+ a.configure({reference:r=>{assert.strictEqual(r,row);return structuredClone(ref);},currentChannel:r=>{assert.strictEqual(r,row);},liveOS:p=>{assert.equal(p.action,'protect');protectCalls++;},livePair:p=>{assert.equal(p.length,2);failACL();},liveACL:failACL,api:name=>{if(name==='code-roots')return require('./forge-code-roots');assert.equal(name,'owner-transport-window');return{observed:()=>({sha256:windowSHA})};}});
+ ref.endpoint=a.endpoint(row.directory);const sealedFile=path.join(row.directory,'sealed-invocation.json'),pointerFile=path.join(row.directory,'agent-input-pointer.json');put(sealedFile,row.sealed);put(path.join(row.directory,'attempt.json'),ref);
+ try{
+  const wire=a.issueAgentWire(row,full),raw={tool_name:'Agent',tool_use_id:'agent-data-id',tool_input:wire},who={parent:{pid:101,started:'1000'}};
+  assert(wire.prompt.length<128);assert.equal(full.prompt.length,41477);assert.equal(protectCalls,2);assert.equal(hash(fs.readFileSync(sealedFile)),row.agentWire.pointer.sealed_sha256);
+  const projection=a.clientAgentInput(ref,raw,who);assert.deepEqual(projection.effective_arguments,full);assert.notEqual(projection.raw_arguments_sha256,projection.effective_arguments_sha256);assert.deepEqual(a.checkedAgentProjection(row,'pre',raw,projection),projection);
+  const ack={exit_code:0,hook_output:{hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',permissionDecisionReason:'Native files profile admitted'}}};assert(Buffer.byteLength(JSON.stringify(ack))<2048);
+  const output=a.materializedAgentReply(ack,projection,root,{sha256:windowSHA},ref,raw,who);assert.deepEqual(output.hook_output.hookSpecificOutput.updatedInput,full);assert(Buffer.byteLength(JSON.stringify(output.hook_output))>16384);assert.equal(a.agentInputOutputLimit(output),1048576);
+  assert.throws(()=>copy.exports.agentInputOutputLimit(JSON.parse(JSON.stringify(output))));assert.throws(()=>copy.exports.agentInputOutputLimit({...output}));
+  const goodPrompt=output.hook_output.hookSpecificOutput.updatedInput.prompt;output.hook_output.hookSpecificOutput.updatedInput.prompt+='changed';assert.throws(()=>a.agentInputOutputLimit(output));output.hook_output.hookSpecificOutput.updatedInput.prompt=goodPrompt;
+  windowSHA='a'.repeat(64);assert.throws(()=>a.agentInputOutputLimit(output));windowSHA='1'.repeat(64);
+  for(const patch of [{nonce:'b'.repeat(64)},{pointer_sha256:'c'.repeat(64)},{tool_use_id:'foreign-id'},{raw_arguments_sha256:'d'.repeat(64)},{effective_arguments:{...full,prompt:'foreign'}}])assert.throws(()=>a.checkedAgentProjection(row,'pre',raw,{...projection,...patch}));
+  assert.throws(()=>a.checkedAgentProjection(row,'post',raw,projection));assert.throws(()=>a.checkedAgentProjection(row,'pre',raw,null));
+  for(const key of ['request_sha256','claim_generation','begin_checksum','lease_generation','host_session_sha256','dispatch_id']){const old=ref[key];ref[key]=key.endsWith('sha256')||key==='begin_checksum'?'e'.repeat(64):'foreign';assert.throws(()=>a.checkedAgentProjection(row,'pre',raw,projection));ref[key]=old;}
+  for(const patch of [{pid:102,started:'1000'},{pid:101,started:'2000'}])assert.throws(()=>a.clientAgentInput(ref,raw,{parent:patch}));
+  const sources=row.enrollment.liveSources;row.enrollment.liveSources={foreign:'f'.repeat(64)};assert.throws(()=>a.checkedAgentProjection(row,'pre',raw,projection));row.enrollment.liveSources=sources;
+  const pointerBytes=fs.readFileSync(pointerFile),sealedBytes=fs.readFileSync(sealedFile);fs.appendFileSync(pointerFile,' ');assert.throws(()=>a.checkedAgentProjection(row,'pre',raw,projection));fs.writeFileSync(pointerFile,pointerBytes);
+  fs.appendFileSync(sealedFile,' ');assert.throws(()=>a.clientAgentInput(ref,raw,who));fs.writeFileSync(sealedFile,sealedBytes);
+  fs.writeFileSync(sealedFile,Buffer.alloc(1048577));assert.throws(()=>a.clientAgentInput(ref,raw,who));fs.writeFileSync(sealedFile,sealedBytes);
+  const linked=path.join(root,'linked-seal');fs.linkSync(sealedFile,linked);assert.throws(()=>a.clientAgentInput(ref,raw,who));fs.unlinkSync(linked);
+  aclRefused=true;assert.throws(()=>a.clientAgentInput(ref,raw,who));aclRefused=false;
+  row.agentWire.tool_use_id=raw.tool_use_id;assert.throws(()=>a.checkedAgentProjection(row,'pre',raw,projection));row.agentWire.tool_use_id=null;
+  assert.equal(a.clientAgentInput(ref,{...raw,tool_input:full},who),null,'legacy full input remains unchanged');
+  const prefixedFull={...full,prompt:'forge-native-agent-input:v1:legacy project-template prompt'};put(sealedFile,{...row.sealed,arguments:prefixedFull});assert.equal(a.clientAgentInput(ref,{...raw,tool_input:prefixedFull},who),null,'exact full legacy seal wins over prefix classification');assert.throws(()=>a.clientAgentInput(ref,{...raw,tool_input:{...prefixedFull,prompt:prefixedFull.prompt+'changed'}},who));fs.writeFileSync(sealedFile,sealedBytes);
+  // Exact existing handoff validator: no authority is created by Read(taskfile)
+  // or by an auto-background response with empty stdout.
+  const prepared=Buffer.from('{"status":"pending-host"}\n'),post={hook_event_name:'PostToolUse',tool_name:'Bash',tool_use_id:'prepare-id',tool_response:{stdout:prepared.toString(),stderr:'',interrupted:false,isImage:false}};
+  assert.equal(a.validateInitialPreparePost(post,prepared,hash(prepared)),'prepare-id');assert.throws(()=>a.validateInitialPreparePost({...post,tool_name:'Read'},prepared,hash(prepared)));assert.throws(()=>a.validateInitialPreparePost({...post,tool_response:{...post.tool_response,stdout:''}},prepared,hash(prepared)));
+  const key=Buffer.alloc(32,7),auth={agent_input_sha256:digest(projection)},mac=a.macLive(key,auth);a.checkLiveMac(key,auth,mac.toString('hex'));assert.throws(()=>a.checkLiveMac(key,{agent_input_sha256:'0'.repeat(64)},mac.toString('hex')));
+  assert.equal(copy.exports.LIMIT.header,2048);assert.equal(copy.exports.LIMIT.body,1048576);assert.equal(hash(fs.readFileSync(filename)),hash(source));
+  console.log('PASS Agent materialization DATA: producer pointer/exact effective input/legacy/replay/bindings/file/ACL/bounds/handoff; no Native authority or I6');
+ }finally{assert.equal(fs.readFileSync(path.join(root,'OWNED'),'utf8'),marker);assert.equal(path.dirname(root),fs.realpathSync.native(os.tmpdir()));assert(!fs.lstatSync(root).isSymbolicLink());fs.rmSync(root,{recursive:true,force:true});}
+}
+
 async function main({partialPublication=false,manifestOnly=false}={}){
+  await assertAgentMaterializationData();
   await assertSynchronousPreludeWiring();
   await assertLiveIPCTimeoutDiagnostics();
   assertBridgeCohortSelectors();
@@ -575,6 +621,7 @@ if(require.main===module){
   const kind=process.argv[2],file=process.argv[3];
   if(kind==='--fixture-worker')fixtureWorker(JSON.parse(fs.readFileSync(file,'utf8')));
   else if(kind==='--manifest-spool-only')assertManifestSpoolBounds().then(()=>main({manifestOnly:true})).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
+  else if(kind==='--agent-materialization-data-only')assertAgentMaterializationData().catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
   else if(kind==='--prepare-budget-only')assertPrepareBudgetRegressions();
   else if(kind==='--synchronous-prelude-only')assertSynchronousPreludeWiring().catch(e=>{console.error(e.code||'prelude-data-failed');process.exitCode=1;});
   else if(kind==='--fixture-host')fixtureHost(JSON.parse(fs.readFileSync(file,'utf8'))).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});

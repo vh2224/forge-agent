@@ -1,6 +1,26 @@
 'use strict';
 const assert=require('assert/strict'),fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process'),crypto=require('crypto');
 
+async function assertAgentHookOutputData(){
+ // Execute the actual selected native-live branch with private input/output
+ // and explicit resolver/window/Bridge DATA facades; no OS/owner authority.
+ const vm=require('vm'),{EventEmitter}=require('events'),source=fs.readFileSync(path.join(__dirname,'forge-hook.js'),'utf8'),start=source.indexOf("if (phase === 'native-live') {"),end=source.indexOf("if (phase === '--native-host-relay')",start);assert(start>=0&&end>start);const selected=source.slice(start,end);
+ async function run({owner=true,window=true,wire=true,typed=false,brand=true,bytes=20000,limit=1048576}={}){
+  const stdin=new EventEmitter(),output=[],errors=[];let brandCalls=0,relayCalls=0,timers=[];
+  const proc={argv:['node','hook','native-live','pre'],stdin,stdout:{write:b=>output.push(b)},stderr:{write:b=>errors.push(b)},exitCode:0};
+  const hook_output=typed?{hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',updatedInput:{prompt:'x'.repeat(bytes)}}}:{padding:'x'.repeat(bytes)};
+  const bridge={async relayCurrentHostHook(){relayCalls++;return{exit_code:0,hook_output};},agentInputOutputLimit(){brandCalls++;if(!brand)throw Object.assign(Error('unproved'),{code:'native-host-agent-input-output-unproved'});return limit;}};
+  vm.compileFunction(selected,['phase','process','Buffer','path','resolveOwnerDir','loadCoreModule','__filename','setTimeout','clearTimeout'],{filename:'TEST-selected-native-live.js'})('native-live',proc,Buffer,path,()=>owner?__dirname:null,name=>name==='forge-owner-transport-window.js'?{observed:()=>window?{binding:{native_host_relay:{}}}:null}:bridge,path.join(__dirname,'forge-hook.js'),fn=>{timers.push(fn);return fn;},()=>{});
+  const raw={cwd:__dirname,session_id:'TEST-only',hook_event_name:'PreToolUse',tool_name:'Agent',tool_input:{prompt:wire?'forge-native-agent-input:v1:'+'a'.repeat(64):'legacy-full'}};stdin.emit('data',Buffer.from(JSON.stringify(raw)));stdin.emit('end');await new Promise(resolve=>setImmediate(resolve));return{proc,output,errors,brandCalls,relayCalls};
+ }
+ let r=await run({typed:true});assert.equal(r.proc.exitCode,0);assert.equal(r.brandCalls,1);assert(Buffer.byteLength(r.output.join(''))>16384);
+ for(const options of [{typed:false},{typed:true,brand:false},{typed:true,bytes:1048577},{typed:true,limit:2097152}]){r=await run(options);assert.notEqual(r.proc.exitCode,0);assert(!r.output.join('').includes('updatedInput'));}
+ for(const options of [{owner:false},{window:false}]){r=await run(options);assert.notEqual(r.proc.exitCode,0);assert.equal(r.relayCalls,0);}
+ r=await run({wire:false,window:false});assert.equal(r.output.join(''),'{}\n');assert.equal(r.proc.exitCode,0);
+ console.log('PASS Agent hook typed-output DATA: default16KiB/typed1MiB/brand/window fail-closed; not Native admission');
+}
+if(process.argv[2]==='--agent-materialization-data-only'){assert.deepEqual(process.argv.slice(2),['--agent-materialization-data-only']);assertAgentHookOutputData().catch(e=>{console.error(e.code||e.message);process.exitCode=1;});return;}
+
 // Real proposed functions; OS/version/require.main are explicit TEST facades.
 // No Claude, PowerShell, provider or real owner authority is invoked.
 function assertOriginalBootstrapResumeData(){
@@ -69,6 +89,8 @@ finally{process.env=savedActualEnv;assert.equal(fs.readFileSync(path.join(root,'
 
 }
 if(process.argv[2]==='--bootstrap-resume-data-only'){assert.deepEqual(process.argv.slice(2),['--bootstrap-resume-data-only']);module.exports.bootstrapResumeDataResult=assertOriginalBootstrapResumeData();return;}
+const agentInputData=cp.spawnSync(process.execPath,[__filename,'--agent-materialization-data-only'],{cwd:__dirname,encoding:'utf8',windowsHide:true,timeout:20000,maxBuffer:4096});
+assert.equal(agentInputData.error,undefined);assert.equal(agentInputData.signal,null);assert.equal(agentInputData.status,0,'Agent typed-output DATA child joined');assert.equal(agentInputData.stderr,'');console.log(agentInputData.stdout.trimEnd());
 const resumeData = cp.spawnSync(process.execPath,[__filename,'--bootstrap-resume-data-only'],{
   cwd:__dirname,encoding:'utf8',windowsHide:true,timeout:20000,maxBuffer:4096
 });

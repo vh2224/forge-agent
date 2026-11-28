@@ -596,18 +596,25 @@ if (phase === 'native-live') {
         }
       }
       const owner = resolveOwnerDir(data.cwd, data.session_id);
-      if (!owner) { if (!done) { done = true; process.stdout.write('{}\n'); } return; }
+      const wireIntent = data.tool_name === 'Agent' && typeof data.tool_input?.prompt === 'string' && data.tool_input.prompt.startsWith('forge-native-agent-input:v1:');
+      if (!owner) { if (wireIntent) throw Object.assign(new Error('native-host-agent-wire-unbound'), { code: 'native-host-agent-wire-unbound' }); if (!done) { done = true; process.stdout.write('{}\n'); } return; }
       const windows = loadCoreModule('forge-owner-transport-window.js');
       if (typeof windows?.observed !== 'function') throw Object.assign(new Error('native-host-hook-window-unavailable'), { code: 'native-host-hook-window-unavailable' });
       const observed = windows.observed(owner);
-      if (!observed?.binding?.native_host_relay) { if (!done) { done = true; process.stdout.write('{}\n'); } return; }
+      if (!observed?.binding?.native_host_relay) { if (wireIntent) throw Object.assign(new Error('native-host-agent-wire-unbound'), { code: 'native-host-agent-wire-unbound' }); if (!done) { done = true; process.stdout.write('{}\n'); } return; }
       const bridge = loadCoreModule('forge-native-host-bridge.js');
       if (typeof bridge?.relayCurrentHostHook !== 'function') throw Object.assign(new Error('native-host-live-relay-unavailable'), { code: 'native-host-live-relay-unavailable' });
       const reply = await bridge.relayCurrentHostHook({ owner, phase: livePhase, capture, hookSource: __filename });
       if (!reply || typeof reply !== 'object' || ![0, 2].includes(reply.exit_code)
-          || !reply.hook_output || typeof reply.hook_output !== 'object' || Array.isArray(reply.hook_output)
-          || Buffer.byteLength(JSON.stringify(reply.hook_output)) > 16384)
+          || !reply.hook_output || typeof reply.hook_output !== 'object' || Array.isArray(reply.hook_output))
         throw Object.assign(new Error('native-host-live-relay-response'), { code: 'native-host-live-relay-response' });
+      let outputLimit = 16384; // Generic hook JSON cap is unchanged.
+      if (reply.hook_output.hookSpecificOutput && Object.hasOwn(reply.hook_output.hookSpecificOutput, 'updatedInput')) {
+        if (typeof bridge.agentInputOutputLimit !== 'function') throw Object.assign(new Error('native-host-agent-input-output-unproved'), { code: 'native-host-agent-input-output-unproved' });
+        outputLimit = bridge.agentInputOutputLimit(reply);
+        if (outputLimit !== 1048576) throw Object.assign(new Error('native-host-agent-input-output-unproved'), { code: 'native-host-agent-input-output-unproved' });
+      }
+      if (Buffer.byteLength(JSON.stringify(reply.hook_output)) > outputLimit) throw Object.assign(new Error('native-host-live-relay-response'), { code: 'native-host-live-relay-response' });
       if (!done) { done = true; process.stdout.write(JSON.stringify(reply.hook_output) + '\n'); process.exitCode = reply.exit_code; }
     }).catch(refuse);
   });
