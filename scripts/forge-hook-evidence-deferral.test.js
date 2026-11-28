@@ -134,9 +134,15 @@ try{
  fs.writeFileSync(path.join(installed,'forge-workspace.js'),"exports.resolveOwner=()=>process.env.TEST_TRANSPORT_OWNER||null;exports.isProject=()=>true;");
  fs.writeFileSync(path.join(installed,'forge-owner-transport-window.js'),"exports.observed=()=>process.env.TEST_TRANSPORT_WINDOW==='live'?{binding:{native_host_relay:{protocol_version:1}}}:null;");
  fs.writeFileSync(path.join(installed,'forge-native-host-bridge.js'),String.raw`
- const fs=require('fs');
+ const fs=require('fs'),assert=require('assert/strict');
  exports.relayCurrentHostHook=async function(input){
+  const raw=JSON.parse(input.capture);assert.deepEqual(input.routing,{cwd:raw.cwd,session_id:raw.session_id});
   fs.writeFileSync(process.env.TEST_CAPTURE,input.capture);
+  // TEST DATA has no locator or authority. The Hook delegates; this Bridge facade owns no-window policy.
+  if(!input.owner||process.env.TEST_TRANSPORT_WINDOW!=='live'){
+   if(raw.tool_name==='Agent'&&typeof raw.tool_input?.prompt==='string'&&raw.tool_input.prompt.startsWith('forge-native-agent-input:v1:'))throw Object.assign(Error('TEST unbound wire'),{code:'native-host-agent-wire-unbound'});
+   return{exit_code:0,hook_output:{}};
+  }
   const mode=process.env.TEST_IPC_DIAGNOSTIC;
   if(mode){
    const marker='PRIVATE_DIAGNOSTIC_MUST_NOT_ESCAPE',error=Object.assign(Error(marker),{code:mode==='other-code'?'native-host-test-other':'native-host-live-ipc-cap'}),touch=()=>{fs.writeFileSync(process.env.TEST_GETTER_CAPTURE,'getter-read');throw Error(marker);};
@@ -192,13 +198,14 @@ try{
  for(const [input,code] of [[Buffer.from('null'),'native-host-hook-routing'],[Buffer.from('{'),'native-host-hook-json'],[Buffer.from([0xff]),'native-host-hook-utf8'],[Buffer.alloc(2*1024*1024+1,32),'native-host-hook-input-limit']]){
    const r=transport(input);assert.equal(r.status,2);assert(r.stderr.includes(code));assert(!fs.existsSync(captureFile),'invalid capture never invokes relay');assert.deepEqual(JSON.parse(r.stdout),{});
  }
- const inert=transport(exact,{TEST_TRANSPORT_WINDOW:'none'});assert.equal(inert.status,0);assert(!fs.existsSync(captureFile));
+ const inert=transport(exact,{TEST_TRANSPORT_WINDOW:'none',TEST_REPLY:'2'});assert.equal(inert.status,0);assert.deepEqual(JSON.parse(inert.stdout),{});assert(fs.readFileSync(captureFile).equals(exact),'ordinary no-window capture is delegated byte-exact to Bridge DATA, not admitted');
+ const unboundWirePayload=Buffer.from(JSON.stringify({...payload,tool_name:'Agent',tool_input:{prompt:'forge-native-agent-input:v1:'+'a'.repeat(64)}})),unboundWire=transport(unboundWirePayload,{TEST_TRANSPORT_WINDOW:'none'});assert.equal(unboundWire.status,2);assert.match(unboundWire.stderr,/native-host-agent-wire-unbound/);assert.deepEqual(JSON.parse(unboundWire.stdout),{});assert(fs.readFileSync(captureFile).equals(unboundWirePayload),'unbound Agent WIRE reaches Bridge DATA refusal, not typed output');
  const literal=value=>'"'+value.split(path.sep).join('/')+'"';
  const inputFile=path.join(lab,'initial-owner-input.json');fs.writeFileSync(inputFile,'{}');
  const prepareCommand=literal(fs.realpathSync.native(process.execPath))+' '+literal(actualBridge)+' prepare --input '+literal(inputFile);
  function noWindowPre(command){return transport(Buffer.from(JSON.stringify({...payload,tool_name:'Bash',tool_input:{command}})),{TEST_TRANSPORT_OWNER:'',TEST_TRANSPORT_WINDOW:'none'});}
- const validPrepare=noWindowPre(prepareCommand);assert.equal(validPrepare.status,0,validPrepare.stderr);assert(!fs.existsSync(captureFile),'syntax acceptance never calls live relay');
- const ordinary=noWindowPre('echo ordinary-non-native');assert.equal(ordinary.status,0,ordinary.stderr);assert(!fs.existsSync(captureFile));
+ const validPrepare=noWindowPre(prepareCommand);assert.equal(validPrepare.status,0,validPrepare.stderr);assert.deepEqual(JSON.parse(validPrepare.stdout),{});assert.deepEqual(JSON.parse(fs.readFileSync(captureFile)),{...payload,tool_name:'Bash',tool_input:{command:prepareCommand}},'pure syntax acceptance delegates custody to Bridge DATA; it grants no preparation authority');
+ const ordinary=noWindowPre('echo ordinary-non-native');assert.equal(ordinary.status,0,ordinary.stderr);assert.deepEqual(JSON.parse(ordinary.stdout),{});assert.deepEqual(JSON.parse(fs.readFileSync(captureFile)),{...payload,tool_name:'Bash',tool_input:{command:'echo ordinary-non-native'}},'ordinary no-owner/no-window data is delegated and inert');
  for(const command of [prepareCommand.replace(/"/g,"'"),'env X=1 '+prepareCommand,prepareCommand+'; echo suffix',prepareCommand+' && echo suffix',prepareCommand+' | cat',prepareCommand+' > redirected',prepareCommand+' --extra yes',prepareCommand.replace(literal(inputFile),'"relative-input.json"')]){
    const denied=noWindowPre(command);assert.equal(denied.status,2,command);assert.match(denied.stderr,/native-host-initial-prepare-command/);assert(!fs.existsSync(captureFile));assert.deepEqual(JSON.parse(denied.stdout),{});
  }

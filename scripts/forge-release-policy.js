@@ -13,8 +13,8 @@ const POLICY = {
   workflows: {
     ci: {
       filename: 'ci.yml', path: '.github/workflows/ci.yml',
-      blob_oid: 'fcd57b2d36faa188b4a3de5fe36a5e5b0a7fe315',
-      blob_sha256: '8db0c9aea970865bb5eca90666d6e9374c661455703aa399c6192f2367b961bb',
+      blob_oid: '58bb66acd51df0a927b4dc5befabf782ef084efc',
+      blob_sha256: 'cb3f46adf3e998e50eda4772cd3c31d675a2725f45876fbfd1ddcd274522871e',
       jobs: [
         { key: 'operational-offline', kind: 'native', needs: [],
           name: 'Offline ${{ matrix.host }} / ${{ matrix.platform }}',
