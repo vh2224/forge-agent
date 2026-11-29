@@ -42,9 +42,9 @@ function createOwnedMockTracker() {
     live: () => [...children],
   };
 }
-function loadTrackedAppServerClient() {
+function loadTrackedAppServerClient(transformSource) {
   const filename = require.resolve('./forge-appserver-client');
-  assert.strictEqual(require.cache[filename], undefined, 'fixture spawn tracking must precede the original client import');
+  if (!transformSource) assert.strictEqual(require.cache[filename], undefined, 'fixture spawn tracking must precede the original client import');
   const originalSpawn = childProcess.spawn;
   childProcess.spawn = function(command, args, options) {
     const child = originalSpawn.call(childProcess, command, args, options);
@@ -53,7 +53,13 @@ function loadTrackedAppServerClient() {
         && options?.env?.FORGE_APPSERVER_REGISTRY_FILE === activeRegistryFile) ownedMocks.track(child);
     return child;
   };
-  try { return require(filename); } finally { childProcess.spawn = originalSpawn; }
+  try {
+    if (!transformSource) return require(filename);
+    const Module = require('module'), copy = new Module(filename + '#ready-ceiling-fixture', module);
+    copy.filename = filename; copy.paths = Module._nodeModulePaths(path.dirname(filename));
+    copy._compile(transformSource(fs.readFileSync(filename, 'utf8').replace(/^\uFEFF/, '').replace(/^#![^\n]*(?:\n|$)/, ''), copy), filename);
+    return copy.exports;
+  } finally { childProcess.spawn = originalSpawn; }
 }
 
 function makeTempDir() {
@@ -766,7 +772,42 @@ async function measureHandshakeMs(mock, dir) {
  * (the same observable symptom, SKIPPED_NO_TURN_ID) still fails on attempt one.
  * No assertion is relaxed anywhere: every caller asserts exactly what it did before.
  */
-async function runTimedOutTurn({ mock, dir, mode, label, budget, graceFactor, wantPid = false, wantGrandchild = false }) {
+// TEST-only deterministic ceiling; existing tracked loader retains child ownership.
+async function startReadyTimedOutTurn(options) {
+  let now = 0, ready = false, fire;
+  const client = loadTrackedAppServerClient((raw, copy) => {
+    const anchor = 'timer = setTimeout(() => terminateTurn(() => ceilingError()), timeoutMs);';
+    assert.strictEqual(raw.split(anchor).length, 2, 'exact ORIGINAL backstop statement');
+    copy.fixtureReadyCeiling = callback => { fire = callback; };
+    return raw.replace(anchor, 'timer = null; module.fixtureReadyCeiling(() => terminateTurn(() => ceilingError()));');
+  });
+  const controller = new AbortController();
+  let rejectGuard;
+  const hardFailure = new Promise((resolve, reject) => { rejectGuard = reject; });
+  const expire = () => {
+    rejectGuard(new Error('TEST-only deterministic ceiling guard expired'));
+    try { controller.abort(); } catch { /* independent rejection already issued */ }
+  };
+  let guard = setTimeout(expire, 20000); // Existing startup allowance, failure only.
+  try {
+    const session = client.startAppServerTurn({ ...options, signal: controller.signal, clock: () => now,
+      onEvent(message) {
+        if (!ready && message.method === 'turn/started' && message.params?.turn?.id === 'turn-1') {
+          assert.strictEqual(typeof fire, 'function');
+          ready = true; clearTimeout(guard);
+          guard = setTimeout(expire, 20000 + (options.interruptGraceMs ?? INTERRUPT_GRACE_MS));
+          now = Math.ceil(options.timeoutMs); fire(); // Tail guard is armed BEFORE fire.
+        }
+      },
+    });
+    return await Promise.race([session, hardFailure]);
+  } catch (error) {
+    assert(ready, 'fixture must consume canonical turn/started before ignored-interrupt grace');
+    throw error;
+  } finally { clearTimeout(guard); }
+}
+
+async function runTimedOutTurn({ mock, dir, mode, label, budget, graceFactor, wantPid = false, wantGrandchild = false, readyCeiling = false }) {
   let timeoutMs = Math.max(90, Math.round(budget));
   for (let attempt = 1; attempt <= 4; attempt += 1) {
     const stem = path.join(dir, `${label}-${attempt}`);
@@ -785,7 +826,7 @@ async function runTimedOutTurn({ mock, dir, mode, label, budget, graceFactor, wa
     const interruptGraceMs = Math.max(120, Math.round(timeoutMs * graceFactor));
     let error;
     try {
-      await startAppServerTurn({ cmd: process.execPath, args: [mock], cwd: dir, timeoutMs, interruptGraceMs, env });
+      await (readyCeiling ? startReadyTimedOutTurn : startAppServerTurn)({ cmd: process.execPath, args: [mock], cwd: dir, timeoutMs, interruptGraceMs, env });
     } catch (caught) { error = caught; }
     assert(error, `${label}: expected a rejected session`);
     const log = readLog(logFile);
@@ -817,14 +858,17 @@ async function testInterruptOutcomeEnum() {
 // unchanged, the outcome is NAMED, and the SIGKILL fallback still takes the whole group.
 async function testInterruptIgnored(mock, dir, budget) {
   const run = await runTimedOutTurn({
-    mock, dir, mode: 'interrupt-ignored', label: 'ignored', budget, graceFactor: 1.35,
+    mock, dir, mode: 'interrupt-ignored', label: 'ignored', budget, graceFactor: 1.35, readyCeiling: true,
     wantPid: true, wantGrandchild: true,
   });
   const error = run.error;
   assert.match(error.message, timeoutMessagePattern(run.timeoutMs));
   assert.strictEqual(error.interrupt, INTERRUPT_OUTCOMES.GRACE_EXPIRED);
   assert.strictEqual(error.turnId, 'turn-1');
-  assert(run.log.some(entry => entry.method === 'turn/interrupt'), 'the server must have received turn/interrupt');
+  const peerStarted = run.log.findIndex(entry => entry.method === 'turn/start');
+  const peerInterrupt = run.log.findIndex(entry => entry.method === 'turn/interrupt');
+  assert(peerStarted >= 0 && peerInterrupt > peerStarted, 'peer received interrupt after turn/start');
+  assert.deepStrictEqual(run.log[peerInterrupt].params, { threadId: 'thread-1', turnId: 'turn-1' });
   const pid = await readPidFileWhenWritten(run.pidFile, 'mock must have recorded its pid');
   const grandchildPid = await readPidFileWhenWritten(run.grandchildPidFile, 'mock must have spawned a grandchild');
   await waitForDeath(pid, 'SIGKILL must remain the fallback after the grace expires');

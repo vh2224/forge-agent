@@ -87,7 +87,11 @@ try {
   const concurrent = Array.from({ length: 5 }, (_, i) => calibration.propose(concurrentId,
     { initial_sample_ms: 100 + i, gap_sample_ms: 200 + i }));
   const results = await concurrentCommits([...concurrent, concurrent[0]]);
-  assert(results.every(result => result.committed || result.diagnostic === 'calibration-busy'));
+  const allowed = results.every(result => result.committed || result.diagnostic === 'calibration-busy');
+  assert(allowed, allowed ? undefined : 'calibration concurrent outcomes ' + JSON.stringify(results.map((result, index) => ({
+    index, committed: result.committed === true,
+    diagnostic: result.diagnostic === 'calibration-busy' ? 'busy' : result.diagnostic === 'calibration-binding-invalid' ? 'binding-invalid' : result.diagnostic === 'calibration-unavailable' ? 'unavailable' : 'unknown',
+  }))));
   const uniqueAccepted = new Set([...concurrent, concurrent[0]]
     .filter((_, index) => results[index].committed).map(proposal => proposal.attempt_sha256));
   assert.equal(calibration.read(concurrentId, options).initial.count, uniqueAccepted.size);

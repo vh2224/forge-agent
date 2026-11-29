@@ -194,8 +194,18 @@ function mutate(options, operation) {
     if (!validStore(store)) return failure('schema-invalid');
     temp = `${location.file}.${process.pid}.${crypto.randomUUID()}.tmp`;
     fs.writeFileSync(temp, JSON.stringify(store, null, 2) + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-    if (!lock.assertOwned(handle)) return failure('lock-lost');
-    fs.renameSync(temp, location.file);
+    // Retry only transient Windows publication contention, under the SAME lock.
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    for (let attempt = 0; ; attempt++) {
+      const fresh = paths(options);
+      if (fresh.root !== location.root || fresh.file !== location.file) throw new Error('personal-namespace-changed');
+      if (!lock.assertOwned(handle)) return failure('lock-lost');
+      try { fs.renameSync(temp, location.file); break; }
+      catch (error) {
+        if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(error.code) || attempt === 2) throw error;
+        Atomics.wait(sleeper, 0, 0, 50 * (attempt + 1));
+      }
+    }
     return result;
   };
   try { result = perform(); } catch (error) { result = failure('write-failed', error); }
