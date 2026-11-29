@@ -344,8 +344,14 @@ function boundedBytes(file, max, code) {
   return value;
 }
 function parsed(raw, code) { try { return JSON.parse(raw); } catch { return fail(code); } }
-function processAlive(pid) {
-  try { process.kill(pid, 0); return true; } catch (error) { return !!error && error.code === 'EPERM'; }
+// Only the broker's exact attached child and its observed terminal event prove this writer ended.
+// A numeric PID can outlive this identity; it is neither a join nor a veto after that proof.
+function joinedProcess(observed) {
+  const child = observed && observed.child, exit = observed && observed.exit;
+  return child instanceof ChildProcess && Number.isSafeInteger(observed.pid) && observed.pid > 0
+    && child.pid === observed.pid && !!exit
+    && ((Number.isSafeInteger(exit.code) && exit.signal === null) || (exit.code === null && typeof exit.signal === 'string' && exit.signal.length > 0))
+    && child.exitCode === exit.code && child.signalCode === exit.signal;
 }
 // The canonical renderer of a member line: ONE JSON object rendered by JSON.stringify plus one
 // trailing newline. Raw text, other whitespace, a second line or a bare value is never signed.
@@ -663,7 +669,7 @@ async function startBatchBroker(batchHandle, members, paths = {}) {
         const residual = retainedRef.residual === undefined ? null : residualMetadata(retainedRef.residual);
         const writer = processes.get(member.member_ref);
         if (!writer) fail('broker-member-join-required');
-        if (!writer.exit || processAlive(writer.pid)) fail('broker-member-writer-live');
+        if (!joinedProcess(writer)) fail('broker-member-writer-live');
         const anchor = await call('member-response', { member_ref: member.member_ref, ...Object.fromEntries(RETAINED_KEYS.map(key => [key, retainedRef[key]])), ...(residual ? {residual} : {}) });
         if (verifyAnchor(manifest, registry, anchor).member_ref !== member.member_ref) fail('broker-anchor-invalid');
         const file = anchorFile(directory, member), existing = boundedBytes(file, MAX_LINE_BYTES, 'broker-response-anchor-conflict');
@@ -680,7 +686,7 @@ async function startBatchBroker(batchHandle, members, paths = {}) {
       if (!(processHandle instanceof ChildProcess) || !Number.isSafeInteger(processHandle.pid) || processHandle.pid <= 0
           || processHandle.exitCode !== null || processHandle.signalCode !== null) fail('broker-process-invalid');
       if (processes.has(member.member_ref)) fail('broker-member-writer-exists');
-      const observed = { pid: processHandle.pid, exit: null };
+      const observed = { pid: processHandle.pid, child: processHandle, exit: null };
       processHandle.once('exit', (code, signal) => { observed.exit = { code, signal }; });
       processes.set(member.member_ref, observed);
       return Object.freeze({ member_ref: member.member_ref, pid: processHandle.pid });
@@ -709,7 +715,7 @@ async function startBatchBroker(batchHandle, members, paths = {}) {
       processes.set(member.member_ref, { writer_state: 'never-started', pid: null, exit: null, reason_code: proof.reason_code });
       return Object.freeze({ member_ref: member.member_ref, writer_state: 'never-started' });
     },
-    /** The execution barrier: every member joined (its attached process exited and is gone). */
+    /** The execution barrier: every member joined (its exact attached process has a correlated terminal event). */
     sealExecutionBarrier(handle, observations) {
       return serial(async () => {
         if (handle !== batchHandle) fail('broker-cohort-handle-required');
@@ -723,8 +729,8 @@ async function startBatchBroker(batchHandle, members, paths = {}) {
           }
           const member = memberOf(observation.handle);
           if (outcomes.has(member.member_ref)) fail('broker-barrier-incomplete');
-          // Join is what this broker observed: the attached process emitted exit and its pid is
-          // gone. A worker report, a boolean or a plain object never stands in for it.
+          // Join is what this broker observed on the exact attached ChildProcess, with matching
+          // terminal fields. A worker report, boolean, plain object or numeric PID never replaces it.
           const observed = processes.get(member.member_ref);
           if (!observed) fail('broker-barrier-join-required');
           if (observed.writer_state === 'never-started') {
@@ -733,7 +739,7 @@ async function startBatchBroker(batchHandle, members, paths = {}) {
               writer_state: 'never-started', reason_code: observed.reason_code, pid: null, exit_code: null, signal: null });
             continue;
           }
-          if (!observed.exit || processAlive(observed.pid)) fail('broker-barrier-writer-live');
+          if (!joinedProcess(observed)) fail('broker-barrier-writer-live');
           if ((['retained','residual'].includes(observation.outcome)) !== anchors.has(member.member_ref)) fail('broker-barrier-outcome-mismatch');
           const anchor = anchors.get(member.member_ref);
           if ((observation.outcome === 'residual') !== !!anchor?.residual) fail('broker-barrier-outcome-mismatch');

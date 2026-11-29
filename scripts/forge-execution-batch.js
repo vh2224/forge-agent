@@ -2072,14 +2072,18 @@ function errorCode(error, fallback) {
   return ERROR_CODE.test(code) ? code : fallback;
 }
 function childExited(child) { return child.exitCode !== null || child.signalCode !== null; }
-// The broker's own liveness predicate, inverted: the pid no longer exists.
-function processGone(pid) {
-  try { process.kill(pid, 0); return false; } catch (error) { return !error || error.code !== 'EPERM'; }
+// Match the lexical event to the exact owned child; PID visibility is not process identity.
+function joinedChild(child, observed) {
+  const exit = observed && observed.exit;
+  return child instanceof ChildProcess && !!observed && observed.child === child
+    && Number.isSafeInteger(observed.pid) && observed.pid > 0 && child.pid === observed.pid && !!exit
+    && ((Number.isSafeInteger(exit.code) && exit.signal === null) || (exit.code === null && typeof exit.signal === 'string' && exit.signal.length > 0))
+    && child.exitCode === exit.code && child.signalCode === exit.signal;
 }
-async function joinedWithin(child, ms) {
+async function joinedWithin(child, ms, observed) {
   const deadline = Date.now() + ms;
   for (;;) {
-    if (childExited(child) && processGone(child.pid)) return true;
+    if (joinedChild(child, observed)) return true;
     if (Date.now() >= deadline) return false;
     await new Promise(resolve => setTimeout(resolve, 25));
   }
@@ -2232,7 +2236,7 @@ function memberRuntime(member, stream) {
 // One member of the run: its bound request, its own AbortController, its process scope (the one
 // attached writer) and the control a host uses to cancel THIS member only.
 function memberLane(manifest, member, handle, request, controller, stream, leaseCheckpoint = () => {}) {
-  const state = { broker: null, child: null, attemptedChild: null, attached: null, started: false, settled: false, aborted: false,
+  const state = { broker: null, child: null, attemptedChild: null, attached: null, writer: null, started: false, settled: false, aborted: false,
     spawnAttempted: false, spawnClosed: false, neverStartedReason: null };
   const terminate = () => {
     const child=state.child || state.attemptedChild;
@@ -2282,8 +2286,8 @@ function memberLane(manifest, member, handle, request, controller, stream, lease
     async joinWriter() {
       const child=state.child || state.attemptedChild;
       if (!child || !Number.isSafeInteger(child.pid) || child.pid<=0) refuse('batch-member-no-start-unproven', member.task_id);
-      let joined=await joinedWithin(child,JOIN_GRACE_MS);
-      if(!joined){terminate();joined=await joinedWithin(child,JOIN_KILL_MS);}
+      let joined=await joinedWithin(child,JOIN_GRACE_MS,state.writer);
+      if(!joined){terminate();joined=await joinedWithin(child,JOIN_KILL_MS,state.writer);}
       if(!joined)refuse('batch-member-writer-live',member.task_id);
       return Object.freeze({joined:true,pid:child.pid});
     },
@@ -2301,6 +2305,9 @@ function memberLane(manifest, member, handle, request, controller, stream, lease
       if (state.child === child) return state.attached;
       if (state.child) refuse('batch-member-writer-exists', `${member.task_id} already has its one writer`);
       if (!state.broker) refuse('batch-member-broker-required', `${member.task_id} has no open cohort broker`);
+      const observed = { child, pid: child.pid, exit: null };
+      child.once('exit', (code, signal) => { observed.exit = { code, signal }; });
+      state.writer = observed;
       state.attached = state.broker.attachMemberProcess(handle, child);
       state.child = child;
       if (state.aborted) terminate();
@@ -2382,15 +2389,15 @@ async function pooled(lanes, limit, run) {
   await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(limit, lanes.length)) }, () => worker()));
 }
 // The real join of every attached writer, once every member settled: its observed exit and its
-// pid gone. A writer still alive after its grace is terminated (its own tree only) and joined again.
+// correlated terminal child. A writer still alive after its grace is terminated (its own tree only) and joined again.
 async function joinWriters(lanes) {
   for (const lane of lanes) {
     const child = lane.state.child || lane.state.attemptedChild;
     if (!child || !Number.isSafeInteger(child.pid) || child.pid<=0) {
       lane.join = lane.state.spawnClosed || !lane.state.started ? 'not-started' : 'unknown'; continue;
     }
-    let joined = await joinedWithin(child, JOIN_GRACE_MS);
-    if (!joined) { lane.terminate(); joined = await joinedWithin(child, JOIN_KILL_MS); }
+    let joined = await joinedWithin(child, JOIN_GRACE_MS, lane.state.writer);
+    if (!joined) { lane.terminate(); joined = await joinedWithin(child, JOIN_KILL_MS, lane.state.writer); }
     lane.join = joined ? 'joined' : 'live';
   }
 }
@@ -2753,7 +2760,7 @@ function failureCode(lane) {
 }
 
 // A host-only restoration of one retained member's exact bound attempt after the barrier: its one
-// writer joined (the barrier's pid is gone), its roots still its registered worktrees, the request
+// writer joined (its exact child has a correlated terminal event), its roots still its registered worktrees, the request
 // rebuilt from the owner records and the host's own fields must be the saved attempt byte for byte.
 // The handle never provisions, and its lease is the reservation of its begin even past its TTL.
 function restoreMember(ctx, lane, route) {
