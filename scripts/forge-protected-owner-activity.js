@@ -357,6 +357,22 @@ function createNativeFileLockLedger(owner, request, actor, writes, assertCurrent
   });
 }
 
+// Only the authenticated live relay needs a preparation allowance. This is
+// Owner protection, not a new worker clock or a post-handoff budget grant.
+function nativeOwnerProtectionWindow(route, liveRelay) {
+  const timeout = require('./forge-worker-timeout'), worker = timeout.ceilingFromRoute(route).ms;
+  const workerWindow = timeout.protectedWindowMs(worker);
+  if (!Number.isSafeInteger(worker) || worker < 1 || !workerWindow.covers) fail('protected-owner-window-ceiling-unsupported');
+  const cap = liveRelay ? require('./forge-native-host-profile').prepareTimeoutCapMs() : 0;
+  if (!Number.isSafeInteger(cap) || cap < 0 || liveRelay && cap === 0) fail('protected-owner-preparation-ceiling-invalid');
+  const preparation = Math.min(cap, worker), composite = worker + preparation;
+  const bounded = Math.min(composite, timeout.MAX_PROTECTED_WINDOW_MS - timeout.PROTECTED_WINDOW_GRACE_MS);
+  // At the legacy 90min worker ceiling the same 91min safety maximum remains:
+  // this does NOT promise an additional full 90min after 30min preparation.
+  return Object.freeze({ ...timeout.protectedWindowMs(bounded), worker_ceiling_ms: worker,
+    preparation_ms: preparation, composite_covered: composite + timeout.PROTECTED_WINDOW_GRACE_MS <= timeout.MAX_PROTECTED_WINDOW_MS });
+}
+
 async function withNativeExecutionActivity(request, profileHandle, action) {
   if (typeof action !== 'function' || !request || request.scope !== 'milestone'
       || request.unitType !== 'execute-task' || request.phase !== 'execute'
@@ -419,7 +435,7 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
   }
   const liveRelay = relayReference(initialAdmission);
   const claimSha = roots.digest(run.write_claim), planSha = sha(regular(r.planFile, 2 * 1024 * 1024));
-  const timeout = require('./forge-worker-timeout'), duration = timeout.protectedWindowMs(timeout.ceilingFromRoute(r.route).ms);
+  const timeout = require('./forge-worker-timeout'), duration = nativeOwnerProtectionWindow(r.route, liveRelay !== null);
   if (!duration.covers) fail('protected-owner-window-ceiling-unsupported');
   const recovery = require('./forge-attempt-recovery'), identity = recovery.requestIdentity(recovery.canonicalRequest(r));
   const relative = path.relative(owner, leaseFile).split(path.sep).join('/'), knownLeaseHashes = new Set([sha(initialLeaseBytes)]);

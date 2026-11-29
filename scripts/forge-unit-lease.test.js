@@ -527,6 +527,52 @@ function testProtectedWindowCoversTierCeiling() {
     assert(max.ok, 'the largest tier ceiling plus grace is accepted');
     max.close();
   });
+  // Use the ACTUAL private Activity derivation with the actual canonical
+  // profile cap and worker resolver; no copy of the production arithmetic.
+  const Module = require('module'), activityFile = require.resolve('./forge-protected-owner-activity');
+  const activitySource = fs.readFileSync(activityFile, 'utf8'), copy = new Module(activityFile + '#owner-clock-data', module);
+  copy.filename = activityFile;copy.paths = Module._nodeModulePaths(path.dirname(activityFile));
+  copy._compile(activitySource + '\nmodule.exports.__ownerClockData = nativeOwnerProtectionWindow;\n', activityFile);
+  const derive = copy.exports.__ownerClockData, timeout = require('./forge-worker-timeout');
+  const route = Object.freeze({ tier: 'standard', workers_timeout: 1800, workers_timeout_source: 'tier-default' });
+  const beforeRoute = JSON.stringify(route), workerMs = timeout.ceilingFromRoute(route).ms, plan = derive(route, true);
+  assert.strictEqual(workerMs, 1800000);assert.strictEqual(plan.worker_ceiling_ms, workerMs);
+  assert.strictEqual(plan.preparation_ms, require('./forge-native-host-profile').prepareTimeoutCapMs());
+  assert.strictEqual(plan.duration_ms, 3660000);assert.strictEqual(plan.composite_covered, true);
+  assert.strictEqual(derive(route, false).duration_ms, 1860000, 'nonlive profile protection is unchanged');
+  assert.strictEqual(JSON.stringify(route), beforeRoute, 'no route/worker budget mutation');
+  const maximum = derive({ ...route, workers_timeout: 5400, workers_timeout_source: 'explicit' }, true);
+  assert.strictEqual(maximum.duration_ms, MAX_PROTECTED_WINDOW_MS);assert.strictEqual(maximum.worker_ceiling_ms, 5400000);
+  assert.strictEqual(maximum.composite_covered, false, 'legacy max91 is not a full prep30 plus worker90 grant');
+  assert.strictEqual(derive({ ...route, workers_timeout: 3600, workers_timeout_source: 'explicit' }, true).composite_covered, true);
+  assert.throws(() => derive({ ...route, workers_timeout: 5401, workers_timeout_source: 'explicit' }, true),
+    error => error.code === 'protected-owner-window-ceiling-unsupported', 'reject above old maximum BEFORE clamping');
+  sandbox(cwd => {
+    let now = 1000;const openedAt = now;
+    const acquire = (unit, token) => {const held = lease.acquire(cwd, unit, fixtureOptions(now, 'claude', { ownerToken: token }));assert(held.ok);return held;};
+    const unit = 'execute-task/preparation-and-work', held = acquire(unit, 'owner-clock');
+    const active = lease.openProtectedWindow(cwd, unit, 'owner-clock', held.generation, { now: () => now, durationMs: plan.duration_ms });
+    const expiryUnit = 'execute-task/exact-owner-expiry', expiryHeld = acquire(expiryUnit, 'owner-expiry');
+    const expiry = lease.openProtectedWindow(cwd, expiryUnit, 'owner-expiry', expiryHeld.generation, { now: () => now, durationMs: plan.duration_ms });
+    const oldUnit = 'execute-task/old-worker-only', oldHeld = acquire(oldUnit, 'old-window');
+    const old = lease.openProtectedWindow(cwd, oldUnit, 'old-window', oldHeld.generation, { now: () => now, durationMs: timeout.protectedWindowMs(workerMs).duration_ms });
+    assert(active.ok && expiry.ok && old.ok);assert.strictEqual(active.deadline_at, openedAt + plan.duration_ms);
+    const leaseFile = lease.leaseFile(cwd, unit), retained = fs.readFileSync(leaseFile, 'utf8');
+    now += 23 * 60000;assert(active.heartbeat().ok && old.heartbeat().ok, '23min preparation alone is not worker completion');
+    assert.throws(() => lease.openProtectedWindow(cwd, unit, 'foreign', held.generation, { now: () => now, durationMs: 60000, reuseExisting: true }), /protected-window-active/);
+    assert.throws(() => lease.openProtectedWindow(cwd, unit, 'owner-clock', held.generation, { now: () => now, durationMs: plan.duration_ms, reuseExisting: true }), /protected-window-active/, 'reuse cannot restart a full span after preparation');
+    const borrowed = lease.openProtectedWindow(cwd, unit, 'owner-clock', held.generation, { now: () => now, durationMs: 60000, reuseExisting: true });
+    assert(borrowed.ok && borrowed.borrowed);assert.strictEqual(borrowed.deadline_at, active.deadline_at);assert(borrowed.close().ok);
+    now += 15 * 60000;assert.strictEqual(old.check().ok, false, 'old31min protection expires during the same run');
+    assert(now > openedAt + 1860000);assert.strictEqual(timeout.ceilingFromRoute(route).ms, workerMs);
+    assert(active.heartbeat().ok);lease.assertProtectedWindow(active, cwd, unit);assert.strictEqual(fs.readFileSync(leaseFile, 'utf8'), retained, 'checks do not rewrite or extend the protected lease');
+    assert(active.close().ok, 'same Owner can settle at38min while the original worker30 budget remains unchanged');
+    now = expiry.deadline_at - 1;assert(expiry.check().ok);now++;
+    const expiredFile = lease.leaseFile(cwd, expiryUnit), expiredBytes = fs.readFileSync(expiredFile, 'utf8');
+    assert.strictEqual(expiry.heartbeat().ok, false);assert.throws(() => lease.assertProtectedWindow(expiry, cwd, expiryUnit), /window-invalid/);
+    assert.strictEqual(lease.openProtectedWindow(cwd, expiryUnit, 'owner-expiry', expiryHeld.generation, { now: () => now, durationMs: plan.duration_ms, reuseExisting: true }).reason, 'expired-awaiting-grace');
+    assert.strictEqual(fs.readFileSync(expiredFile, 'utf8'), expiredBytes, 'expiry/reuse cannot rebase or revive a handle');
+  });
 }
 
 main().catch(error => { console.error(error.stack || error); process.exitCode = 1; });
