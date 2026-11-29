@@ -258,6 +258,121 @@ async function withExecutionActivity(request, runtime, action) {
 
 // Native custody is a distinct live scope. No PID, skipped spawn or serialized
 // joined flag can close this window. The caller still owns normal lifecycle.
+// Private live writer ledger. No serialized record creates projection authority.
+function createNativeFileLockLedger(owner, request, actor, writes, assertCurrent) {
+  const api = require('./forge-filelock'), locks = new Map(), chains = new Map(), seen = new Set();
+  const runId = request.runId || request.milestoneId;
+  function enabled() {
+    // Same resolver and defaults as Hook.readFileLocksEnabled; no worker switch.
+    let resolved={};try{const prefs=require('./forge-prefs');if(typeof prefs.readPrefsCached==='function')resolved=prefs.readPrefsCached(owner)||{};}catch{}
+    const isolation=resolved.prefs?.forge_isolation||{},mode=String(isolation.mode||'shared').toLowerCase(),value=isolation.file_locks;
+    return mode!=='worktree'&&(value===undefined?true:value===true||String(value).toLowerCase()==='true');
+  }
+  function refusal(code) { fail('native-owner-filelock-' + code); }
+  function plainData(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype
+        || Reflect.ownKeys(value).some(k => typeof k !== 'string')
+        || Object.values(Object.getOwnPropertyDescriptors(value)).some(d => !Object.hasOwn(d, 'value'))) refusal('input');
+  }
+  function target(raw) {
+    plainData(raw);plainData(raw.tool_input);
+    if (raw.hook_event_name !== 'PreToolUse' || raw.tool_name !== 'Write' || raw.session_id !== actor.sessionId
+        || typeof raw.tool_use_id !== 'string' || !raw.tool_use_id || raw.tool_use_id.length > 128
+        || typeof raw.tool_input.file_path !== 'string' || !path.isAbsolute(raw.tool_input.file_path)) refusal('binding');
+    const absolute = path.resolve(raw.tool_input.file_path), root = request.execution_contract.code_roots.find(r => roots.within(r.path, absolute));
+    if (!root || roots.within(owner, absolute)) refusal('target');
+    const relative = path.relative(root.path, absolute).split(path.sep).join('/');
+    if (relative.split('/').some(p => ['.git','.gsd','.claude','.codex','.agents','.forge-personal'].includes(p))) refusal('target');
+    const resolved = roots.resolvePath(request.execution_contract, { root_id: root.id, path: relative });
+    if (!writes.some(p => roots.covers(p, resolved)) || !request.claim.paths.some(p => roots.covers(p, resolved))) refusal('outside-plan');
+    return resolved.absolute;
+  }
+  function paths(file) {
+    const leasePath = api.lockPathFor(owner, file), match = /^v2-([a-f0-9]{64})\.json$/.exec(path.basename(leasePath));
+    if (!match) refusal('namespace');
+    const compatibility=path.join(owner,'.gsd','.locks','filelock-'+match[1]);
+    return { leasePath, compatibility, operation:compatibility+'-v2', canonical: process.platform === 'win32' ? path.resolve(file).normalize('NFC').toLowerCase() : path.resolve(file).normalize('NFC') };
+  }
+  function entry(file) {
+    let st;try { st = fs.lstatSync(file); } catch (e) { if (e.code === 'ENOENT') return null;throw e; }
+    if (st.isSymbolicLink()) refusal('physical');
+    if (st.isDirectory()) return 'directory';
+    if (!st.isFile() || st.nlink !== 1) refusal('physical');
+    return sha(regular(file, 16384));
+  }
+  function observe(p) {
+    const entries = new Map(), add = file => { const value = entry(file);if (value !== null) entries.set(path.relative(owner, file).split(path.sep).join('/') + (value === 'directory' ? '/' : ''), value); };
+    for (const file of [path.dirname(p.leasePath),path.dirname(p.compatibility),p.leasePath]) add(file);
+    for(const directory of [p.compatibility,p.operation]){add(directory);add(path.join(directory,'metadata.json'));if(fs.existsSync(directory)){
+      const names = fs.readdirSync(directory);if (names.length > 2 || names.some(n => n !== 'metadata.json' && !/^owner-[a-f0-9]{32}$/.test(n))) refusal('compatibility-shape');
+      for (const name of names.filter(n => n !== 'metadata.json')) {const file=path.join(directory,name);if(entry(file)!=='directory')refusal('compatibility-shape');add(file);}
+    }
+    }
+    return entries;
+  }
+  function record(p) {try {return JSON.parse(regular(p.leasePath,16384));} catch (e) {if(e.code==='ENOENT')return null;throw e;}}
+  function owned(state, value) {
+    return value && value.run_id === runId && value.session_id === actor.sessionId && value.file_path === state.paths.canonical
+      && value.intent === 'write' && value.generation === state.generation && value.owner_token === state.token;
+  }
+  function adopt(before, after) {
+    for (const key of new Set([...before.keys(),...after.keys()])) {
+      const from=before.get(key)??null,to=after.get(key)??null;if(from===to)continue;
+      let chain=chains.get(key);if(chain&&chain.at(-1)!==from)refusal('chain-changed');
+      if(!chain){chain=[from];chains.set(key,chain);}chain.push(to);
+    }
+  }
+  function mutate(state, operation, releasing=false) {
+    assertCurrent();const before=observe(state.paths),prior=record(state.paths);let result,error;
+    if(state.acquired&&!owned(state,prior))refusal('ownership-changed');
+    try {result=operation();}catch(e){error=e;}
+    let after,current;try{after=observe(state.paths);current=record(state.paths);}catch(e){state.unresolved=true;state.lastObservedBefore=before;e.native_filelock_partial_effect=true;throw e;}
+    state.lastObservedBefore=before;state.lastObservedAfter=after;
+    const success=releasing?result?.ok===true:result?.acquired===true||result?.ok===true;
+    const proven=releasing?owned(state,prior)&&current===null:owned(state,current);
+    if(proven){adopt(before,after);state.acquired=!releasing;}
+    else if(JSON.stringify([...before].sort())!==JSON.stringify([...after].sort())) {
+      state.unresolved=true;const failure=error||Object.assign(new Error('native-owner-filelock-partial-effect'),{code:'native-owner-filelock-partial-effect'});
+      failure.native_filelock_partial_effect=true;throw failure;
+    }
+    if(error){state.unresolved=true;error.native_filelock_partial_effect=true;throw error;}
+    if(!success||!proven)refusal(String(result?.reason||'refused').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,64));
+    assertCurrent();return true;
+  }
+  return Object.freeze({
+    acquire(raw) {
+      const file=target(raw);if(seen.has(raw.tool_use_id))refusal('tool-reused');seen.add(raw.tool_use_id);
+      assertCurrent();if(!enabled())return false;
+      const bound=paths(file);let state=locks.get(bound.canonical);
+      if(!state){const generation=crypto.randomBytes(16).toString('hex'),token=crypto.randomBytes(16).toString('hex');state={paths:bound,file,generation,token,acquired:false,unresolved:false};locks.set(bound.canonical,state);const minted=[generation,token];return mutate(state,()=>api.acquireFileLock(owner,file,runId,actor.sessionId,{intent:'write',tokenFactory:()=>{if(!minted.length)refusal('mint-overuse');return minted.shift();}}));}
+      if(state.unresolved||!state.acquired)refusal('prior-operation-unsettled');
+      return mutate(state,()=>api.renewFileLock(owner,file,state.token,state.generation));
+    },
+    project(before) {
+      const result={...before};for(const [key,chain]of chains){const value=before[key]??null;if(!chain.includes(value))refusal('baseline-unbound');const after=chain.at(-1);if(after===null)delete result[key];else result[key]=after;}return result;
+    },
+    releaseAll() {
+      for(const state of locks.values()){if(state.unresolved)refusal('prior-operation-unsettled');if(state.acquired)mutate(state,()=>api.releaseFileLockDetailed(owner,state.file,runId,state.token,state.generation),true);}
+    },
+  });
+}
+
+// Only the authenticated live relay needs a preparation allowance. This is
+// Owner protection, not a new worker clock or a post-handoff budget grant.
+function nativeOwnerProtectionWindow(route, liveRelay) {
+  const timeout = require('./forge-worker-timeout'), worker = timeout.ceilingFromRoute(route).ms;
+  const workerWindow = timeout.protectedWindowMs(worker);
+  if (!Number.isSafeInteger(worker) || worker < 1 || !workerWindow.covers) fail('protected-owner-window-ceiling-unsupported');
+  const cap = liveRelay ? require('./forge-native-host-profile').prepareTimeoutCapMs() : 0;
+  if (!Number.isSafeInteger(cap) || cap < 0 || liveRelay && cap === 0) fail('protected-owner-preparation-ceiling-invalid');
+  const preparation = Math.min(cap, worker), composite = worker + preparation;
+  const bounded = Math.min(composite, timeout.MAX_PROTECTED_WINDOW_MS - timeout.PROTECTED_WINDOW_GRACE_MS);
+  // At the legacy 90min worker ceiling the same 91min safety maximum remains:
+  // this does NOT promise an additional full 90min after 30min preparation.
+  return Object.freeze({ ...timeout.protectedWindowMs(bounded), worker_ceiling_ms: worker,
+    preparation_ms: preparation, composite_covered: composite + timeout.PROTECTED_WINDOW_GRACE_MS <= timeout.MAX_PROTECTED_WINDOW_MS });
+}
+
 async function withNativeExecutionActivity(request, profileHandle, action) {
   if (typeof action !== 'function' || !request || request.scope !== 'milestone'
       || request.unitType !== 'execute-task' || request.phase !== 'execute'
@@ -286,6 +401,7 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
   const beginSha = controller.recordChecksum(begin), runId = r.runId || r.milestoneId;
   const run = runs.get(owner, runId), actor = runs.observeHostSession(r.route.host_runtime, run?.session_id);
   if (!actor || !run?.active || run.session_id !== actor.sessionId || run.host_runtime !== actor.hostRuntime) fail('protected-owner-session-required');
+  const fileLocks = createNativeFileLockLedger(owner,r,actor,roots.validatePlan(regular(r.planFile,2*1024*1024).toString('utf8'),r.execution_contract).writes,()=>{assertOwnerAuthority();assertOwnerSurface();assertOwnerAuthority();});
   function relayReference(admission) {
     if (!admission || typeof admission !== 'object' || Array.isArray(admission)
         || Object.getPrototypeOf(admission) !== Object.prototype
@@ -319,7 +435,7 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
   }
   const liveRelay = relayReference(initialAdmission);
   const claimSha = roots.digest(run.write_claim), planSha = sha(regular(r.planFile, 2 * 1024 * 1024));
-  const timeout = require('./forge-worker-timeout'), duration = timeout.protectedWindowMs(timeout.ceilingFromRoute(r.route).ms);
+  const timeout = require('./forge-worker-timeout'), duration = nativeOwnerProtectionWindow(r.route, liveRelay !== null);
   if (!duration.covers) fail('protected-owner-window-ceiling-unsupported');
   const recovery = require('./forge-attempt-recovery'), identity = recovery.requestIdentity(recovery.canonicalRequest(r));
   const relative = path.relative(owner, leaseFile).split(path.sep).join('/'), knownLeaseHashes = new Set([sha(initialLeaseBytes)]);
@@ -424,7 +540,7 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
         directory = path.posix.dirname(directory);
       }
     }
-    return expected;
+    return fileLocks.project(expected);
   }
   function assertOwnerSurface() { if (ownerBefore) execution.assertProtected(owner, projectedOwner(ownerBefore)); }
   function readJoinedCustody() {
@@ -472,6 +588,10 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
         try { assertOwnerAuthority();assertOwnerSurface();assertOwnerAuthority();return true; }
         finally { ingressOwnerChecks = false; }
       });
+    },
+    acquireFileLockForTool(raw) {
+      if(arguments.length!==1)fail('native-owner-filelock-arguments');
+      return enter(()=>fileLocks.acquire(raw));
     },
     async observeJoined(handle) {
       if (arguments.length !== 1 || handle !== profileHandle) fail('native-owner-profile-foreign');
@@ -581,7 +701,7 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
           if (leaseClosed || !leaseWindow?.heartbeat().ok) fail('protected-owner-lease-changed');
           windows.withWindow(ownerWindow, () => {});
         } else if (!settled || !leaseClosed || windows.observed(owner)) fail('native-owner-activity-not-settled');
-        return { ...before, [relative]: expectedLease };
+        return fileLocks.project({ ...before, [relative]: expectedLease });
       });
     },
     async retrySettlement() {
@@ -591,6 +711,7 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
       settling = enter(async () => {
         await scope.reconcile();
         if (publicationAttemptWitness && !publicationWitness) fail('native-owner-publication-pending');
+        fileLocks.releaseAll();
         windows.close(ownerWindow, challenge => {
           assertLive();if (!joinedCustody) fail('protected-owner-writer-unproven');
           return { challenge_sha256: roots.digest(challenge), joined: true, possible_writers: 0,

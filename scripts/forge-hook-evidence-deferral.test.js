@@ -1,6 +1,24 @@
 'use strict';
 const assert=require('assert/strict'),fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process'),crypto=require('crypto');
 
+function createNativeFileLockHookDataRunner() {
+ const vm=require('node:vm'),Module=require('node:module'),hookFile=path.join(__dirname,'forge-hook.js'),source=fs.readFileSync(hookFile,'utf8'),begin=source.indexOf('      let nativeFileLockDeferred=false;'),mark=source.indexOf('Command-rewrite branch',begin),end=source.lastIndexOf('\n',mark);assert(begin>=0&&end>begin);
+ // Import the actual canonical read-only resolver. The Hook's require.main guard
+ // prevents stdin listeners or ordinary hook execution in this private Module.
+ const copy=new Module(hookFile+'#owner-resolver-data',module);copy.filename=hookFile;copy.paths=Module._nodeModulePaths(path.dirname(hookFile));copy._compile(source.replace(/^#![^\n]*\n/,''),hookFile);assert.equal(typeof copy.exports.resolveOwnerDir,'function');
+ // The real exit2 block must send its existing diagnostic on stderr, without
+ // treating this DATA stdout/stderr carrier as a genuine SDK invocation.
+ const terminalBegin=source.indexOf('      if (blockMessage) {'),terminalEnd=source.indexOf('\n      }',terminalBegin)+8;assert(terminalBegin>=0&&terminalEnd>terminalBegin);const terminal=vm.compileFunction(source.slice(terminalBegin,terminalEnd),['blockMessage','process']),sentinel=new Error('TEST-exit2'),stderr=[],stdout=[];assert.throws(()=>terminal('[forge-hook] Bloqueado: TEST-closed-reason',{stderr:{write:s=>stderr.push(s)},stdout:{write:s=>stdout.push(s)},exit:code=>{assert.equal(code,2);throw sentinel;}}),e=>e===sentinel);assert.equal(stderr.join(''),'[forge-hook] Bloqueado: TEST-closed-reason\n');assert.equal(stdout.length,0);
+ const body=source.slice(begin,end)+'\nreturn {blockMessage,nativeFileLockDeferred};';
+ const execute=vm.compileFunction(body,['blockMessage','toolName','toolInput','data','cwd','filelock','runs','sessionId','readFileLocksEnabled','loadCoreModule','resolveRunForSession','path','__filename','resolveOwnerDir'],{filename:'TEST-actual-ordinary-filelock-branch.js'});
+ return ({owner,data,bridge,filelock,runs,runId,hook,enabled=true})=>{
+  let ordinaryCalls=0,resolverCalls=0,resolvedOwner;const handles=[],guarded={...filelock,acquireFileLock(...args){ordinaryCalls++;const result=filelock.acquireFileLock(...args);if(result.acquired)handles.push(result);return result;},touchFileLock(...args){ordinaryCalls++;return filelock.touchFileLock(...args);}};
+  const actualCwd=data.cwd||owner,resolve=(cwd,sid)=>{resolverCalls++;assert.equal(cwd,actualCwd);assert.equal(sid,data.session_id);resolvedOwner=copy.exports.resolveOwnerDir(cwd,sid);return resolvedOwner;};
+  const result=execute(null,data.tool_name,data.tool_input,data,actualCwd,guarded,runs,data.session_id,()=>enabled,name=>{assert.equal(name,'forge-native-host-bridge.js');return bridge;},()=>runs.get(owner,runId),path,hook,resolve);
+  return {...result,ordinaryCalls,handles,caller_cwd:actualCwd,resolver_calls:resolverCalls,resolved_owner:resolvedOwner};
+ };
+}
+
 async function assertAgentHookOutputData(){
  // Execute the actual selected native-live branch with private input/output
  // and explicit resolver/window/Bridge DATA facades; no OS/owner authority.

@@ -127,7 +127,7 @@ test('guard ordering: git push --force is blocked, not rewritten (no rewrite eve
   const poolDir = tmpPoolDir();
   const res = bashPre('git push --force && vitest run', { cwd, env: { FORGE_RESOURCE_POOL_DIR: poolDir } });
   assert.strictEqual(res.status, 2, 'blocked commands exit 2');
-  assert.ok(/Bloqueado/.test(res.stdout), 'block message emitted');
+  assert.ok(/Bloqueado/.test(res.stderr), 'block message emitted');
   const events = readEvents(cwd);
   assert.ok(!events.some((e) => e.event === 'rewrite-applied' || e.event === 'rewrite-skipped'),
     'no rewrite event for a blocked command — the branch never engaged');
