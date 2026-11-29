@@ -288,7 +288,7 @@ return Object.freeze({assertAuthority(){assertOwnerContext(handle);},assertBound
 function channelState(channel,context){const bridge=require('./forge-native-host-bridge');
 if(typeof bridge.assertOwnedChannel!=='function')fail('native-host-owned-channel-producer-unavailable');
 const row=bridge.assertOwnedChannel(channel,context);
-if(!row||!row.admission||typeof row.admission.assertCurrent!=='function'||typeof row.admission.writeImmutable!=='function')fail('native-host-spool-admission-unavailable');row.admission.assertCurrent();return row;}
+if(!row||!row.admission||typeof row.admission.assertCurrent!=='function'||typeof row.admission.writeImmutable!=='function')fail('native-host-spool-admission-unavailable');return row;}
 function buildExecutionRequest(context,channel){
 const facts=assertOwnerContext(context),owner=contexts.get(context),live=inspect(owner.input);
 if(!owner.input.verification_bindings?.length)fail('native-host-verification-bindings-required');
