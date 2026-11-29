@@ -294,7 +294,43 @@ async function testPrivateProcessDirectory() {
       assert.throws(() => lock.acquireProcessSync(parent, 'public', opts), /unsafe process directory/);
       fs.chmodSync(directory, 0o700);
     }
-    await assert.rejects(lock.acquire(parent, 'async', { ...opts, processOwnerOnly: true }), /requires synchronous process ownership/);
+    await assert.rejects(lock.acquire(parent, 'async', { ...opts, processOwnerOnly: true }), /requires non-recovering process ownership/);
+  } finally { process.kill = originalKill; remove(parent); }
+}
+
+async function testAsyncPrivateProcessDirectory() {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'forge async owned process lock-'));
+  const directory = path.join(parent, 'auth'); fs.mkdirSync(directory, { mode: 0o700 });
+  const opts = { processDirectory: directory, processOwnerOnly: true, allowStaleRecovery: false, retries: 3, backoffMin: 1, backoffMax: 2, ttlMs: 1 };
+  const originalKill = process.kill;
+  try {
+    const first = await lock.acquire(parent, 'read', opts);
+    assert.strictEqual(first.lockDir, path.join(directory, 'read'));
+    assert(!fs.existsSync(path.join(parent, '.gsd')), 'no invented Owner/GSD layout');
+    const bytes = fs.readFileSync(lock.metaPath(first.lockDir)); let probes = 0;
+    process.kill = () => { probes++; throw Object.assign(Error('DATA absent'), { code: 'ESRCH' }); };
+    const budget = { remaining_attempts: 2, deadline_ms: Date.now() + 30000 };
+    await assert.rejects(lock.acquire(parent, 'read', { ...opts, now: () => Date.now() + 86400000, acquisitionBudget: budget }), e => e.code === 'LOCK_BUSY');
+    assert.strictEqual(budget.remaining_attempts, 0);
+    assert.strictEqual(probes, 0, 'async private mode never probes/reclaims a dead PID');
+    assert.deepStrictEqual(fs.readFileSync(lock.metaPath(first.lockDir)), bytes, 'expired TTL is retained without stealing');
+    assert.deepStrictEqual(lock.releaseHandle({ ...first, ownerToken: 'foreign' }), { ok: false, reason: 'owner_mismatch' });
+    assert.deepStrictEqual(lock.releaseHandle({ ...first, generation: 'foreign' }), { ok: false, reason: 'owner_mismatch' });
+    const expired = { remaining_attempts: 1, deadline_ms: Date.now() - 1 };
+    await assert.rejects(lock.acquire(parent, 'expired', { ...opts, acquisitionBudget: expired }), e => e.code === 'LOCK_BUSY');
+    assert(!fs.existsSync(path.join(directory, 'expired')), 'expired wait creates no lock');
+    await assert.rejects(lock.acquire(parent, 'invalid-budget', { ...opts, acquisitionBudget: { remaining_attempts: -1, deadline_ms: Date.now() } }), /invalid shared acquisition budget/);
+    let acquired = false;
+    const nextPromise = lock.acquire(parent, 'read', { ...opts, retries: 20, acquisitionBudget: { remaining_attempts: 20, deadline_ms: Date.now() + 30000 } }).then(h => { acquired = true; return h; });
+    await Promise.resolve(); assert.strictEqual(acquired, false);
+    assert.strictEqual(first.release().ok, true); const next = await nextPromise;
+    assert(lock.assertOwned(next)); assert.notStrictEqual(next.generation, first.generation);
+    assert.deepStrictEqual(first.release(), { ok: false, reason: 'owner_mismatch' }); assert(next.release().ok);
+    await assert.rejects(lock.acquire(parent, 'unsafe', { ...opts, processDirectory: 'relative' }), /invalid process directory/);
+    await assert.rejects(lock.acquire(parent, 'recover', { ...opts, allowStaleRecovery: true }), /non-recovering process ownership/);
+    const link = path.join(parent, 'link'); fs.symlinkSync(directory, link, process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(lock.acquire(parent, 'linked', { ...opts, processDirectory: link }), /unsafe process directory/);
+    console.log('PASS async processDirectory no-GSD/no-TTL-or-PID-reclaim, finite acquisitionBudget and token/generation release');
   } finally { process.kill = originalKill; remove(parent); }
 }
 
@@ -302,6 +338,7 @@ async function main() {
   console.log(`forge-lock tests on ${process.platform}`);
   testInitialWindowsMkdirRetry();
   await testPrivateProcessDirectory();
+  await testAsyncPrivateProcessDirectory();
   const processRoot = temporary();
   try {
     const held = lock.acquireProcessSync(processRoot, 'process-owner', { ttlMs: 1 });
