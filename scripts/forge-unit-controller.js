@@ -998,7 +998,10 @@ function transactionKey(input, action, unit) {
 // terminal transaction. ROADMAP/STATE, TTL and another unit's terminal do not
 // close it. A partial pause stays resumable until a canonically linked begin.
 function incompleteUnits(cwd, milestone) {
-  const records = discoverRecords(cwd, 'transaction').filter(row => row.milestone === milestone);
+  return incompleteUnitsFromRecords(cwd, milestone, discoverRecords(cwd, 'transaction'));
+}
+function incompleteUnitsFromRecords(cwd, milestone, transactionRecords) {
+  const records = transactionRecords.filter(row => row.milestone === milestone);
   const closed = begin => records.some(row => row.phase === 'committed' && row.boundary?.handoff_ready === true
     && ['complete', 'pause', 'fail', 'expired-safe'].includes(row.action) && row.unit.key === begin.unit.key
     && row.lease_generation === begin.lease_generation && row.owner_digest === begin.owner_digest
@@ -1045,6 +1048,30 @@ function validatePausedEntry(cwd, begin, options) {
   if (sha(questions) !== sha(begin.resumed_pause.pending_questions)) throw new ControllerError('pending-questions', 'actual answers changed');
   return questions;
 }
+// One private, synchronous census per ordinary pending validation. No retained view.
+function validatePendingExecutionState(cwd, milestone, beginKey, beginChecksum, unitKey, hostRuntime, ownerToken) {
+  if (arguments.length !== 7) throw new ControllerError('invalid-request', 'pending validation identity required');
+  for (const [label, value] of Object.entries({ cwd, milestone, beginKey, beginChecksum, unitKey, hostRuntime, ownerToken })) opaque(value, label, true);
+  if (!/^[a-f0-9]{64}$/.test(beginChecksum)) throw new ControllerError('invalid-request', 'pending validation checksum required');
+  const begun = lookupRecord(cwd, 'transaction', beginKey);
+  if (!begun || begun.action !== 'begin' || begun.phase !== 'committed' || sha(begun) !== beginChecksum
+    || begun.idempotency_key !== beginKey || begun.unit?.key !== unitKey || begun.milestone !== milestone
+    || begun.host_runtime !== hostRuntime || begun.owner_digest !== ownerDigest(ownerToken.normalize('NFC').trim())) return { ok: false, reason: 'unit-identity-mismatch' };
+  const records = discoverRecords(cwd, 'transaction');
+  if (records.some(record => record.phase !== 'committed')) return { ok: false, reason: 'transaction-pending' };
+  const other = incompleteUnitsFromRecords(cwd, milestone, records).filter(row => row.idempotency_key !== beginKey
+    && row.idempotency_key !== begun.resumed_pause?.key);
+  if (other.length) return { ok: false, reason: 'unit-incomplete', incomplete_units: other.map(row => ({
+    idempotency_key: row.idempotency_key, unit: row.unit, begin_checksum: sha(row), generation: row.lease_generation,
+    milestone: row.milestone, host_runtime: row.host_runtime, owner_digest: row.owner_digest })) };
+  const held = forgeLease.readLease(forgeLease.leaseFile(cwd, unitKey));
+  if (!forgeLease.validRecord(held.record, unitKey) || held.record.owner_token !== ownerToken
+    || held.record.generation !== begun.lease_generation) return { ok: false, reason: 'lease-owner-mismatch' };
+  // Preserve failure verification AFTER the fresh lease refusal, never eagerly.
+  if (failureProjectionFromRecords(cwd, milestone, records).some(item => item.begin.idempotency_key === beginKey)) return { ok: false, reason: 'failure-deferred' };
+  return { ok: true };
+}
+
 function pendingTransactions(cwd) {
   return discoverRecords(cwd, 'transaction').filter(record => record.phase !== 'committed');
 }
@@ -2435,7 +2462,9 @@ function verifiedFailure(cwd, transaction) {
   return { transaction, begin, result, slice: transaction.terminal_failure.slice };
 }
 function failureProjection(cwd, milestone) {
-  const records = discoverRecords(cwd, 'transaction');
+  return failureProjectionFromRecords(cwd, milestone, discoverRecords(cwd, 'transaction'));
+}
+function failureProjectionFromRecords(cwd, milestone, records) {
   const failures = records.filter(item => item.milestone === milestone && item.terminal_failure && item.phase === 'committed')
     .map(item => verifiedFailure(cwd, item)).filter(Boolean);
   for (const failure of failures) {
@@ -3316,7 +3345,7 @@ module.exports = {
   PROTOCOL_VERSION, BOUNDARY_KINDS, ACTIONS, PHASES, REASON_CODES, TIME_ADMISSION_CODES, ControllerError,
   selectNextUnit, discoverInventory, select, begin, beginSerial, transition, persistResult,
   complete, pause, fail: failUnit, expireSafe, resume, handoff,
-  withOwnerBoundary, verifyCommittedCompletionBoundary, pendingTransactions, incompleteUnits, pausePartial, pauseDecomposition, reconcilePartialSuccessors, inspectPausedAttempt, verifyCompletedAttempt, validatePausedEntry, projectLogicalHistory, logicalState, resolvePrefs,
+  withOwnerBoundary, verifyCommittedCompletionBoundary, validatePendingExecutionState, pendingTransactions, incompleteUnits, pausePartial, pauseDecomposition, reconcilePartialSuccessors, inspectPausedAttempt, verifyCompletedAttempt, validatePausedEntry, projectLogicalHistory, logicalState, resolvePrefs,
   transactionDir, resultDir, boundaryDir, eventsFile, transactionFile,
   resultFile, boundaryFile, readEvents, readJson, writeAtomic,
   lookupRecord, recordCandidatePaths, preflightPaths,

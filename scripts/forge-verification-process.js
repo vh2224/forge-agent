@@ -107,7 +107,7 @@ function createWindowsRunner({ spawnSyncImpl = spawnSync } = {}) {
       // are cached; no persistent executable or user configuration is written.
       let result, packet;
       try {
-        result = invoke('Compile', '', options, 15000);
+        result = invoke('Compile', '', options, 60000);
         packet = JSON.parse(result.stdout || '');
       } catch (error) { return failed('supervisor-compile-failed', { started: false, supervisorPid: result?.pid || null,
         compile: compileDiagnostic(result, result ? 'invalid-json' : 'unavailable', error) }); }

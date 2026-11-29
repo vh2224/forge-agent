@@ -549,11 +549,14 @@ if (phase === 'native-live') {
         const value = property && Object.hasOwn(property, 'value') ? property.value : null;
         if (value && typeof value === 'object' && !Array.isArray(value)
             && [Object.prototype, null].includes(Object.getPrototypeOf(value))) {
-          const keys = Reflect.ownKeys(value), schema = Object.getOwnPropertyDescriptor(value, 'schema_version'), stage = Object.getOwnPropertyDescriptor(value, 'stage');
-          if (keys.length === 2 && keys.includes('schema_version') && keys.includes('stage')
-              && schema && Object.hasOwn(schema, 'value') && schema.value === 1
-              && stage && Object.hasOwn(stage, 'value') && ['envelope-not-queued', 'envelope-queued'].includes(stage.value)) {
-            process.stderr.write(JSON.stringify({ schema_version: 1, kind: 'forge-native-live-ipc-timeout', stage: stage.value }) + '\n');
+          const descriptors = Object.getOwnPropertyDescriptors(value), keys = Reflect.ownKeys(descriptors);
+          const fields = keys.length === 2 ? ['schema_version', 'stage'] : ['schema_version', 'stage', 'connected', 'header_written', 'challenge_verified'];
+          if (keys.length === fields.length && keys.every(key => typeof key === 'string' && fields.includes(key)
+              && Object.hasOwn(descriptors[key], 'value') && descriptors[key].enumerable)
+              && descriptors.schema_version.value === 1 && ['envelope-not-queued', 'envelope-queued'].includes(descriptors.stage.value)
+              && (fields.length === 2 || fields.slice(2).every(key => typeof descriptors[key].value === 'boolean'))) {
+            const diagnostic = Object.fromEntries(fields.map(key => [key, descriptors[key].value]));
+            process.stderr.write(JSON.stringify({ schema_version: 1, kind: 'forge-native-live-ipc-timeout', ...Object.fromEntries(Object.entries(diagnostic).filter(([key]) => key !== 'schema_version')) }) + '\n');
           }
         }
       }
@@ -596,18 +599,24 @@ if (phase === 'native-live') {
         }
       }
       const owner = resolveOwnerDir(data.cwd, data.session_id);
-      if (!owner) { if (!done) { done = true; process.stdout.write('{}\n'); } return; }
+      const wireIntent = data.tool_name === 'Agent' && typeof data.tool_input?.prompt === 'string' && data.tool_input.prompt.startsWith('forge-native-agent-input:v1:');
+      // Missing owner uses the bounded session locator inside the Bridge.
       const windows = loadCoreModule('forge-owner-transport-window.js');
       if (typeof windows?.observed !== 'function') throw Object.assign(new Error('native-host-hook-window-unavailable'), { code: 'native-host-hook-window-unavailable' });
-      const observed = windows.observed(owner);
-      if (!observed?.binding?.native_host_relay) { if (!done) { done = true; process.stdout.write('{}\n'); } return; }
+      // Bridge rechecks the current Native window after DATA-only routing.
       const bridge = loadCoreModule('forge-native-host-bridge.js');
       if (typeof bridge?.relayCurrentHostHook !== 'function') throw Object.assign(new Error('native-host-live-relay-unavailable'), { code: 'native-host-live-relay-unavailable' });
-      const reply = await bridge.relayCurrentHostHook({ owner, phase: livePhase, capture, hookSource: __filename });
+      const reply = await bridge.relayCurrentHostHook({ owner, phase: livePhase, capture, hookSource: __filename, routing: { cwd: data.cwd, session_id: data.session_id } });
       if (!reply || typeof reply !== 'object' || ![0, 2].includes(reply.exit_code)
-          || !reply.hook_output || typeof reply.hook_output !== 'object' || Array.isArray(reply.hook_output)
-          || Buffer.byteLength(JSON.stringify(reply.hook_output)) > 16384)
+          || !reply.hook_output || typeof reply.hook_output !== 'object' || Array.isArray(reply.hook_output))
         throw Object.assign(new Error('native-host-live-relay-response'), { code: 'native-host-live-relay-response' });
+      let outputLimit = 16384; // Generic hook JSON cap is unchanged.
+      if (reply.hook_output.hookSpecificOutput && Object.hasOwn(reply.hook_output.hookSpecificOutput, 'updatedInput')) {
+        if (typeof bridge.agentInputOutputLimit !== 'function') throw Object.assign(new Error('native-host-agent-input-output-unproved'), { code: 'native-host-agent-input-output-unproved' });
+        outputLimit = bridge.agentInputOutputLimit(reply);
+        if (outputLimit !== 1048576) throw Object.assign(new Error('native-host-agent-input-output-unproved'), { code: 'native-host-agent-input-output-unproved' });
+      }
+      if (Buffer.byteLength(JSON.stringify(reply.hook_output)) > outputLimit) throw Object.assign(new Error('native-host-live-relay-response'), { code: 'native-host-live-relay-response' });
       if (!done) { done = true; process.stdout.write(JSON.stringify(reply.hook_output) + '\n'); process.exitCode = reply.exit_code; }
     }).catch(refuse);
   });

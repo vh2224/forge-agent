@@ -77,7 +77,23 @@ async function savedFixture(phase = 'failed', options = {}) {
     baseline: f => fs.appendFileSync(f.r.resultFile + '.reset-state.json', ' '),
     metadata: f => fs.appendFileSync(path.join(f.owner, '.gsd/forge/events.jsonl'), '{}\n'),
   };
+async function osDiagnosticPersistenceCases() {
+  const wrapper=require('./forge-native-execution'),f=require('./forge-native-milestone.test').fixture();
+  const diagnostic={action:'protect',status:2,hresult:-2146233087,typed_error:'native-host-os-observation-refused',exception_type:'System.Management.Automation.RuntimeException',stderr_captured_bytes:0,stderr_captured_sha256:'c'.repeat(64)};
+  let calls=0;
+  try{
+    const failed=await wrapper.run({...f.options,invokeNative:async()=>{calls++;throw Object.assign(Error('SECRET_OS_MESSAGE'),{code:'native-host-os-observation-refused',os_diagnostic:{...diagnostic,path:'SECRET_PATH'}});}});
+    assert.equal(calls,1);assert.equal(failed.status,'failed');assert.equal(failed.published,false);assert.equal(failed.outcome.reason_code,'native-host-os-observation-refused');
+    const persisted=JSON.parse(fs.readFileSync(failed.outcome_file,'utf8'));
+    assert.equal(persisted.ok,false);assert.equal(persisted.reason_code,'native-host-os-observation-refused');assert.deepEqual(persisted.diagnostic.os_diagnostic,diagnostic);
+    assert.equal(persisted.lifecycle.possible_writer,true);assert.equal(persisted.lifecycle.stopped,'unknown');assert(!JSON.stringify(persisted).includes('SECRET_'));
+    assert.equal(f.receipts.length,0,'unknown writer failure never fabricates a delivery receipt');
+    console.log('PASS native execution persists primary closed OS diagnostic and keeps failed result unpublished/writer unknown');
+  }finally{f.cleanup();}
+}
+
 async function nativeProducerWitnessCases() {
+  await osDiagnosticPersistenceCases();
   const wrapper=require('./forge-native-execution'),make=require('./forge-native-milestone.test').fixture;
   const f=make();let callbackWitness;
   try {

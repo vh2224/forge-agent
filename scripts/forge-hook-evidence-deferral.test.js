@@ -1,6 +1,28 @@
 'use strict';
 const assert=require('assert/strict'),fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process'),crypto=require('crypto');
 
+async function assertAgentHookOutputData(){
+ // Execute the actual selected native-live branch with private input/output
+ // and explicit resolver/window/Bridge DATA facades; no OS/owner authority.
+ const vm=require('vm'),{EventEmitter}=require('events'),source=fs.readFileSync(path.join(__dirname,'forge-hook.js'),'utf8'),start=source.indexOf("if (phase === 'native-live') {"),end=source.indexOf("if (phase === '--native-host-relay')",start);assert(start>=0&&end>start);const selected=source.slice(start,end);
+ async function run({owner=true,window=true,wire=true,typed=false,brand=true,bytes=20000,limit=1048576}={}){
+  const stdin=new EventEmitter(),output=[],errors=[];let brandCalls=0,relayCalls=0,timers=[];
+  const proc={argv:['node','hook','native-live','pre'],stdin,stdout:{write:b=>output.push(b)},stderr:{write:b=>errors.push(b)},exitCode:0};
+  const hook_output=typed?{hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',updatedInput:{prompt:'x'.repeat(bytes)}}}:{padding:'x'.repeat(bytes)};
+  // This DATA Bridge has no owner locator. Owner/window policy is delegated here;
+  // real routing/claim/window/OS/HMAC authority is covered by separate fixtures.
+  const bridge={async relayCurrentHostHook(packet){relayCalls++;assert.equal(packet.owner,owner?__dirname:null);assert.equal(packet.phase,'pre');assert.deepEqual(packet.routing,{cwd:__dirname,session_id:'TEST-only'});if(!owner||!window)return{exit_code:wire?2:0,hook_output:{}};return{exit_code:0,hook_output};},agentInputOutputLimit(){brandCalls++;if(!brand)throw Object.assign(Error('unproved'),{code:'native-host-agent-input-output-unproved'});return limit;}};
+  vm.compileFunction(selected,['phase','process','Buffer','path','resolveOwnerDir','loadCoreModule','__filename','setTimeout','clearTimeout'],{filename:'TEST-selected-native-live.js'})('native-live',proc,Buffer,path,()=>owner?__dirname:null,name=>name==='forge-owner-transport-window.js'?{observed:()=>window?{binding:{native_host_relay:{}}}:null}:bridge,path.join(__dirname,'forge-hook.js'),fn=>{timers.push(fn);return fn;},()=>{});
+  const raw={cwd:__dirname,session_id:'TEST-only',hook_event_name:'PreToolUse',tool_name:'Agent',tool_input:{prompt:wire?'forge-native-agent-input:v1:'+'a'.repeat(64):'legacy-full'}};stdin.emit('data',Buffer.from(JSON.stringify(raw)));stdin.emit('end');await new Promise(resolve=>setImmediate(resolve));return{proc,output,errors,brandCalls,relayCalls};
+ }
+ let r=await run({typed:true});assert.equal(r.proc.exitCode,0);assert.equal(r.brandCalls,1);assert(Buffer.byteLength(r.output.join(''))>16384);
+ for(const options of [{typed:false},{typed:true,brand:false},{typed:true,bytes:1048577},{typed:true,limit:2097152}]){r=await run(options);assert.notEqual(r.proc.exitCode,0);assert(!r.output.join('').includes('updatedInput'));}
+ for(const options of [{owner:false},{window:false}]){r=await run(options);assert.notEqual(r.proc.exitCode,0);assert.equal(r.relayCalls,1);assert.equal(r.brandCalls,0);}
+ r=await run({wire:false,window:false});assert.equal(r.output.join(''),'{}\n');assert.equal(r.proc.exitCode,0);assert.equal(r.relayCalls,1);assert.equal(r.brandCalls,0);
+ console.log('PASS Agent hook typed-output DATA: default16KiB/typed1MiB/brand and delegated Bridge owner/window refusal; not Native admission');
+}
+if(process.argv[2]==='--agent-materialization-data-only'){assert.deepEqual(process.argv.slice(2),['--agent-materialization-data-only']);assertAgentHookOutputData().catch(e=>{console.error(e.code||e.message);process.exitCode=1;});return;}
+
 // Real proposed functions; OS/version/require.main are explicit TEST facades.
 // No Claude, PowerShell, provider or real owner authority is invoked.
 function assertOriginalBootstrapResumeData(){
@@ -69,6 +91,8 @@ finally{process.env=savedActualEnv;assert.equal(fs.readFileSync(path.join(root,'
 
 }
 if(process.argv[2]==='--bootstrap-resume-data-only'){assert.deepEqual(process.argv.slice(2),['--bootstrap-resume-data-only']);module.exports.bootstrapResumeDataResult=assertOriginalBootstrapResumeData();return;}
+const agentInputData=cp.spawnSync(process.execPath,[__filename,'--agent-materialization-data-only'],{cwd:__dirname,encoding:'utf8',windowsHide:true,timeout:20000,maxBuffer:4096});
+assert.equal(agentInputData.error,undefined);assert.equal(agentInputData.signal,null);assert.equal(agentInputData.status,0,'Agent typed-output DATA child joined');assert.equal(agentInputData.stderr,'');console.log(agentInputData.stdout.trimEnd());
 const resumeData = cp.spawnSync(process.execPath,[__filename,'--bootstrap-resume-data-only'],{
   cwd:__dirname,encoding:'utf8',windowsHide:true,timeout:20000,maxBuffer:4096
 });
@@ -110,13 +134,23 @@ try{
  fs.writeFileSync(path.join(installed,'forge-workspace.js'),"exports.resolveOwner=()=>process.env.TEST_TRANSPORT_OWNER||null;exports.isProject=()=>true;");
  fs.writeFileSync(path.join(installed,'forge-owner-transport-window.js'),"exports.observed=()=>process.env.TEST_TRANSPORT_WINDOW==='live'?{binding:{native_host_relay:{protocol_version:1}}}:null;");
  fs.writeFileSync(path.join(installed,'forge-native-host-bridge.js'),String.raw`
- const fs=require('fs');
+ const fs=require('fs'),assert=require('assert/strict');
  exports.relayCurrentHostHook=async function(input){
+  const raw=JSON.parse(input.capture);assert.deepEqual(input.routing,{cwd:raw.cwd,session_id:raw.session_id});
   fs.writeFileSync(process.env.TEST_CAPTURE,input.capture);
+  // TEST DATA has no locator or authority. The Hook delegates; this Bridge facade owns no-window policy.
+  if(!input.owner||process.env.TEST_TRANSPORT_WINDOW!=='live'){
+   if(raw.tool_name==='Agent'&&typeof raw.tool_input?.prompt==='string'&&raw.tool_input.prompt.startsWith('forge-native-agent-input:v1:'))throw Object.assign(Error('TEST unbound wire'),{code:'native-host-agent-wire-unbound'});
+   return{exit_code:0,hook_output:{}};
+  }
   const mode=process.env.TEST_IPC_DIAGNOSTIC;
   if(mode){
    const marker='PRIVATE_DIAGNOSTIC_MUST_NOT_ESCAPE',error=Object.assign(Error(marker),{code:mode==='other-code'?'native-host-test-other':'native-host-live-ipc-cap'}),touch=()=>{fs.writeFileSync(process.env.TEST_GETTER_CAPTURE,'getter-read');throw Error(marker);};
    let diagnostic={schema_version:1,stage:mode==='queued'?'envelope-queued':'envelope-not-queued'};
+   if(mode.startsWith('new-'))diagnostic={schema_version:1,stage:mode==='new-queued'?'envelope-queued':'envelope-not-queued',connected:mode!=='new-not-connected',header_written:mode!=='new-not-connected',challenge_verified:mode==='new-queued'};
+   if(mode==='new-bad-type')diagnostic.connected='true';
+   if(mode==='new-missing')delete diagnostic.header_written;
+   for(const key of ['connected','header_written','challenge_verified'])if(mode==='new-'+key+'-getter')Object.defineProperty(diagnostic,key,{enumerable:true,get:touch});
    if(mode==='extra')diagnostic.raw=marker;
    if(mode==='unknown-stage')diagnostic.stage=marker;
    if(mode==='bad-schema')diagnostic.schema_version=2;
@@ -168,13 +202,14 @@ try{
  for(const [input,code] of [[Buffer.from('null'),'native-host-hook-routing'],[Buffer.from('{'),'native-host-hook-json'],[Buffer.from([0xff]),'native-host-hook-utf8'],[Buffer.alloc(2*1024*1024+1,32),'native-host-hook-input-limit']]){
    const r=transport(input);assert.equal(r.status,2);assert(r.stderr.includes(code));assert(!fs.existsSync(captureFile),'invalid capture never invokes relay');assert.deepEqual(JSON.parse(r.stdout),{});
  }
- const inert=transport(exact,{TEST_TRANSPORT_WINDOW:'none'});assert.equal(inert.status,0);assert(!fs.existsSync(captureFile));
+ const inert=transport(exact,{TEST_TRANSPORT_WINDOW:'none',TEST_REPLY:'2'});assert.equal(inert.status,0);assert.deepEqual(JSON.parse(inert.stdout),{});assert(fs.readFileSync(captureFile).equals(exact),'ordinary no-window capture is delegated byte-exact to Bridge DATA, not admitted');
+ const unboundWirePayload=Buffer.from(JSON.stringify({...payload,tool_name:'Agent',tool_input:{prompt:'forge-native-agent-input:v1:'+'a'.repeat(64)}})),unboundWire=transport(unboundWirePayload,{TEST_TRANSPORT_WINDOW:'none'});assert.equal(unboundWire.status,2);assert.match(unboundWire.stderr,/native-host-agent-wire-unbound/);assert.deepEqual(JSON.parse(unboundWire.stdout),{});assert(fs.readFileSync(captureFile).equals(unboundWirePayload),'unbound Agent WIRE reaches Bridge DATA refusal, not typed output');
  const literal=value=>'"'+value.split(path.sep).join('/')+'"';
  const inputFile=path.join(lab,'initial-owner-input.json');fs.writeFileSync(inputFile,'{}');
  const prepareCommand=literal(fs.realpathSync.native(process.execPath))+' '+literal(actualBridge)+' prepare --input '+literal(inputFile);
  function noWindowPre(command){return transport(Buffer.from(JSON.stringify({...payload,tool_name:'Bash',tool_input:{command}})),{TEST_TRANSPORT_OWNER:'',TEST_TRANSPORT_WINDOW:'none'});}
- const validPrepare=noWindowPre(prepareCommand);assert.equal(validPrepare.status,0,validPrepare.stderr);assert(!fs.existsSync(captureFile),'syntax acceptance never calls live relay');
- const ordinary=noWindowPre('echo ordinary-non-native');assert.equal(ordinary.status,0,ordinary.stderr);assert(!fs.existsSync(captureFile));
+ const validPrepare=noWindowPre(prepareCommand);assert.equal(validPrepare.status,0,validPrepare.stderr);assert.deepEqual(JSON.parse(validPrepare.stdout),{});assert.deepEqual(JSON.parse(fs.readFileSync(captureFile)),{...payload,tool_name:'Bash',tool_input:{command:prepareCommand}},'pure syntax acceptance delegates custody to Bridge DATA; it grants no preparation authority');
+ const ordinary=noWindowPre('echo ordinary-non-native');assert.equal(ordinary.status,0,ordinary.stderr);assert.deepEqual(JSON.parse(ordinary.stdout),{});assert.deepEqual(JSON.parse(fs.readFileSync(captureFile)),{...payload,tool_name:'Bash',tool_input:{command:'echo ordinary-non-native'}},'ordinary no-owner/no-window data is delegated and inert');
  for(const command of [prepareCommand.replace(/"/g,"'"),'env X=1 '+prepareCommand,prepareCommand+'; echo suffix',prepareCommand+' && echo suffix',prepareCommand+' | cat',prepareCommand+' > redirected',prepareCommand+' --extra yes',prepareCommand.replace(literal(inputFile),'"relative-input.json"')]){
    const denied=noWindowPre(command);assert.equal(denied.status,2,command);assert.match(denied.stderr,/native-host-initial-prepare-command/);assert(!fs.existsSync(captureFile));assert.deepEqual(JSON.parse(denied.stdout),{});
  }
@@ -183,12 +218,13 @@ try{
  for(const [mode,stage]of [['before','envelope-not-queued'],['queued','envelope-queued']]){
    const r=transport(exact,{TEST_IPC_DIAGNOSTIC:mode,TEST_GETTER_CAPTURE:getterCapture});assert.equal(r.status,2);assert.equal(r.stdout,'{}\n');const lines=r.stderr.trimEnd().split('\n');assert.equal(lines[0],'native-host-live-ipc-cap');assert.equal(lines.length,2);assert.deepEqual(JSON.parse(lines[1]),{schema_version:1,kind:'forge-native-live-ipc-timeout',stage});assert(fs.readFileSync(captureFile).equals(exact));assert(!r.stderr.includes('PRIVATE_DIAGNOSTIC_MUST_NOT_ESCAPE'));
  }
- for(const mode of ['extra','unknown-stage','bad-schema','array','symbol','stage-getter','schema-getter','inherited-stage','property-getter','inherited-property','other-code','write-throw']){
+ for(const [mode,flags]of [['new-not-connected',{connected:false,header_written:false,challenge_verified:false}],['new-header',{connected:true,header_written:true,challenge_verified:false}],['new-queued',{connected:true,header_written:true,challenge_verified:true}]]){const r=transport(exact,{TEST_IPC_DIAGNOSTIC:mode,TEST_GETTER_CAPTURE:getterCapture});assert.equal(r.status,2);assert.equal(r.stdout,'{}\n');const lines=r.stderr.trimEnd().split('\n');assert.equal(lines[0],'native-host-live-ipc-cap');assert.equal(lines.length,2);assert.deepEqual(JSON.parse(lines[1]),{schema_version:1,kind:'forge-native-live-ipc-timeout',stage:mode==='new-queued'?'envelope-queued':'envelope-not-queued',...flags});assert(!fs.existsSync(getterCapture));assert(!r.stderr.includes('PRIVATE_DIAGNOSTIC_MUST_NOT_ESCAPE'));}
+ for(const mode of ['new-bad-type','new-missing','new-connected-getter','new-header_written-getter','new-challenge_verified-getter','extra','unknown-stage','bad-schema','array','symbol','stage-getter','schema-getter','inherited-stage','property-getter','inherited-property','other-code','write-throw']){
    const r=transport(exact,{TEST_IPC_DIAGNOSTIC:mode,TEST_GETTER_CAPTURE:getterCapture});assert.equal(r.status,2);assert.equal(r.stdout,'{}\n');assert.equal(r.stderr,(mode==='other-code'?'native-host-test-other':'native-host-live-ipc-cap')+'\n');assert(!fs.existsSync(getterCapture),'Diagnostic accessors are never invoked');assert(!r.stderr.includes('PRIVATE_DIAGNOSTIC_MUST_NOT_ESCAPE'));
  }
  // Projection may throw through a Proxy trap; it still cannot replace the refusal.
  const projection=transport(exact,{TEST_IPC_DIAGNOSTIC:'projection-throw',TEST_GETTER_CAPTURE:getterCapture});assert.equal(projection.status,2);assert.equal(projection.stdout,'{}\n');assert.equal(projection.stderr,'native-host-live-ipc-cap\n');assert(fs.existsSync(getterCapture));fs.unlinkSync(getterCapture);
- console.log('PASS native-live IPC diagnostics: original refusal, closed stages/schema, no getters/raw and ignored projection/write errors');
+ console.log('PASS native-live IPC diagnostics: legacy2/new5 local facts, original refusal, closed stages/schema, no getters/raw and ignored projection/write errors');
 
  const badReply=transport(exact,{TEST_REPLY:'bad'});assert.equal(badReply.status,2);assert.match(badReply.stderr,/native-host-live-relay-response/);
  // Real private child; only its stdin error/end interleaving is instrumented.

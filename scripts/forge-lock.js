@@ -114,18 +114,27 @@ function create(cwd, name, opts) {
 
 async function acquire(cwd, name, opts) {
   opts = opts || {}; validateName(name);
-  if (opts.processDirectory !== undefined) throw new Error('forge-lock: process directory requires synchronous process ownership');
+  if (opts.processDirectory !== undefined && (opts.processOwnerOnly !== true || opts.allowStaleRecovery !== false)) throw new Error('forge-lock: async process directory requires non-recovering process ownership');
   const ttlMs = positive(opts.ttlMs, DEFAULT_TTL_MS, 'ttl');
   const retries = positive(opts.retries, DEFAULT_RETRIES, 'retries');
   const backoffMin = positive(opts.backoffMin, DEFAULT_BACKOFF_MIN, 'backoff');
   const backoffMax = positive(opts.backoffMax, DEFAULT_BACKOFF_MAX, 'backoff');
-  ensureLocksDir(cwd); const dir = lockPath(cwd, name);
+  const acquisitionBudget = opts.acquisitionBudget;
+  if (acquisitionBudget && (!Number.isInteger(acquisitionBudget.remaining_attempts) || acquisitionBudget.remaining_attempts < 0 || !Number.isFinite(acquisitionBudget.deadline_ms))) throw new Error('forge-lock: invalid shared acquisition budget');
+  ensureLocksDir(cwd, opts); const dir = lockPath(cwd, name, opts);
   for (let attempt = 0; attempt < retries; attempt++) {
+    if (acquisitionBudget) {
+      if (acquisitionBudget.remaining_attempts === 0 || Date.now() >= acquisitionBudget.deadline_ms) break;
+      acquisitionBudget.remaining_attempts--;
+    }
     try { return create(cwd, name, { ...opts, ttlMs }); }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
       if (opts.allowStaleRecovery !== false && stealIfStale(dir, ttlMs, nowOf(opts))) { attempt--; continue; }
-      if (attempt + 1 < retries) await sleep(jitter(backoffMin, backoffMax));
+      if (attempt + 1 < retries && (!acquisitionBudget || acquisitionBudget.remaining_attempts > 0)) {
+        const wait = acquisitionBudget ? Math.min(jitter(backoffMin, backoffMax), Math.max(0, acquisitionBudget.deadline_ms - Date.now())) : jitter(backoffMin, backoffMax);
+        if (wait > 0) await sleep(wait);
+      }
     }
   }
   const metadata = readMetadata(dir); const age = lockAge(dir, nowOf(opts));

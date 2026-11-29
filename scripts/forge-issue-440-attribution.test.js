@@ -130,10 +130,22 @@ async function sidecarPositive(host) { return fixture(async f => {
 }); }
 
 function snapshotPin() {
-  const text = execution.protectedSnapshot.toString();
-  assert.equal(sha(text), census.protected_snapshot_pin.sha256);
-  assert.equal(census.protected_snapshot_pin.sha256, 'eed8600f597bd5338219104b5149327dc320da604633007c9577b9430498375d');
-  assert(text.includes('++entries > 20000'));
+  const text = require('./forge-task-execution').protectedSnapshot.toString();
+  // Current dispatcher pin is separate from the immutable historical census.
+  assert.equal(sha(text), 'b2fd758476c5fb6659a36e3ffbeb9766d0c0942183debfea0ddee61f9da1265c');
+  assert.equal(census.protected_snapshot_pin.symbol, 'scripts/forge-task-execution.js#protectedSnapshot');
+  const taskSource = fs.readFileSync(path.join(__dirname, 'forge-task-execution.js'), 'utf8');
+  const serialStart = 'function protectedSnapshotSerial(root) {', serialEnd = '\nfunction assertProtected(';
+  const serialAt = taskSource.indexOf(serialStart), serialStop = taskSource.indexOf(serialEnd, serialAt);
+  assert(serialAt >= 0 && serialStop > serialAt && taskSource.indexOf(serialStart, serialAt + 1) === -1, 'one closed serial implementation');
+  const serial = taskSource.slice(serialAt, serialStop).trimEnd().replace('function protectedSnapshotSerial(', 'function protectedSnapshot(');
+  const currentLimit = '++entries > 32768';
+  assert.equal(serial.split(currentLimit).length - 1, 1, 'one exact current serial entry bound');
+  const historicalSerial = serial.replace(currentLimit, () => '++entries > 20000');
+  assert.equal(sha(historicalSerial), census.protected_snapshot_pin.sha256);
+  assert.equal(sha(historicalSerial), 'eed8600f597bd5338219104b5149327dc320da604633007c9577b9430498375d');
+  assert.equal(census.protected_snapshot_pin.entry_limit, 20000);
+  assert(serial.includes(currentLimit), 'current serial entry limit is32768; census20000 is historical');
 }
 
 // ── A3 negatives at the seam ────────────────────────────────────────────────

@@ -586,7 +586,7 @@ async function invokeNative(options, invoke) {
         provider_called: supervised.provider_called, lifecycle: supervised.lifecycle, ...hostIdentity(),
         final_evidence: { ...evidence, stage: 'invoked', provider_called: supervised.provider_called,
           duration_ms: Date.now() - started, native_lifecycle: supervised.lifecycle },
-        diagnostic: { reason_code: supervised.reason_code, layer } };
+        diagnostic: { reason_code: supervised.reason_code, layer, ...(supervised.os_diagnostic?{os_diagnostic:{...supervised.os_diagnostic}}:{}) } };
       return refused && !invoked && supervised.provider_called === false && supervised.reason_code === refused.code
         && !supervised.lifecycle?.host_identity ? witnessNotInvoked(outcome, invocation, options, layer) : outcome;
     }

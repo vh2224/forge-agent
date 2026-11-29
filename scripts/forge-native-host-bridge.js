@@ -157,6 +157,9 @@ function createOwnedChannel(context, hostWitness) {
   const directory = fs.mkdtempSync(path.join(base, 'forge-native-')), attempt = crypto.randomUUID(), dispatch = 'native-' + crypto.randomUUID();
   if (rootList(facts).some(root => inside(root, directory))) fail('native-host-channel-inside-root');
   const identity = fs.statSync(directory), channel = own({}), admission = own({});
+  // Protect only our newly-created EMPTY directory, before any channel file.
+  // Children inherit its user-only ACL; protect never accepts populated dirs/files.
+  if(enrollment.live){physical(directory,true);liveOS({action:'protect',file:directory});liveACL(directory,true);const protectedIdentity=fs.statSync(directory);if(protectedIdentity.dev!==identity.dev||protectedIdentity.ino!==identity.ino)fail('native-host-channel-replaced');}
   const row = {context,channel,admission,directory,identity,attempt,dispatch,sequence:0,checkpointCount:0,
     reservations:new Set(),counts:{candidate:0,return:0,evidence:0},dedup:new Map(),phase:'preparing',lastCheckpoint:null,
     profile:null,requestHandle:null,sealed:null,accepted:null,joined:null,ready:null,activity:null,receipt:null};
@@ -206,7 +209,7 @@ function reconcile(row,handle) { currentChannel(row);const r=reservationOf(row,h
 function writeImmutable(row,role,target,bytes) {
   if(!Buffer.isBuffer(bytes))fail('native-host-spool-buffer');ownedTarget(row,target);
   if(fs.existsSync(target)){if(!read(target,Math.max(bytes.length,1)).equals(bytes))fail('native-host-immutable-conflict');return {file:target,sha256:hash(bytes)};}
-  const h=reserve(row,role,bytes.length,target);try{fs.writeFileSync(target,bytes,{flag:'wx',mode:0o600});commit(row,h);}catch(error){if(row.reservations.has(h))reconcile(row,h);throw error;}
+  const h=reserve(row,role,bytes.length,target);try{if(row.enrollment.live&&(role==='sealed'||role==='agent-input-pointer'))writeFreshLiveFile(target,bytes,role);else fs.writeFileSync(target,bytes,{flag:'wx',mode:0o600});commit(row,h);}catch(error){if(row.reservations.has(h))reconcile(row,h);throw error;}
   return {file:target,sha256:hash(bytes)};
 }
 function assertOwnedChannel(channel,context) {const row=channels.get(channel);if(!row||row.context!==context)fail('native-host-owned-channel-required');currentChannel(row);
@@ -215,7 +218,7 @@ function assertOwnedChannel(channel,context) {const row=channels.get(channel);if
 function checkpoint(row,phase,details={}) {
   currentChannel(row);if(row.checkpointCount>=LIMIT.checkpoints)fail('native-host-checkpoint-count');
   const value={schema_version:1,attempt_id:row.attempt,sequence:++row.sequence,phase,previous_sha256:row.lastCheckpoint?.sha256||null,
-    owner_sha256:digest(contextFacts(row.context)),details};const bytes=json(value);if(bytes.length>LIMIT.terminal)fail('native-host-checkpoint-bound');
+    owner_sha256:digest(contextFacts(row.context)),details:phase==='failed'?withLivePrechallengeTiming(row,details):details};const bytes=json(value);if(bytes.length>LIMIT.terminal)fail('native-host-checkpoint-bound');
   const result=writeImmutable(row,phase==='failed'?'checkpoint-terminal':'checkpoint',path.join(row.directory,'checkpoint-'+String(row.checkpointCount).padStart(2,'0')+'.json'),bytes);
   row.checkpointCount++;row.lastCheckpoint=result;row.phase=phase;return result;
 }
@@ -241,7 +244,7 @@ function retainMessage(row,kind,issuer,messageId,bytes,metadata) {
   const already=[...row.dedup.values()].some(v=>v.kind===kind&&v.sha256===sha256);
   if(role==='candidate'&&!already&&row.counts.candidate>=LIMIT.candidates)fail('native-host-body-count');
   const body=writeImmutable(row,role,path.join(row.directory,kind+'-'+sha256+'.capture'),bytes);
-  const seq=++row.sequence,record={schema_version:1,sequence:seq,kind,issuer,message_id:messageId,sha256,file:body.file,metadata};
+  const seq=++row.sequence,record={schema_version:1,sequence:seq,kind,issuer,message_id:messageId,sha256,file:body.file,metadata:kind==='live-observation'?withLivePrechallengeTiming(row,metadata):metadata};
   const admitted=writeImmutable(row,'evidence',path.join(row.directory,'admission-'+String(seq).padStart(4,'0')+'.json'),json(record));
   row.counts.evidence++;if(!already&&role==='candidate')row.counts.candidate++;const ack={kind,sha256,file:body.file,admission:admitted};row.dedup.set(key,ack);return ack;
 }
@@ -284,26 +287,31 @@ function relayObservation(row,messageId,bytes) {
   row.wake?.();return retained;
 }
 function lifecycleAdapter(row) {
-  const profile=api('native-host-profile'),handle='pending-'+row.attempt;
+  const profile=api('native-host-profile'),handle='pending-'+row.attempt;let subscriptionState=null;
   row.pendingHandle=handle;row.toolWorkers=new Set();
   return own({capabilities:own({result:true,remote_events:false,open_tools:true,cancel:false,resume:false,stop_proof:false}),
     acknowledge(value){currentChannel(row);if(value!==handle||!row.sealed)fail('native-host-acknowledgment-foreign');return handle;},
     subscribe(value,emit,{identity}){
-      currentChannel(row);if(value!==handle||typeof emit!=='function')fail('native-host-subscription-foreign');let sequence=0,disposed=false;
-      row.progress=event=>{if(disposed)return;emit({identity,sequence:++sequence,kind:'tool',open:event.open});};
+      currentChannel(row);if(value!==handle||typeof emit!=='function')fail('native-host-subscription-foreign');let sequence=0;const state={identity,disposed:false};
+      row.progress=event=>{if(state.disposed)return;emit({identity,sequence:++sequence,kind:'tool',open:event.open});};
       const unsubscribe=profile.subscribe(row.profile,captured=>queueMicrotask(async()=>{
-        if(disposed)return;
+        if(state.disposed)return;
         try{row.joined=captured;terminalAdmission(row);
           if(typeof row.activity?.observeJoined!=='function'||typeof row.activity?.reconcile!=='function')fail('native-host-activity-join-unavailable');
           await row.activity.observeJoined(row.profile);await row.activity.reconcile();
-          if(disposed)return;terminalAdmission(row);
+          if(state.disposed)return;terminalAdmission(row);
           const parsed=api('worker-result').parseJsonEnvelope(captured.raw.toString('utf8'));
           if(!parsed.ok||parsed.status!==parsed.payload?.status)fail('native-host-capture-contract');
           emit({identity,sequence:++sequence,kind:'terminal',result:parsed.payload});
         }catch(error){row.lastError=safeError(error);row.subscriptionError=error;
           try{checkpoint(row,'failed',{...row.lastError,writer_join:'unknown'});}catch(checkpointError){row.checkpointError=safeError(checkpointError);}}
       }));
-      return()=>{disposed=true;row.progress=null;unsubscribe();};
+      if(typeof unsubscribe!=='function')fail('native-observer-cleanup-required');subscriptionState=state;
+      return()=>{state.disposed=true;row.progress=null;unsubscribe();};
+    },
+    subscriptionReady(value,{identity}={}){
+      currentChannel(row);if(value!==handle||!subscriptionState||subscriptionState.disposed||subscriptionState.identity!==identity||!row.sealed||!row.originalInvocation)fail('native-host-prepared-subscription-required');
+      publishStagedOriginalPrepared(row);
     }});
 }
 function endpoint(directory) {return process.platform==='win32'?'\\\\.\\pipe\\forge-native-'+hash(directory):path.join(directory,'owner.sock');}
@@ -349,28 +357,45 @@ function childProcessErrorDiagnostic(error){
   const rawCode=Object.getOwnPropertyDescriptor(error,'code')?.value,spawnCode=typeof rawCode==='string'&&/^[A-Z][A-Z0-9_]{0,95}$/.test(rawCode)?rawCode:null;
   return safeOSDiagnostic({action:'child-process',status:fields.status,signal:fields.signal,spawn_code:spawnCode,stdout_captured_bytes:stdout.length,stdout_captured_sha256:hash(stdout),stderr_captured_bytes:stderr.length,stderr_captured_sha256:hash(stderr),...(['ENOBUFS','ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(spawnCode)?{stderr_may_be_truncated:true}:{})});
 }
-function safeError(error) {let sourceError=null,osDiagnostic=null,unverifiedRefusal=null;try{unverifiedRefusal=checkedUnverifiedRefusal(Object.getOwnPropertyDescriptor(error,'unverified_refusal')?.value);}catch{}try{sourceError=sourceErrorDiagnostic(error);}catch{}try{osDiagnostic=safeOSDiagnostic(error.os_diagnostic)||childProcessErrorDiagnostic(error);}catch{}return {code:String(error.code||'native-host-owner-failed').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,160),
-  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{})};}
+function checkedIPCDiagnostic(value){
+ try{if(!value||typeof value!=='object'||Array.isArray(value)||![Object.prototype,null].includes(Object.getPrototypeOf(value)))return null;
+  const descriptors=Object.getOwnPropertyDescriptors(value),keys=Reflect.ownKeys(descriptors),fields=keys.length===2?['schema_version','stage']:['schema_version','stage','connected','header_written','challenge_verified'];
+  if(keys.length!==fields.length||keys.some(k=>typeof k!=='string'||!fields.includes(k)||!Object.hasOwn(descriptors[k],'value')||!descriptors[k].enumerable)||descriptors.schema_version.value!==1||!['envelope-not-queued','envelope-queued'].includes(descriptors.stage.value))return null;
+  if(fields.length===5&&fields.slice(2).some(k=>typeof descriptors[k].value!=='boolean'))return null;
+  return Object.fromEntries(fields.map(k=>[k,descriptors[k].value]));
+ }catch{return null;}
+}
+function safeError(error) {let sourceError=null,osDiagnostic=null,unverifiedRefusal=null,ipcDiagnostic=null;try{if(Object.getOwnPropertyDescriptor(error,'code')?.value==='native-host-live-ipc-cap')ipcDiagnostic=checkedIPCDiagnostic(Object.getOwnPropertyDescriptor(error,'ipc_diagnostic')?.value);}catch{}try{unverifiedRefusal=checkedUnverifiedRefusal(Object.getOwnPropertyDescriptor(error,'unverified_refusal')?.value);}catch{}try{sourceError=sourceErrorDiagnostic(error);}catch{}try{osDiagnostic=safeOSDiagnostic(error.os_diagnostic)||childProcessErrorDiagnostic(error);}catch{}return {code:String(error.code||'native-host-owner-failed').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,160),
+  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{})};}
 function tellParent(message) {if(process.connected&&typeof process.send==='function')process.send(message,()=>{});}
 function reply(socket,value) {const bytes=json(value);if(bytes.length>LIMIT.header)fail('native-host-ack-bound');socket.write(bytes);}
+// Local-only bounded timing DATA. Never read by an admission/authority decision.
+const livePrechallengeRows=new WeakMap();
+function livePrechallengeClock(){return Number(process.hrtime.bigint()/1000000n);}
+function livePrechallengeStamp(){try{const wall=Date.now(),tick=livePrechallengeClock();return Number.isSafeInteger(wall)&&wall>=0&&Number.isSafeInteger(tick)?{wall,tick}:null;}catch{return null;}}
+function beginLivePrechallenge(row,phase,stamp){try{if(!stamp||!LIVE_PHASES.includes(phase))return null;const sample={start:stamp.tick,header_callback_ms:stamp.wall,phase,header_ms:0,binding_ms:0,key_ms:0,total_ms:0,counts:[0,0,0],state:'pending'},ring=livePrechallengeRows.get(row)||[];ring.push(sample);if(ring.length>16)ring.shift();livePrechallengeRows.set(row,ring);return sample;}catch{return null;}}
+function measureLivePrechallenge(sample,phase,operation){if(!sample)return operation();const index=['header','binding','key'].indexOf(phase);if(index<0)return operation();let start;try{start=livePrechallengeClock();}catch{}let ok=false;try{const value=operation();ok=true;return value;}finally{try{const now=livePrechallengeClock(),ms=n=>Math.min(2147483647,Math.max(0,Number.isSafeInteger(n)?n:0));sample.counts[index]=Math.min(2147483647,sample.counts[index]+1);sample[phase+'_ms']=ms(now-start);sample.total_ms=ms(now-sample.start);sample.state=ok?phase+'-complete':'refused';}catch{}}}
+function finishLivePrechallenge(sample,refused=false){try{if(sample){sample.total_ms=Math.min(2147483647,Math.max(0,livePrechallengeClock()-sample.start));if(refused)sample.state='refused';}}catch{}}
+function withLivePrechallengeTiming(row,value){try{const ring=livePrechallengeRows.get(row);if(!ring?.length||!value||typeof value!=='object'||Array.isArray(value))return value;const fields=Object.getOwnPropertyDescriptors(value);if(Reflect.ownKeys(fields).some(k=>typeof k!=='string'||!Object.hasOwn(fields[k],'value')||!fields[k].enumerable))return value;const samples=ring.slice(-16).map(s=>({header_callback_ms:s.header_callback_ms,phase:s.phase,header_ms:s.header_ms,binding_ms:s.binding_ms,key_ms:s.key_ms,total_ms:s.total_ms,counts:[...s.counts],state:s.state})),summary={schema_version:1,kind:'native-host-prechallenge-timing-v1',samples};while(samples.length&&json(summary).length>4096)samples.shift();if(!samples.length)return value;return{...Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value])),prechallenge_timing:summary};}catch{return value;}}
+
 function startServer(row) {
   let active=null,connections=0;
   const server=net.createServer(socket=>{
     if(++connections>16){connections--;socket.destroy();return;}socket.once('close',()=>connections--);
-    let headerBytes=Buffer.alloc(0),header=null,body=null,n=0,reservation=null,finished=false;
+    let headerBytes=Buffer.alloc(0),header=null,body=null,n=0,reservation=null,finished=false,prechallengeObservation=null;
     function releaseAdmission(){if(active===socket)active=null;}
-    function reject(error){if(finished)return;finished=true;try{if(reservation&&row.reservations.has(reservation))reconcile(row,reservation);}finally{releaseAdmission();}
+    function reject(error){if(finished)return;finishLivePrechallenge(prechallengeObservation,true);finished=true;try{if(reservation&&row.reservations.has(reservation))reconcile(row,reservation);}finally{releaseAdmission();}
       try{reply(socket,{protocol_version:1,ack:'refused',error:safeError(error)});}finally{socket.end();}}
     socket.on('error',()=>{});
     socket.on('close',()=>{if(!finished&&active===socket){try{if(reservation&&row.reservations.has(reservation))reconcile(row,reservation);}finally{releaseAdmission();}}});
-    socket.on('data',chunk=>{try{
+    socket.on('data',chunk=>{const headerCallbackStamp=livePrechallengeStamp();try{
       if(finished)return;
       if(!header){headerBytes=Buffer.concat([headerBytes,chunk]);const end=headerBytes.indexOf(10);
         if(headerBytes.length>LIMIT.header||end<0&&headerBytes.length>=LIMIT.header)fail('native-host-header-bound');if(end<0)return;
         // Client must wait for admission; pre-admission body is not accepted.
         if(end!==headerBytes.length-1)fail('native-host-body-before-admission');header=parse(headerBytes.subarray(0,end),LIMIT.header);
         if(header.kind==='live-control'){closed(header,['protocol_version','kind','command'],'native-host-live-control-header');if(!row.enrollment.live||header.protocol_version!==1||!['accept','status','replay'].includes(header.command))fail('native-host-live-control-header');currentChannel(row);if(active)fail('native-host-ingress-busy');active=socket;socket.once('close',releaseAdmission);socket.setTimeout(20000,()=>socket.destroy());serveLiveControl(row,socket,header);finished=true;return;}
-        if(header.kind==='live-hook'){closed(header,['protocol_version','kind','phase'],'native-host-live-header');if(!row.enrollment.live||header.protocol_version!==1||!LIVE_PHASES.includes(header.phase))fail('native-host-live-header');currentChannel(row);if(active)fail('native-host-ingress-busy');active=socket;socket.once('close',releaseAdmission);socket.setTimeout(20000,()=>socket.destroy());serveLiveHook(row,socket,header);finished=true;return;}
+        if(header.kind==='live-hook'){closed(header,['protocol_version','kind','phase'],'native-host-live-header');if(!row.enrollment.live||header.protocol_version!==1||!LIVE_PHASES.includes(header.phase))fail('native-host-live-header');prechallengeObservation=beginLivePrechallenge(row,header.phase,headerCallbackStamp);measureLivePrechallenge(prechallengeObservation,'header',()=>currentChannel(row));if(active)fail('native-host-ingress-busy');active=socket;socket.once('close',releaseAdmission);socket.setTimeout(20000,()=>socket.destroy());serveLiveHook(row,socket,header,prechallengeObservation,releaseAdmission);finished=true;return;}
         closed(header,['protocol_version','kind','attempt_id','issuer_message_id','body_bytes','body_sha256'],'native-host-header-schema');
         if(header.protocol_version!==1||header.attempt_id!==row.attempt||!['candidate','captured-candidate','relay','status','replay'].includes(header.kind))fail('native-host-header-binding');
         if(row.enrollment.live&&['candidate','captured-candidate','relay','status','replay'].includes(header.kind))fail('native-host-authenticated-control-required');
@@ -455,16 +480,27 @@ async function executeOwner(row) {
     const actualResult=await native.run({request,invocationOptions:options,nativeHostAdmission:row.admission,...requestApi.ownerAdapters(row.context),
       persistDeliveryReceipt:pointer=>persistReceipt(row,pointer),
       invokeNative:async(args,invocation,observer,witness)=>{
-        const binding=native.assertOriginalCallbackWitness(witness,{request});
-        profile.bindSealedInvocation(row.profile,row.requestHandle,witness,{args,invocation});if(row.enrollment.live)profile.assertSealedIntent(row.profile);else profile.assertLaunchAdmission(row.profile);
-        row.sealed={schema_version:1,dispatch_id:row.dispatch,tool:'Agent',arguments:args,invocation_sha256:sha(binding.invocation_sha256),binding};
+        const sealedProfile=profile.bindSealedInvocation(row.profile,row.requestHandle,witness,{args,invocation}),binding=sealedProfile?.original_callback_binding;
+        // Binding DATA comes only from the existing synchronous Profile operation,
+        // which freshly consumes the branded callback witness before returning.
+        closed(binding,['request_sha256','dispatch_id','arguments_sha256','invocation_sha256'],'native-host-original-callback-required');
+        for(const key of ['request_sha256','arguments_sha256','invocation_sha256'])sha(binding[key]);
+        if(binding.dispatch_id!==row.dispatch)fail('native-host-original-callback-required');
+        if(row.enrollment.live)profile.assertSealedIntent(row.profile);else profile.assertLaunchAdmission(row.profile);
+        row.sealed={schema_version:1,dispatch_id:row.dispatch,tool:'Agent',arguments:structuredClone(args),invocation_sha256:sha(binding.invocation_sha256),binding};
         writeImmutable(row,'sealed',path.join(row.directory,'sealed-invocation.json'),json(row.sealed));
-        row.originalInvocation=invocation;writeReference(row);
-        emitOriginalPrepared(row,{kind:'prepared',reference_file:row.referenceFile,reference:reference(row),arguments_file:path.join(row.directory,'sealed-invocation.json'),...(row.enrollment.live?{status:'pending-host',arguments:structuredClone(args),control_commands:liveControlCommands(row)}:{})});
+        row.originalInvocation=invocation;writeReference(row);if(row.enrollment.live)publishOwnerLocator(row);
+        stageOriginalPrepared(row,{kind:'prepared',reference_file:row.referenceFile,reference:reference(row),arguments_file:path.join(row.directory,'sealed-invocation.json'),...(row.enrollment.live?{status:'pending-host',arguments:issueAgentWire(row,args),control_commands:liveControlCommands(row)}:{})});
         // The callback acknowledges an actual retained invocation. Its subscription
         // emits the captured result only after candidate equality and all known joins.
         return row.pendingHandle;
       }});
+    // Still inside the activity action: a persisted native failure is primary.
+    // Never enter successful/joined settlement for an unpublished failed result.
+    if(actualResult.status==='failed'&&actualResult.published===false&&actualResult.outcome?.ok===false){
+      const outcome=actualResult.outcome,code=typeof outcome.reason_code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(outcome.reason_code)?outcome.reason_code:'native-host-native-failed',stage=typeof outcome.diagnostic?.layer==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(outcome.diagnostic.layer)?outcome.diagnostic.layer:'native-lifecycle';
+      const failure=Object.assign(new Error(code),{code,stage,provider_called:[true,false].includes(outcome.provider_called)?outcome.provider_called:'unknown'}),diagnostic=safeOSDiagnostic(outcome.diagnostic?.os_diagnostic);if(diagnostic)failure.os_diagnostic=diagnostic;throw failure;
+    }
     if(actualResult.published===true){
       const witness=publicationCurrent(row,actualResult,request);
       row.publicationReadback=readback(row,actualResult.delivery);
@@ -654,14 +690,27 @@ try {
    $a=[Security.AccessControl.DirectorySecurity]::new();$a.SetOwner($sid);$a.SetAccessRuleProtection($true,$false)
    [void]$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
    Set-Acl -LiteralPath $p.file -AclObject $a
+  }elseif($p.action -ceq 'protect-file'){
+   if((@($p.PSObject.Properties.Name|Sort-Object) -join ',') -cne 'action,file' -or $p.file -isnot [string] -or -not $p.file){throw 'file-request-invalid'}
+   if(-not [IO.File]::Exists($p.file)){throw 'file-required'}
+   $attributes=[IO.File]::GetAttributes($p.file)
+   if(($attributes -band [IO.FileAttributes]::Directory) -ne 0 -or ($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or ([IO.FileInfo]::new($p.file)).Length -gt 1048576){throw 'private-file-required'}
+   $a=[Security.AccessControl.FileSecurity]::new();$a.SetOwner($sid);$a.SetAccessRuleProtection($true,$false)
+   [void]$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
+   Set-Acl -LiteralPath $p.file -AclObject $a
   }elseif($p.action -ne 'acl'){throw 'action-invalid'}
   Read-NativeValue ([pscustomobject]@{action='acl';file=$p.file})|ConvertTo-Json -Depth 4 -Compress
  }
 }catch{@{error='native-host-os-observation-refused';exception_type=$_.Exception.GetType().FullName;hresult=$_.Exception.HResult;action=[string]$p.action}|ConvertTo-Json -Compress;exit 2}
 `;
+// Windows PowerShell 5.1 resolves Get-Acl/Set-Acl through PSModulePath. A parent
+// started from PowerShell 7 (pwsh, also the GitHub Actions default shell) leaves
+// the Core-only Microsoft.PowerShell.Security first in that path and 5.1 then
+// fails with CommandNotFoundException. Pin the child to its own system modules.
+function liveOSEnv(){const root=process.env.SystemRoot||'C:\\Windows',env={};for(const [k,v] of Object.entries(process.env))if(k.toLowerCase()!=='psmodulepath')env[k]=v;env.PSModulePath=path.join(root,'System32','WindowsPowerShell','v1.0','Modules');return env;}
 function liveOS(packet){
  if(process.platform!=='win32')fail('native-host-live-os-unsupported');
- let result;try{result=child.spawnSync(path.join(process.env.SystemRoot||'C:\\Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(LIVE_OS_SCRIPT,'utf16le').toString('base64')],{input:JSON.stringify(packet),encoding:'utf8',stdio:['pipe','pipe','pipe'],maxBuffer:16384,timeout:10000,windowsHide:true});}catch(error){throw Object.assign(new Error('native-host-os-observation-refused'),{code:'native-host-os-observation-refused',os_diagnostic:osFailureFacts(packet,{error,stderr:'',status:null,signal:null})});}
+ let result;try{result=child.spawnSync(path.join(process.env.SystemRoot||'C:\\Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(LIVE_OS_SCRIPT,'utf16le').toString('base64')],{input:JSON.stringify(packet),encoding:'utf8',env:liveOSEnv(),stdio:['pipe','pipe','pipe'],maxBuffer:16384,timeout:10000,windowsHide:true});}catch(error){throw Object.assign(new Error('native-host-os-observation-refused'),{code:'native-host-os-observation-refused',os_diagnostic:osFailureFacts(packet,{error,stderr:'',status:null,signal:null})});}
  if(result.error||result.status!==0)throw Object.assign(new Error('native-host-os-observation-refused'),{code:'native-host-os-observation-refused',os_diagnostic:osFailureFacts(packet,result)});return parse(Buffer.from(result.stdout.replace(/^\uFEFF/,'')),16384);
 }
 function liveArgv(command){const out=[];let i=0;while(i<command.length){while(/\s/.test(command[i]||''))i++;if(i===command.length)break;let value='',q=false;while(i<command.length&&(q||!/\s/.test(command[i]))){let n=0;while(command[i]==='\\'){n++;i++;}if(command[i]==='"'){value+='\\'.repeat(n>>1);if(n%2)value+='"';else q=!q;i++;}else{value+='\\'.repeat(n);if(i<command.length)value+=command[i++];}}if(q)fail('native-host-live-argv');out.push(value);}return out;}
@@ -690,6 +739,19 @@ function livePair(items){
 }
 function liveProcess(pid){if(!Number.isSafeInteger(pid)||pid<=0)fail('native-host-process-id');return checkedProcess(pid,liveOS({action:'process',pid}));}
 function liveACL(file,directory=false){physical(file,directory);return checkedACL(file,directory,liveOS({action:'acl',file}));}
+// Internal creation-only initialization for four closed private leaf roles.
+function writeFreshLiveFile(file,bytes,role){
+ const roles={'ingress-key':['ingress.key',32],'owner-locator':['owner.json',8192],sealed:['sealed-invocation.json',LIMIT.body],'agent-input-pointer':['agent-input-pointer.json',LIMIT.header]},spec=Object.hasOwn(roles,role)?roles[role]:null;
+ if(!spec||!Buffer.isBuffer(bytes)||bytes.length<1||bytes.length>spec[1]||path.basename(file)!==spec[0])fail('native-host-private-file-bound');
+ const directory=physical(path.dirname(file),true),parent=fs.statSync(directory);liveACL(directory,true);const checkedParent=fs.statSync(physical(directory,true));if(checkedParent.dev!==parent.dev||checkedParent.ino!==parent.ino)fail('native-host-private-file-changed');
+ let fd,created;try{fd=fs.openSync(file,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|(fs.constants.O_NOFOLLOW||0),0o600);created=fs.fstatSync(fd);if(!created.isFile()||created.nlink!==1)fail('native-host-physical-type');fs.writeFileSync(fd,bytes);}finally{if(fd!==undefined)fs.closeSync(fd);}
+ physical(file);const observed=fs.statSync(file);if(observed.dev!==created.dev||observed.ino!==created.ino||observed.size!==bytes.length)fail('native-host-private-file-changed');
+ const acl=checkedACL(file,false,liveOS({action:'protect-file',file}));if(acl.protected!==true)fail('native-host-key-acl');
+ const pair=livePair([{action:'acl',file:directory,directory:true},{action:'acl',file}]);if(pair[1].protected!==true)fail('native-host-key-acl');
+ const after=fs.statSync(physical(file)),parentAfter=fs.statSync(physical(directory,true));
+ if(after.dev!==created.dev||after.ino!==created.ino||after.size!==bytes.length||parentAfter.dev!==parent.dev||parentAfter.ino!==parent.ino||!read(file,spec[1]).equals(bytes))fail('native-host-private-file-changed');
+}
+const ORIGINAL_HOOK_CARRIER_KEYS=Object.freeze(["FORGE_CLAUDE_OWNER_SESSION_ID","FORGE_CLAUDE_OWNER_SOURCE","FORGE_NATIVE_HOST_PID","FORGE_NATIVE_HOST_STARTED","FORGE_NATIVE_HOST_EXE","FORGE_NATIVE_HOST_EXE_SHA256","FORGE_NATIVE_HOST_EXE_VERSION","FORGE_NATIVE_HOST_HOOK","FORGE_NATIVE_HOST_HOOK_SHA256","FORGE_NATIVE_HOST_CONFIG_DIR","FORGE_NATIVE_HOST_BOOTSTRAP_SOURCE"]);
 function originalHook(phase,hookSource){
  const hook=path.join(liveRuntimeHome(),'forge-hook.js'),main=require.main?.filename;
  const expected=phase==='session-start'?[process.execPath,hook,'session-start']:[process.execPath,hook,'native-live',phase];
@@ -699,13 +761,16 @@ function originalHook(phase,hookSource){
  if(p.ppid!==parent.pid||p.sid!==parent.sid||args.length!==expected.length||args.some((v,i)=>i<2?path.resolve(v).toLowerCase()!==path.resolve(expected[i]).toLowerCase():v!==expected[i]))fail('native-host-hook-process-unproved');
  // In-memory argv is used only to refuse ambiguous source/mode overrides.
  if(liveArgv(parent.command_line).some(v=>/^--(?:agents|plugin-dir|agent|settings|setting-sources)(?:=|$)/.test(v)))fail('native-host-agent-source-override-unsupported');
+ const present=ORIGINAL_HOOK_CARRIER_KEYS.filter(key=>Object.hasOwn(process.env,key)).length;
+ if(phase!=='session-start'&&present!==0&&present!==ORIGINAL_HOOK_CARRIER_KEYS.length)fail('native-host-live-hook-binding');
  const measured=binaryMeasure(parent.exe);let version;
- if(phase==='session-start'){version=observeHostVersion(parent.exe);const after=binaryMeasure(parent.exe),current=liveProcess(parent.pid);if(measured.sha256!==after.sha256||nativeDigest(measured.identity)!==nativeDigest(after.identity)||['pid','started','exe','sid'].some(k=>current[k]!==parent[k]))fail('native-host-binary-version-unbound');}
+ if(phase==='session-start'||present===0){version=observeHostVersion(parent.exe);const after=binaryMeasure(parent.exe),current=liveProcess(parent.pid);if(measured.sha256!==after.sha256||nativeDigest(measured.identity)!==nativeDigest(after.identity)||['pid','started','exe','sid'].some(k=>current[k]!==parent[k]))fail('native-host-binary-version-unbound');}
  else{try{version=api('native-host-profile').normalizeObservedHostVersion(process.env.FORGE_NATIVE_HOST_EXE_VERSION);}catch{fail('native-host-live-hook-binding');}}
  return{p,parent,hook,hook_sha256:hash(read(hook)),bridge_sha256:hash(read(__filename)),exe_sha256:measured.sha256,exe_version:version};
 }
 // Shared LOWLEVEL packaging only. Only the actual original SessionStart observes
-// the version; a later hook compares complete carrier data and fresh OS bytes.
+// the version, or an original later hook with the ENTIRE carrier absent does
+// the same bounded observation. Complete carriers retain exact comparisons.
 function originalHookBootstrap(who){
  const {parent,hook,hook_sha256}=who,config=liveRuntimeHome();
  return{schema_version:1,kind:'claude-hook-bootstrap',pid:parent.pid,started:parent.started,exe:parent.exe,exe_sha256:who.exe_sha256,exe_version:who.exe_version,hook_source:hook,hook_sha256,config_dir:config};
@@ -791,9 +856,52 @@ function enrollLiveHost(context){const facts=contextFacts(context);if(facts.acto
 function currentLiveHost(row){const fresh=liveBootstrap(contextFacts(row.context));if(nativeDigest(fresh)!==nativeDigest(row.bootstrap))fail('native-host-bootstrap-changed');const sources=liveSources(contextFacts(row.context),fresh);if(nativeDigest(sources)!==nativeDigest(row.liveSources))fail('native-host-agent-source-changed');}
 function liveKeyDirectory(attempt){return path.join(fs.realpathSync.native(os.tmpdir()),'forge-native463-auth-'+id(attempt));}
 function liveKey(row){const dir=liveKeyDirectory(row.attempt),file=path.join(dir,'ingress.key');livePair([{action:'acl',file:dir,directory:true},{action:'acl',file}]);const bytes=read(file,32);if(bytes.length!==32||hash(bytes)!==row.keySha)fail('native-host-key-changed');return copyBuffer(bytes);}
-function createLiveKey(row){const dir=liveKeyDirectory(row.attempt);if(rootList(contextFacts(row.context)).some(p=>inside(p,dir))||fs.existsSync(dir))fail('native-host-key-location');fs.mkdirSync(dir,{mode:0o700});liveOS({action:'protect',file:dir});liveACL(dir,true);const key=Buffer.alloc(32);crypto.randomFillSync(key);try{fs.writeFileSync(path.join(dir,'ingress.key'),key,{flag:'wx',mode:0o600});row.keySha=hash(key);liveKey(row).fill(0);}finally{key.fill(0);}}
-function liveWindow(row){const value=api('owner-transport-window').observed(contextFacts(row.context).owner),b=value?.binding;if(!b||b.dispatch_id!==row.dispatch||b.request_sha256!==nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle))||b.host_session_sha256!==nativeDigest(row.enrollment.observation.host_session)||nativeDigest(b.native_host_relay)!==nativeDigest(liveRelayReference(row)))fail('native-host-live-window-required');return value;}
-function liveRelayReference(row){return{protocol_version:1,kind:'native-host-live-relay',directory:row.directory,endpoint:endpoint(row.directory),attempt_id:row.attempt,dispatch_id:row.dispatch,request_sha256:nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle)),host_session_sha256:nativeDigest(row.enrollment.observation.host_session),profile_id:LIVE_ID};}
+function createLiveKey(row){const dir=liveKeyDirectory(row.attempt);if(rootList(contextFacts(row.context)).some(p=>inside(p,dir))||fs.existsSync(dir))fail('native-host-key-location');fs.mkdirSync(dir,{mode:0o700});liveOS({action:'protect',file:dir});liveACL(dir,true);const key=Buffer.alloc(32);crypto.randomFillSync(key);try{writeFreshLiveFile(path.join(dir,'ingress.key'),key,'ingress-key');row.keySha=hash(key);liveKey(row).fill(0);}finally{key.fill(0);}}
+// Immutable routing DATA, never a capability or a cached attempt/claim.
+function ownerLocatorFile(sessionId){
+ if(typeof sessionId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(sessionId))fail('native-host-owner-locator-session');
+ const options=typeof process.env.CLAUDE_CONFIG_DIR==='string'&&process.env.CLAUDE_CONFIG_DIR.trim()?{claudeHome:process.env.CLAUDE_CONFIG_DIR}:{};
+ return path.join(api('home').resolveRuntimeHome('claude',options),'session-env','forge-native-owner-'+hash(Buffer.from(sessionId)),'owner.json');
+}
+function publishOwnerLocator(row){
+ currentChannel(row);liveWindow(row);const facts=contextFacts(row.context),sessionId=row.enrollment.observation.host_session;
+ if(!row.enrollment.live||facts.actor.hostRuntime!=='claude'||facts.actor.sessionId!==sessionId||!row.sealed||!row.originalInvocation)fail('native-host-owner-locator-producer');
+ const owner=physical(facts.owner,true),file=ownerLocatorFile(sessionId),directory=path.dirname(file),parent=physical(path.dirname(directory),true);
+ if(rootList(facts).some(root=>inside(root,directory)))fail('native-host-owner-locator-location');
+ const parentIdentity=fs.statSync(parent);if(!fs.existsSync(directory)){fs.mkdirSync(directory,{mode:0o700});physical(directory,true);liveOS({action:'protect',file:directory});}
+ physical(directory,true);liveACL(directory,true);const identity=fs.statSync(directory),bytes=json({schema_version:1,kind:'native-host-owner-locator-v1',host_runtime:'claude',session_id:sessionId,owner});if(bytes.length>8192)fail('native-host-owner-locator-bound');
+ if(fs.existsSync(file)){liveACL(file);if(!read(file,8192).equals(bytes))fail('native-host-owner-locator-conflict');}
+ else{writeFreshLiveFile(file,bytes,'owner-locator');physical(file);liveACL(file);if(!read(file,8192).equals(bytes))fail('native-host-owner-locator-changed');}
+ const after=fs.statSync(physical(directory,true)),parentAfter=fs.statSync(physical(parent,true));if(after.dev!==identity.dev||after.ino!==identity.ino||parentAfter.dev!==parentIdentity.dev||parentAfter.ino!==parentIdentity.ino)fail('native-host-owner-locator-changed');currentChannel(row);liveWindow(row);return true;
+}
+function routeOwnerLocator(ancestor,routing){
+ closed(routing,['cwd','session_id'],'native-host-owner-locator-routing');if(typeof routing.cwd!=='string'||!path.isAbsolute(routing.cwd))fail('native-host-owner-locator-routing');
+ const file=ownerLocatorFile(routing.session_id);try{fs.lstatSync(file);}catch(error){if(error.code==='ENOENT')return{owner:ancestor||null,window_sha256:null,locator:false};throw error;}
+ const directory=physical(path.dirname(file),true);physical(file);livePair([{action:'acl',file:directory,directory:true},{action:'acl',file}]);const value=parse(read(file,8192),8192);
+ closed(value,['schema_version','kind','host_runtime','session_id','owner'],'native-host-owner-locator-schema');if(value.schema_version!==1||value.kind!=='native-host-owner-locator-v1'||value.host_runtime!=='claude'||value.session_id!==routing.session_id)fail('native-host-owner-locator-binding');
+ const owner=physical(value.owner,true);if(!api('workspace').isProject(owner))fail('native-host-owner-locator-project');const observed=api('owner-transport-window').observed(owner),binding=observed?.binding;
+ // Valid routing DATA outlives a Native attempt; without a live window it is
+ // not authority and must not pin an ordinary session to a retired run/claim.
+ if(!binding?.native_host_relay)return{owner:ancestor||null,window_sha256:null,locator:true};
+ const roots=api('code-roots'),run=api('runs').resolveBySessionOwner(owner,{hostRuntime:'claude',sessionId:routing.session_id});
+ if(!run||run.active!==true||run.host_runtime!=='claude'||run.session_id!==routing.session_id||binding.kind!=='unit-execution'||binding.coordination!=='native-host-profile-v1'||binding.task_id!==run.id||binding.host_runtime!=='claude'||binding.host_session_sha256!==roots.digest(routing.session_id))fail('native-host-owner-locator-current');
+ const claim=api('write-claim').readClaim(run);api('write-claim').validateHeldClaim(claim);const contract=roots.validateContract(claim.execution_contract,{owner,revalidate:true}),primary=contract.code_roots.find(root=>root.id===contract.primary_root_id),cwd=physical(routing.cwd,true);
+ const primaryPath=primary&&physical(primary.path,true);
+ if(!primaryPath||claim.code_dir!=null&&physical(claim.code_dir,true)!==primaryPath||run.code_dir!=null&&physical(run.code_dir,true)!==primaryPath||ancestor&&physical(ancestor,true)!==owner||!inside(owner,cwd)&&!contract.code_roots.some(root=>inside(root.path,cwd)))fail('native-host-owner-locator-scope');
+ if(api('owner-transport-window').observed(owner)?.sha256!==observed.sha256)fail('native-host-owner-locator-window-changed');return{owner,window_sha256:observed.sha256,locator:true};
+}
+
+function liveWindowState(row){const facts=contextFacts(row.context),value=api('owner-transport-window').observed(facts.owner),b=value?.binding;
+ if(!b||b.dispatch_id!==row.dispatch)fail('native-host-live-window-required');
+ // One complete current request validation within this synchronous phase.
+ const requestSHA=nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle)),sessionSHA=nativeDigest(row.enrollment.observation.host_session);
+ if(b.request_sha256!==requestSHA||b.host_session_sha256!==sessionSHA||nativeDigest(b.native_host_relay)!==nativeDigest(relayReferenceData(row,requestSHA,sessionSHA)))fail('native-host-live-window-required');return{value,facts,requestSHA};}
+function liveWindow(row){return liveWindowState(row).value;}
+// Private DATA projection only. Call afresh on each side of a socket wait;
+// never retain a request/window observation across phases or a spool mutation.
+function currentLiveBinding(row){const {value,facts,requestSHA}=liveWindowState(row);return{attempt_id:row.attempt,actor_sha256:nativeDigest(facts.actor),session_sha256:nativeDigest(facts.actor.sessionId),window_sha256:value.sha256,request_sha256:requestSHA,dispatch_id:row.dispatch};}
+function relayReferenceData(row,requestSHA,sessionSHA){return{protocol_version:1,kind:'native-host-live-relay',directory:row.directory,endpoint:endpoint(row.directory),attempt_id:row.attempt,dispatch_id:row.dispatch,request_sha256:requestSHA,host_session_sha256:sessionSHA,profile_id:LIVE_ID};}
+function liveRelayReference(row){return relayReferenceData(row,nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle)),nativeDigest(row.enrollment.observation.host_session));}
 function assertLiveRelayReference(witness,context,request){const enrollment=hostWitnesses.get(witness);if(!enrollment?.live||enrollment.context!==context||!enrollment.liveChannel)fail('native-host-live-channel-required');currentLiveHost(enrollment);const row=enrollment.liveChannel;if(nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle))!==nativeDigest(request))fail('native-host-live-request');return liveRelayReference(row);}
 function liveShellAtom(value){if(typeof value!=='string'||/[\x00-\x1f]/.test(value))fail('native-host-live-command');return "'"+value.replace(/\\/g,'/').replace(/'/g,"'\\''")+"'";}
 function liveControlCommands(row){if(!row.referenceFile)fail('native-host-live-reference-required');const prefix=liveShellAtom(process.execPath)+' '+liveShellAtom(__filename);return Object.fromEntries(['accept','status','replay'].map(command=>[command,prefix+' '+command+' --attempt '+liveShellAtom(row.referenceFile)]));}
@@ -822,41 +930,108 @@ function checkLiveMac(key,a,mac){if(typeof mac!=='string'||!/^[a-f0-9]{64}$/.tes
 function verifyLiveSender(row,sender,phase){closed(sender,['pid','started','exe_sha256','hook_sha256','bridge_sha256','argv_sha256'],'native-host-live-sender');const [p,host]=livePair([{action:'process',pid:sender.pid},{action:'process',pid:row.enrollment.bootstrap.pid}]),expected=[process.execPath,row.enrollment.bootstrap.hook,'native-live',phase],argv=liveArgv(p.command_line);
  if(p.ppid!==host.pid||p.started!==sender.started||host.started!==row.enrollment.bootstrap.started||hash(p.sid)!==row.enrollment.bootstrap.sid_sha256||hash(host.sid)!==row.enrollment.bootstrap.sid_sha256||sender.hook_sha256!==row.enrollment.bootstrap.hook_sha256||hash(read(__filename))!==sender.bridge_sha256||hash(read(expected[1]))!==sender.hook_sha256||nativeDigest(expected)!==sender.argv_sha256||argv.length!==expected.length||argv.some((v,i)=>i<2?path.resolve(v).toLowerCase()!==path.resolve(expected[i]).toLowerCase():v!==expected[i]))fail('native-host-live-signer-unproved');binaryPin(p.exe,sender.exe_sha256);binaryPin(host.exe,row.enrollment.bootstrap.exe_sha256);}
 function liveBinding(row,window){const facts=contextFacts(row.context);return{attempt_id:row.attempt,actor_sha256:nativeDigest(facts.actor),session_sha256:nativeDigest(facts.actor.sessionId),window_sha256:window.sha256,request_sha256:nativeDigest(api('native-host-request').readExecutionRequest(row.requestHandle)),dispatch_id:row.dispatch};}
+// Closed Agent input role. Nonce/files are data; current row + authenticated hook grants admission.
+const AGENT_WIRE_PREFIX='forge-native-agent-input:v1:',agentHookOutputs=new WeakMap();
+function agentWireCandidate(raw){return raw?.tool_name==='Agent'&&typeof raw.tool_input?.prompt==='string'&&raw.tool_input.prompt.startsWith(AGENT_WIRE_PREFIX);}
+function issueAgentWire(row,args){
+ if(row.agentWire)fail('native-host-agent-wire-issued');
+ const full=structuredClone(args),sealedFile=path.join(row.directory,'sealed-invocation.json'),sealedBytes=read(sealedFile,LIMIT.body),ref=reference(row),nonce=crypto.randomBytes(32).toString('hex');
+ const wire={...structuredClone(full),prompt:AGENT_WIRE_PREFIX+nonce};
+ const pointer={schema_version:1,kind:'native-host-agent-input-pointer-v1',nonce,attempt_id:ref.attempt_id,dispatch_id:ref.dispatch_id,request_sha256:ref.request_sha256,host_session_sha256:ref.host_session_sha256,claim_generation:ref.claim_generation,begin_checksum:ref.begin_checksum,lease_generation:ref.lease_generation,host_pid:row.enrollment.bootstrap.pid,host_started:row.enrollment.bootstrap.started,source_sha256:nativeDigest(row.enrollment.liveSources),sealed_file:'sealed-invocation.json',sealed_bytes:sealedBytes.length,sealed_sha256:hash(sealedBytes),raw_arguments_sha256:digest(wire),effective_arguments_sha256:digest(full)};
+ if(json(pointer).length>LIMIT.header||json({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',permissionDecisionReason:'Native files profile admitted',updatedInput:full}}).length>LIMIT.body)fail('native-host-agent-input-bound');
+ livePair([{action:'acl',file:row.directory,directory:true},{action:'acl',file:sealedFile}]);
+ const file=path.join(row.directory,'agent-input-pointer.json'),written=writeImmutable(row,'agent-input-pointer',file,json(pointer));livePair([{action:'acl',file:row.directory,directory:true},{action:'acl',file}]);liveACL(sealedFile);
+ row.agentWire={pointer:structuredClone(pointer),pointer_sha256:written.sha256,wire:structuredClone(wire),tool_use_id:null};return structuredClone(wire);
+}
+function clientAgentInput(ref,raw,who){
+ if(!agentWireCandidate(raw))return null;
+ const dir=physical(ref.directory,true),sealedPath=path.join(dir,'sealed-invocation.json');
+ // A project-owned canonical template can start with the reserved wire prefix.
+ // Exact full legacy args stay legacy; no path/nonce grants server authority.
+ livePair([{action:'acl',file:dir,directory:true},{action:'acl',file:sealedPath}]);const legacySeal=parse(read(sealedPath,LIMIT.body),LIMIT.body);closed(legacySeal,['schema_version','dispatch_id','tool','arguments','invocation_sha256','binding'],'native-host-agent-input-seal');
+ if(legacySeal.schema_version!==1||legacySeal.dispatch_id!==ref.dispatch_id||legacySeal.tool!=='Agent')fail('native-host-agent-input-seal');
+ if(digest(raw.tool_input)===digest(legacySeal.arguments))return null;
+ const file=path.join(dir,'agent-input-pointer.json');livePair([{action:'acl',file:dir,directory:true},{action:'acl',file}]);
+ const bytes=read(file,LIMIT.header),p=parse(bytes,LIMIT.header);closed(p,['schema_version','kind','nonce','attempt_id','dispatch_id','request_sha256','host_session_sha256','claim_generation','begin_checksum','lease_generation','host_pid','host_started','source_sha256','sealed_file','sealed_bytes','sealed_sha256','raw_arguments_sha256','effective_arguments_sha256'],'native-host-agent-input-pointer');
+ if(p.schema_version!==1||p.kind!=='native-host-agent-input-pointer-v1'||!/^[a-f0-9]{64}$/.test(p.nonce)||raw.tool_input.prompt!==AGENT_WIRE_PREFIX+p.nonce||p.attempt_id!==ref.attempt_id||p.dispatch_id!==ref.dispatch_id||p.request_sha256!==ref.request_sha256||p.host_session_sha256!==ref.host_session_sha256||p.host_pid!==who.parent.pid||p.host_started!==who.parent.started||p.sealed_file!=='sealed-invocation.json'||!Number.isSafeInteger(p.sealed_bytes)||p.sealed_bytes<1||p.sealed_bytes>LIMIT.body)fail('native-host-agent-input-pointer-binding');
+ for(const k of ['source_sha256','sealed_sha256','raw_arguments_sha256','effective_arguments_sha256','begin_checksum'])sha(p[k]);id(p.claim_generation);id(p.lease_generation);
+ const current=normalizeReference(parse(read(path.join(dir,'attempt.json'),LIMIT.header),LIMIT.header));for(const k of ['attempt_id','dispatch_id','request_sha256','host_session_sha256','claim_generation','begin_checksum','lease_generation'])if(current[k]!==p[k])fail('native-host-agent-input-pointer-binding');
+ const fullFile=path.join(dir,p.sealed_file);liveACL(fullFile);const fullBytes=read(fullFile,LIMIT.body);if(fullBytes.length!==p.sealed_bytes||hash(fullBytes)!==p.sealed_sha256)fail('native-host-agent-input-file-changed');
+ const sealed=parse(fullBytes,LIMIT.body);closed(sealed,['schema_version','dispatch_id','tool','arguments','invocation_sha256','binding'],'native-host-agent-input-seal');
+ if(sealed.schema_version!==1||sealed.dispatch_id!==ref.dispatch_id||sealed.tool!=='Agent'||digest(raw.tool_input)!==p.raw_arguments_sha256||digest(sealed.arguments)!==p.effective_arguments_sha256)fail('native-host-agent-input-arguments');
+ closed(sealed.arguments,['description','subagent_type','prompt','model','effort','run_in_background'],'native-host-agent-input-arguments');
+ const projection={kind:'native-host-agent-materialization-v1',nonce:p.nonce,pointer_sha256:hash(bytes),tool_use_id:id(raw.tool_use_id),raw_arguments_sha256:p.raw_arguments_sha256,effective_arguments_sha256:p.effective_arguments_sha256,effective_arguments:structuredClone(sealed.arguments)};
+ if(json({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',permissionDecisionReason:'Native files profile admitted',updatedInput:projection.effective_arguments}}).length>LIMIT.body)fail('native-host-agent-input-bound');return projection;
+}
+function checkedAgentProjection(row,phase,raw,projection){
+ if(projection===undefined)return undefined;
+ closed(projection,['kind','nonce','pointer_sha256','tool_use_id','raw_arguments_sha256','effective_arguments_sha256','effective_arguments'],'native-host-agent-input-projection');
+ const issued=row.agentWire;if(phase!=='pre'||!issued||!agentWireCandidate(raw)||projection.kind!=='native-host-agent-materialization-v1'||issued.tool_use_id!==null||projection.tool_use_id!==raw.tool_use_id||projection.nonce!==issued.pointer.nonce||projection.pointer_sha256!==issued.pointer_sha256||digest(raw.tool_input)!==issued.pointer.raw_arguments_sha256||projection.raw_arguments_sha256!==digest(raw.tool_input)||projection.effective_arguments_sha256!==digest(row.sealed.arguments)||digest(projection.effective_arguments)!==digest(row.sealed.arguments))fail('native-host-agent-input-projection-binding');
+ const p=issued.pointer,ref=reference(row);for(const k of ['attempt_id','dispatch_id','request_sha256','host_session_sha256','claim_generation','begin_checksum','lease_generation'])if(p[k]!==ref[k])fail('native-host-agent-input-current-binding');
+ if(p.host_pid!==row.enrollment.bootstrap.pid||p.host_started!==row.enrollment.bootstrap.started||p.source_sha256!==nativeDigest(row.enrollment.liveSources)||hash(read(path.join(row.directory,'agent-input-pointer.json'),LIMIT.header))!==issued.pointer_sha256)fail('native-host-agent-input-current-binding');
+ const sealed=read(path.join(row.directory,p.sealed_file),LIMIT.body);if(sealed.length!==p.sealed_bytes||hash(sealed)!==p.sealed_sha256)fail('native-host-agent-input-file-changed');return structuredClone(projection);
+}
+function materializedAgentReply(reply,projection,owner,observed,ref,raw,who){
+ if(!projection)return reply;
+ if(reply.exit_code!==0||reply.hook_output?.hookSpecificOutput?.permissionDecision!=='allow')return reply;
+ const fresh=api('owner-transport-window').observed(owner);if(fresh?.sha256!==observed.sha256)fail('native-host-agent-input-window-changed');
+ const reread=clientAgentInput(ref,raw,who);if(nativeDigest(reread)!==nativeDigest(projection))fail('native-host-agent-input-file-changed');
+ const output={...reply.hook_output,hookSpecificOutput:{...reply.hook_output.hookSpecificOutput,updatedInput:structuredClone(reread.effective_arguments)}},bytes=json(output);if(bytes.length>LIMIT.body)fail('native-host-agent-input-bound');
+ const result={exit_code:reply.exit_code,hook_output:output};agentHookOutputs.set(result,{owner,window_sha256:fresh.sha256,output_sha256:hash(bytes),bytes:bytes.length,tool_use_id:projection.tool_use_id,raw_arguments_sha256:projection.raw_arguments_sha256,effective_arguments_sha256:projection.effective_arguments_sha256});return result;
+}
+function agentInputOutputLimit(reply){
+ const p=agentHookOutputs.get(reply);if(!p||reply.exit_code!==0||reply.hook_output?.hookSpecificOutput?.hookEventName!=='PreToolUse'||reply.hook_output?.hookSpecificOutput?.permissionDecision!=='allow'||api('owner-transport-window').observed(p.owner)?.sha256!==p.window_sha256)fail('native-host-agent-input-output-unproved');
+ const bytes=json(reply.hook_output);if(bytes.length!==p.bytes||bytes.length>LIMIT.body||hash(bytes)!==p.output_sha256||digest(reply.hook_output.hookSpecificOutput.updatedInput)!==p.effective_arguments_sha256)fail('native-host-agent-input-output-changed');return LIMIT.body;
+}
+
 function liveHookOutput(phase,allowed){return phase==='pre'?{hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:allowed?'allow':'deny',permissionDecisionReason:allowed?'Native files profile admitted':'Native files profile refused'}}:{};}
-function retainLiveObservation(row,phase,raw,authentication){
- const retained=retainMessage(row,'live-observation','original-hook',crypto.randomUUID(),raw,{phase,sequence:authentication.sequence});
- const handle=own({});observations.set(handle,{owner:row,context:row.context,file:retained.file,sha256:retained.sha256,value:{dispatch_id:row.dispatch,invocation_sha256:row.sealed.invocation_sha256,host_session:row.enrollment.observation.host_session,event_type:phase,provenance:'observed-host',live_authenticated:true}});
- const decision=api('native-host-profile').admitLiveObservation(row.profile,handle);
+function retainLiveObservation(row,phase,raw,authentication,agentInput){
+ const retained=retainMessage(row,'live-observation','original-hook',crypto.randomUUID(),raw,{phase,sequence:authentication.sequence,...(agentInput?{agent_input:{kind:agentInput.kind,nonce:agentInput.nonce,pointer_sha256:agentInput.pointer_sha256,tool_use_id:agentInput.tool_use_id,raw_arguments_sha256:agentInput.raw_arguments_sha256,effective_arguments_sha256:agentInput.effective_arguments_sha256}}:{})});
+ const handle=own({});observations.set(handle,{owner:row,context:row.context,file:retained.file,sha256:retained.sha256,value:{dispatch_id:row.dispatch,invocation_sha256:row.sealed.invocation_sha256,host_session:row.enrollment.observation.host_session,event_type:phase,provenance:'observed-host',live_authenticated:true,...(agentInput?{agent_input:structuredClone(agentInput)}:{})}});
+ const decision=api('native-host-profile').admitLiveObservation(row.profile,handle);if(agentInput)row.agentWire.tool_use_id=agentInput.tool_use_id;
  if(decision?.control){const previous=row.liveControl;row.liveControl=decision.control.phase==='pre'?decision.control:null;if(decision.control.phase==='post'&&previous&&row.deferredLiveReplay?.tool_use_id===decision.control.tool_use_id&&previous.command===decision.control.command){row.deferredLiveReplay=null;queueReplay(row);}}
  if(decision?.capture){row.genuineReturn=copyBuffer(decision.capture);row.wake?.();}
  return liveHookOutput(phase,true);
 }
-function serveLiveHook(row,socket,first){
- let handled=false,buffer=Buffer.alloc(0),completionAccepted=false;const challenge={protocol_version:1,kind:'native-host-live-challenge',nonce:crypto.randomBytes(32).toString('hex'),sequence:(row.liveSequence||0)+1,binding:liveBinding(row,liveWindow(row))};reply(socket,liveChallenge(row,challenge));
+function serveLiveHook(row,socket,first,prechallengeObservation,releaseAdmission){
+ if(typeof releaseAdmission!=='function')fail('native-host-live-admission-release-required');
+ let handled=false,buffer=Buffer.alloc(0),completionAccepted=false;const challenge={protocol_version:1,kind:'native-host-live-challenge',nonce:crypto.randomBytes(32).toString('hex'),sequence:(row.liveSequence||0)+1,binding:measureLivePrechallenge(prechallengeObservation,'binding',()=>currentLiveBinding(row))};reply(socket,measureLivePrechallenge(prechallengeObservation,'key',()=>liveChallenge(row,challenge)));finishLivePrechallenge(prechallengeObservation);
  socket.on('data',chunk=>{if(handled)return;buffer=Buffer.concat([buffer,chunk]);const at=buffer.indexOf(10);if(buffer.length>LIMIT.body*2){handled=true;socket.end();return;}if(at<0)return;handled=true;
-  Promise.resolve().then(async()=>{currentChannel(row);const packet=parse(buffer.subarray(0,at),LIMIT.body*2);closed(packet,['authentication','capture','mac'],'native-host-live-envelope');const a=packet.authentication;closed(a,['domain','binding','sequence','nonce','phase','raw_sha256','raw_bytes','sender'],'native-host-live-authentication');if(a.domain!==LIVE_DOMAIN||!LIVE_PHASES.includes(a.phase)||a.nonce!==challenge.nonce||a.sequence!==challenge.sequence||a.sequence!==(row.liveSequence||0)+1||nativeDigest(a.binding)!==nativeDigest(challenge.binding))fail('native-host-live-replay');
+  Promise.resolve().then(async()=>{currentChannel(row);const packet=parse(buffer.subarray(0,at),LIMIT.body*2);const hasAgentInput=Object.hasOwn(packet,'agent_input');closed(packet,['authentication','capture',...(hasAgentInput?['agent_input']:[]),'mac'],'native-host-live-envelope');const a=packet.authentication;closed(a,['domain','binding','sequence','nonce','phase','raw_sha256','raw_bytes','sender',...(hasAgentInput?['agent_input_sha256']:[])],'native-host-live-authentication');if(a.domain!==LIVE_DOMAIN||!LIVE_PHASES.includes(a.phase)||a.nonce!==challenge.nonce||a.sequence!==challenge.sequence||a.sequence!==(row.liveSequence||0)+1||nativeDigest(a.binding)!==nativeDigest(challenge.binding))fail('native-host-live-replay');
    const key=liveKey(row);try{checkLiveMac(key,a,packet.mac);}finally{key.fill(0);}if(typeof packet.capture!=='string'||Buffer.byteLength(packet.capture)!==a.raw_bytes||a.raw_bytes>LIMIT.body||hash(Buffer.from(packet.capture))!==a.raw_sha256)fail('native-host-live-capture-bound');
-   verifyLiveSender(row,a.sender,a.phase);if(nativeDigest(liveBinding(row,liveWindow(row)))!==nativeDigest(challenge.binding))fail('native-host-live-window-changed');if(typeof row.activity?.assertIngressCurrent!=='function')fail('native-host-live-activity-required');row.activity.assertIngressCurrent();row.liveSequence=a.sequence;
-   const before=row.liveControl&&{...row.liveControl},output=retainLiveObservation(row,a.phase,Buffer.from(packet.capture),a),commands=liveControlCommands(row);row.activity.assertIngressCurrent();
+   if(hasAgentInput&&(buffer.subarray(0,at).length>LIMIT.body||a.agent_input_sha256!==digest(packet.agent_input)))fail('native-host-agent-input-envelope-bound');if(['pre','post','subagent-start','subagent-stop'].includes(a.phase))socket.setTimeout(180000);verifyLiveSender(row,a.sender,a.phase);if(nativeDigest(currentLiveBinding(row))!==nativeDigest(challenge.binding))fail('native-host-live-window-changed');if(typeof row.activity?.assertIngressCurrent!=='function')fail('native-host-live-activity-required');row.activity.assertIngressCurrent();row.liveSequence=a.sequence;
+   const agentInput=checkedAgentProjection(row,a.phase,parse(Buffer.from(packet.capture),LIMIT.body),hasAgentInput?packet.agent_input:undefined);const before=row.liveControl&&{...row.liveControl},output=retainLiveObservation(row,a.phase,Buffer.from(packet.capture),a,agentInput),commands=liveControlCommands(row);row.activity.assertIngressCurrent();
    if(a.phase==='post'&&before&&!row.liveControl&&[commands.accept,commands.replay].includes(before.command)&&row.accepted){
     completionAccepted=true;row.originalCompletionBinding={...challenge.binding};socket.setTimeout(0);replyLive(row,socket,challenge,{protocol_version:1,ack:'live-completion-pending',ready:false});
     const facts=await waitForCompletion(row,socket);return{ready:facts,sender:a.sender,phase:a.phase};
    }
    return{exit_code:0,hook_output:output};
-  }).then(result=>{try{if(result.ready){sendLiveReady(row,socket,challenge,result.ready,()=>verifyLiveSender(row,result.sender,result.phase));return;}replyLive(row,socket,challenge,{protocol_version:1,ack:'live-retained',...result});socket.end();}catch(error){row.lastAcknowledgmentError=safeError(error);socket.destroy();}},error=>{
+  }).then(result=>{try{if(result.ready){sendLiveReady(row,socket,challenge,result.ready,()=>verifyLiveSender(row,result.sender,result.phase));return;}releaseAdmission();replyLive(row,socket,challenge,{protocol_version:1,ack:'live-retained',...result});socket.end();}catch(error){row.lastAcknowledgmentError=safeError(error);socket.destroy();}},error=>{
    if(completionAccepted){row.lastAcknowledgmentError=safeError(Object.assign(error,{provider_called:row.joined?.provider_called??'unknown'}));if(error.code==='native-host-ready-observer-lost')return;try{replyLive(row,socket,challenge,{protocol_version:1,ack:'refused',error:row.lastAcknowledgmentError,exit_code:2,hook_output:completionFailureOutput(row,error)});}catch{socket.destroy();}finally{socket.end();}return;}
    row.lastError=safeError(error);try{checkpoint(row,'failed',row.lastError);}catch{}row.liveFatal=error;try{replyLive(row,socket,challenge,{protocol_version:1,ack:'refused',error:safeError(error),exit_code:2,hook_output:liveHookOutput(first.phase,false)});}catch{socket.destroy();}finally{socket.end();}
   });
  });
 }
 
-async function relayCurrentHostHook({owner,phase,capture,hookSource}={}){
- const observed=api('owner-transport-window').observed(owner),ref=observed?.binding?.native_host_relay;if(!ref)return{exit_code:0,hook_output:{}};
+async function relayCurrentHostHook({owner,phase,capture,hookSource,routing}={}){
+ let routed=null,routeCapture=null;if(routing!==undefined){if(typeof capture!=='string'||Buffer.byteLength(capture)>2*LIMIT.body)fail('native-host-owner-locator-routing');routeCapture=parse(Buffer.from(capture),2*LIMIT.body);if(routeCapture.cwd!==routing.cwd||routeCapture.session_id!==routing.session_id)fail('native-host-owner-locator-routing');routed=routeOwnerLocator(owner,routing);owner=routed.owner;if(!owner){if(routeCapture.tool_name==='Agent'&&typeof routeCapture.tool_input?.prompt==='string'&&routeCapture.tool_input.prompt.startsWith(AGENT_WIRE_PREFIX))fail('native-host-agent-wire-unbound');return{exit_code:0,hook_output:{}};}}
+ const observed=api('owner-transport-window').observed(owner),ref=observed?.binding?.native_host_relay;if(!ref){if(routeCapture?.tool_name==='Agent'&&typeof routeCapture.tool_input?.prompt==='string'&&routeCapture.tool_input.prompt.startsWith(AGENT_WIRE_PREFIX))fail('native-host-agent-wire-unbound');return{exit_code:0,hook_output:{}};}if(routed?.window_sha256&&routed.window_sha256!==observed.sha256)fail('native-host-owner-locator-window-changed');
  if(typeof capture!=='string'||Buffer.byteLength(capture)>LIMIT.body||!LIVE_PHASES.includes(phase))fail('native-host-live-capture-bound');
  const who=originalHook(phase,hookSource),raw=parse(Buffer.from(capture),LIMIT.body),carrier=originalHookBinding(who,raw);if(raw.session_id!==carrier.sessionId||nativeDigest(raw.session_id)!==ref.host_session_sha256||who.parent.pid!==carrier.pid||who.parent.started!==carrier.started||ref.profile_id!==LIVE_ID||ref.endpoint!==endpoint(physical(ref.directory,true)))fail('native-host-live-hook-binding');
- const keyDir=liveKeyDirectory(ref.attempt_id);livePair([{action:'acl',file:keyDir,directory:true},{action:'acl',file:path.join(keyDir,'ingress.key')}]);const key=copyBuffer(read(path.join(keyDir,'ingress.key'),32));if(key.length!==32)fail('native-host-key-length');
- try{return await new Promise((resolve,reject)=>{const socket=net.connect(ref.endpoint);let buffer=Buffer.alloc(0),sent=false,done=false;socket.setTimeout(20000,()=>socket.destroy(Object.assign(Error('native-host-live-ipc-cap'),{code:'native-host-live-ipc-cap',ipc_diagnostic:{schema_version:1,stage:sent?'envelope-queued':'envelope-not-queued'}})));socket.once('connect',()=>socket.write(json({protocol_version:1,kind:'live-hook',phase})));
-  let issued;const readyState={};socket.on('data',chunk=>{try{buffer=Buffer.concat([buffer,chunk]);if(buffer.length>LIMIT.header*2)fail('native-host-live-ack-bound');let at;while((at=buffer.indexOf(10))>=0){const value=parse(buffer.subarray(0,at),LIMIT.header);buffer=buffer.subarray(at+1);if(!sent){const early=unverifiedPrechallengeRefusal(value);if(early)throw early;const {server_mac,...unsigned}=value;checkLiveMac(key,{domain:LIVE_DOMAIN+'/challenge',...unsigned},server_mac);if(value.kind!=='native-host-live-challenge'||value.binding.attempt_id!==ref.attempt_id||value.binding.dispatch_id!==ref.dispatch_id||value.binding.request_sha256!==ref.request_sha256||value.binding.session_sha256!==ref.host_session_sha256||value.binding.window_sha256!==observed.sha256)fail('native-host-live-challenge');issued=value;const a={domain:LIVE_DOMAIN,binding:value.binding,sequence:value.sequence,nonce:value.nonce,phase,raw_sha256:hash(Buffer.from(capture)),raw_bytes:Buffer.byteLength(capture),sender:{pid:who.p.pid,started:who.p.started,exe_sha256:hash(read(process.execPath,128*1024*1024)),hook_sha256:who.hook_sha256,bridge_sha256:who.bridge_sha256,argv_sha256:nativeDigest(process.argv)}};socket.write(json({authentication:a,capture,mac:macLive(key,a).toString('hex')}));sent=true;}else{const {server_mac,...response}=value;checkLiveMac(key,{domain:LIVE_DOMAIN+'/ack',nonce:issued.nonce,sequence:issued.sequence,response},server_mac);if(value.ack==='live-completion-pending'){if(phase!=='post'||readyState.pending)fail('native-host-live-ack-order');readyState.pending=true;socket.setTimeout(0);continue;}if(['live-ready','live-ready-confirmed'].includes(value.ack)){if(!readyState.pending||phase!=='post')fail('native-host-live-ack-order');if(!receiveReadyFrame(socket,key,issued,value,readyState))continue;done=true;resolve({exit_code:0,hook_output:value.hook_output});socket.end();continue;}if(!['live-retained','refused'].includes(value.ack))fail('native-host-live-ack');done=true;resolve({exit_code:value.ack==='live-retained'?0:2,hook_output:value.hook_output||liveHookOutput(phase,false)});socket.end();}}}catch(error){socket.destroy(error);}});socket.once('error',reject);socket.once('close',()=>{if(!done)reject(Object.assign(Error('native-host-live-owner-unavailable'),{code:'native-host-live-owner-unavailable'}));});});}finally{key.fill(0);}
+ const projection=phase==='pre'?clientAgentInput(ref,raw,who):null;const keyDir=liveKeyDirectory(ref.attempt_id);livePair([{action:'acl',file:keyDir,directory:true},{action:'acl',file:path.join(keyDir,'ingress.key')}]);let key=null,readMutex=null,socketClosed=null,primaryError=null;
+ try{
+  if((phase==='pre'||phase==='post')&&raw.tool_name==='Read'){
+   const lease=api('unit-lease'),binding=observed.binding;
+   const checkedLease=()=>{const held=lease.readLease(lease.leaseFile(owner,binding.unit_key));if(held.corrupt||!lease.validRecord(held.record,binding.unit_key)||Date.now()>=held.record.expires_at||held.record.generation!==binding.lease_generation||hash(held.record.owner_token)!==binding.owner_token_sha256)fail('native-host-live-read-lease-changed');return held.record;};
+   const held=checkedLease(),deadline=Math.min(binding.lease_deadline_at,held.expires_at);if(!Number.isSafeInteger(deadline)||deadline<=Date.now())fail('native-host-live-read-queue-expired');
+   const attempts=Math.max(1,Math.ceil((deadline-Date.now())/100)),acquisitionBudget={remaining_attempts:attempts,deadline_ms:deadline};
+   try{readMutex=await api('lock').acquire(owner,'native-live-read',{processDirectory:keyDir,processOwnerOnly:true,allowStaleRecovery:false,retries:attempts,acquisitionBudget});}catch(error){if(error.code==='LOCK_BUSY')fail('native-host-live-read-queue-busy');throw error;}
+   const fresh=api('owner-transport-window').observed(owner);if(fresh?.sha256!==observed.sha256||Date.now()>=deadline)fail('native-host-live-read-window-changed');checkedLease();
+   livePair([{action:'acl',file:keyDir,directory:true},{action:'acl',file:path.join(keyDir,'ingress.key')}]);
+  }
+  key=copyBuffer(read(path.join(keyDir,'ingress.key'),32));if(key.length!==32)fail('native-host-key-length');
+  return await new Promise((resolve,reject)=>{const socket=net.connect(ref.endpoint);if(readMutex)socketClosed=new Promise(done=>socket.once('close',done));let buffer=Buffer.alloc(0),sent=false,done=false,connected=false,headerWritten=false,challengeVerified=false;socket.setTimeout(20000,()=>socket.destroy(Object.assign(Error('native-host-live-ipc-cap'),{code:'native-host-live-ipc-cap',ipc_diagnostic:{schema_version:1,stage:sent?'envelope-queued':'envelope-not-queued',connected,header_written:headerWritten,challenge_verified:challengeVerified}})));socket.once('connect',()=>{connected=true;socket.write(json({protocol_version:1,kind:'live-hook',phase}));headerWritten=true;if(['pre','post','subagent-start','subagent-stop'].includes(phase))socket.setTimeout(60000);});
+  let issued;const readyState={};socket.on('data',chunk=>{try{buffer=Buffer.concat([buffer,chunk]);if(buffer.length>LIMIT.header*2)fail('native-host-live-ack-bound');let at;while((at=buffer.indexOf(10))>=0){const value=parse(buffer.subarray(0,at),LIMIT.header);buffer=buffer.subarray(at+1);if(!sent){const early=unverifiedPrechallengeRefusal(value);if(early)throw early;const {server_mac,...unsigned}=value;checkLiveMac(key,{domain:LIVE_DOMAIN+'/challenge',...unsigned},server_mac);if(value.kind!=='native-host-live-challenge'||value.binding.attempt_id!==ref.attempt_id||value.binding.dispatch_id!==ref.dispatch_id||value.binding.request_sha256!==ref.request_sha256||value.binding.session_sha256!==ref.host_session_sha256||value.binding.window_sha256!==observed.sha256)fail('native-host-live-challenge');issued=value;challengeVerified=true;if(['pre','post','subagent-start','subagent-stop'].includes(phase))socket.setTimeout(180000);const a={domain:LIVE_DOMAIN,binding:value.binding,sequence:value.sequence,nonce:value.nonce,phase,raw_sha256:hash(Buffer.from(capture)),raw_bytes:Buffer.byteLength(capture),...(projection?{agent_input_sha256:digest(projection)}:{}),sender:{pid:who.p.pid,started:who.p.started,exe_sha256:hash(read(process.execPath,128*1024*1024)),hook_sha256:who.hook_sha256,bridge_sha256:who.bridge_sha256,argv_sha256:nativeDigest(process.argv)}};const envelope=json({authentication:a,capture,...(projection?{agent_input:projection}:{}),mac:macLive(key,a).toString('hex')});if(projection&&envelope.length>LIMIT.body)fail('native-host-agent-input-envelope-bound');socket.write(envelope);sent=true;}else{const {server_mac,...response}=value;checkLiveMac(key,{domain:LIVE_DOMAIN+'/ack',nonce:issued.nonce,sequence:issued.sequence,response},server_mac);if(value.ack==='live-completion-pending'){if(phase!=='post'||readyState.pending)fail('native-host-live-ack-order');readyState.pending=true;socket.setTimeout(0);continue;}if(['live-ready','live-ready-confirmed'].includes(value.ack)){if(!readyState.pending||phase!=='post')fail('native-host-live-ack-order');if(!receiveReadyFrame(socket,key,issued,value,readyState))continue;done=true;resolve({exit_code:0,hook_output:value.hook_output});socket.end();continue;}if(!['live-retained','refused'].includes(value.ack))fail('native-host-live-ack');done=true;resolve(materializedAgentReply({exit_code:value.ack==='live-retained'?0:2,hook_output:value.hook_output||liveHookOutput(phase,false)},projection,owner,observed,ref,raw,who));socket.end();}}}catch(error){socket.destroy(error);}});socket.once('error',reject);socket.once('close',()=>{if(!done)reject(Object.assign(Error('native-host-live-owner-unavailable'),{code:'native-host-live-owner-unavailable'}));});});}catch(error){primaryError=error;throw error;}finally{key?.fill(0);if(readMutex){if(socketClosed)await socketClosed;const released=api('lock').releaseHandle(readMutex);if(!released.ok&&!primaryError)fail('native-host-live-read-lock-release');}}
 }
 function liveChallenge(row,value){const key=liveKey(row);try{return{...value,server_mac:macLive(key,{domain:LIVE_DOMAIN+'/challenge',...value}).toString('hex')};}finally{key.fill(0);}}
 function replyLive(row,socket,challenge,response){const key=liveKey(row);try{reply(socket,{...response,server_mac:macLive(key,{domain:LIVE_DOMAIN+'/ack',nonce:challenge.nonce,sequence:challenge.sequence,response}).toString('hex')});}finally{key.fill(0);}}
@@ -1037,6 +1212,14 @@ function assertNativePreSettings(settings,bootstrap){
 }
 
 
+function stageOriginalPrepared(row,payload){
+ const bytes=json(payload);if(bytes.length>LIMIT.body)fail('native-host-initial-prepare-output-bound');if(row.originalPreparedBytes||row.pendingOriginalPrepared)fail('native-host-initial-prepare-output-conflict');
+ row.pendingOriginalPrepared=Object.freeze({bytes:copyBuffer(bytes),sha256:hash(bytes)});
+}
+function publishStagedOriginalPrepared(row){
+ const staged=row.pendingOriginalPrepared;if(!staged||hash(staged.bytes)!==staged.sha256)fail('native-host-initial-prepare-output-changed');const payload=parse(staged.bytes,LIMIT.body);if(!json(payload).equals(staged.bytes))fail('native-host-initial-prepare-output-changed');
+ emitOriginalPrepared(row,payload);row.pendingOriginalPrepared=null;
+}
 function emitOriginalPrepared(row,payload){const bytes=json(payload);if(bytes.length>LIMIT.body)fail('native-host-initial-prepare-output-bound');if(row.originalPreparedBytes)fail('native-host-initial-prepare-output-conflict');row.originalPreparedBytes=copyBuffer(bytes);row.originalPreparedSHA=hash(bytes);checkpoint(row,'awaiting_host',{invocation_sha256:row.sealed.invocation_sha256,prepared_stdout_bytes:bytes.length,prepared_stdout_sha256:row.originalPreparedSHA});tellParent(payload);}
 function validateInitialPreparePost(post,expected,expectedSHA){
  if(!plain(post)||post.hook_event_name!=='PostToolUse'||post.tool_name!=='Bash'||post.agent_id!==undefined)fail('native-host-original-prepare-post-schema');const toolUseId=id(post.tool_use_id),v=post.tool_response;closed(v,['stdout','stderr','interrupted','isImage',...(plain(v)&&Object.hasOwn(v,'noOutputExpected')?['noOutputExpected']:[])],'native-host-original-prepare-post-schema');if(Object.hasOwn(v,'noOutputExpected')&&typeof v.noOutputExpected!=='boolean')fail('native-host-original-prepare-post-schema');
@@ -1071,7 +1254,7 @@ function deferLiveReplay(row,control){
 }
 function completionBinding(row){
  if(row.ready){currentReadyFacts(row);if(!row.originalCompletionBinding)fail('native-host-ready-original-binding-required');const current=liveBinding(row,{sha256:row.originalCompletionBinding.window_sha256});if(nativeDigest(current)!==nativeDigest(row.originalCompletionBinding))fail('native-host-ready-authority-changed');return current;}
- return liveBinding(row,liveWindow(row));
+ return currentLiveBinding(row);
 }
 function sendLiveReady(row,socket,challenge,facts,verifySender){
  const readySHA=nativeDigest(facts);let input=Buffer.alloc(0),done=false;socket.setTimeout(0);
@@ -1093,5 +1276,5 @@ function fixtureCompletionReply(row,socket,result,releaseAdmission){
  waitForCompletion(row,socket).then(facts=>{let bytes=Buffer.alloc(0),done=false;socket.on('data',chunk=>{if(done)return;bytes=Buffer.concat([bytes,chunk]);if(bytes.length>LIMIT.header){done=true;socket.destroy();return;}const at=bytes.indexOf(10);if(at<0)return;done=true;try{const ack=parse(bytes.subarray(0,at),LIMIT.header);closed(ack,['kind','ready_sha256'],'native-host-fixture-ready-receipt');if(ack.kind!=='fixture-ready-received'||ack.ready_sha256!==nativeDigest(currentReadyFacts(row)))fail('native-host-fixture-ready-receipt');row.readyReceiptObserved=true;socket.end();releaseAdmission();closeAfterReadyReceipt(row);}catch{socket.destroy();}});reply(socket,{protocol_version:1,ack:'retained',phase:row.phase,ready:true,completion_receipt:facts,sha256:result?.sha256||null});},error=>{if(error.code==='native-host-ready-observer-lost')return;reply(socket,{protocol_version:1,ack:'retained',phase:row.phase,ready:false,error:safeError(error),sha256:result?.sha256||null});releaseAdmission();socket.end();});
 }
 
-module.exports={runOriginalReplayPublication,prepareTransportBudget,validateInitialPrepareCommand,assertOriginalPreparePost,collectOriginalHookBootstrap,assertOriginalHookResumeBootstrap,relayCurrentHostHook,assertLiveRelayReference,assertLiveControlCommand,main,LIMIT,relayHookObservation,assertOwnedChannel,assertNativeAdmission,assertHostObservation,assertIngressCapability,assertHostObservationAndIngress,assertObservation,assertCandidate};
+module.exports={agentInputOutputLimit,runOriginalReplayPublication,prepareTransportBudget,validateInitialPrepareCommand,assertOriginalPreparePost,collectOriginalHookBootstrap,assertOriginalHookResumeBootstrap,relayCurrentHostHook,assertLiveRelayReference,assertLiveControlCommand,main,LIMIT,relayHookObservation,assertOwnedChannel,assertNativeAdmission,assertHostObservation,assertIngressCapability,assertHostObservationAndIngress,assertObservation,assertCandidate};
 if(require.main===module)main().catch(error=>{process.stderr.write(JSON.stringify(safeError(error))+'\n');process.exitCode=1;});

@@ -1,5 +1,5 @@
 'use strict';
-// Genuine canonical owner test. No channel/profile/callback capability is mocked.
+// Genuine canonical owner family plus explicitly labeled private DATA call-count checks; DATA grants no LIVE capability.
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),crypto=require('node:crypto');
 function createOwnerFixture({root=null,legacy=false,workflow='M901',mode='step',securityScope=false}={}){
  if(root){root=fs.realpathSync.native(root);for(const key of ['HOME','USERPROFILE','CODEX_HOME','CLAUDE_CONFIG_DIR']){const rel=path.relative(root,path.resolve(process.env[key]||''));if(!rel||rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel))throw Error('fixture homes must be isolated before Forge imports');}}
@@ -41,7 +41,34 @@ function createOwnerFixture({root=null,legacy=false,workflow='M901',mode='step',
  return{...f,milestone,workflow,base,planFile,input,begin,key,securityFile,securityScan,securitySha256};
 }
 module.exports={createOwnerFixture};
+function assertOwnedChannelSingleRefreshData(){
+ const Module=require('node:module'),root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-native-channel-refresh-'))),marker=crypto.randomBytes(16).toString('hex');fs.writeFileSync(path.join(root,'OWNED'),marker);
+ const contextFile=path.join(root,'owner-context.md'),renderFile=path.join(root,'render.md'),text='TEST DATA context',render='TEST DATA render';fs.writeFileSync(contextFile,text);fs.writeFileSync(renderFile,render);
+ const bridgeFile=require.resolve('./forge-native-host-bridge'),requestFile=require.resolve('./forge-native-host-request'),bridgeRaw=fs.readFileSync(bridgeFile,'utf8'),requestRaw=fs.readFileSync(requestFile,'utf8'),hash=b=>crypto.createHash('sha256').update(b).digest('hex');
+ const bridgeCopy=new Module(bridgeFile+'#single-refresh-data',module);bridgeCopy.filename=bridgeFile;bridgeCopy.paths=Module._nodeModulePaths(path.dirname(bridgeFile));bridgeCopy._compile(bridgeRaw+'\nmodule.exports.__refreshData=(channel,row,read)=>{channels.set(channel,row);currentChannel=read;};\n',bridgeFile);
+ const copy=new Module(requestFile+'#single-refresh-data',module);copy.filename=requestFile;copy.paths=Module._nodeModulePaths(path.dirname(requestFile));const originalRequire=copy.require.bind(copy);copy.require=id=>id==='./forge-native-host-bridge'?bridgeCopy.exports:originalRequire(id);
+ copy._compile(requestRaw+'\nmodule.exports.__refreshData=(v)=>{inspect=()=>{v.inspect();return{facts:{...v.facts},stamp:digest(v.facts)};};contexts.set(v.context,{input:{},initial:{facts:{...v.facts},stamp:digest(v.facts)}});requests.set(v.handle,{context:v.context,request:v.request,sha256:digest(v.request),context_sha256:hash(v.text),renderSources:[{file:v.renderFile,sha256:hash(v.render)}],channel:v.channel});};\n',requestFile);
+ const context={},handle={},channel={},facts={generation:1},request={resultFile:path.join(root,'native-result'),contextFile,dispatchId:'TEST-DATA'},events=[];let channelError=null;
+ const refresh=row=>{assert.strictEqual(row,channelRow);events.push('owner-channel');if(channelError)throw channelError;};
+ const channelRow={attempt:'TEST-attempt',dispatch:request.dispatchId,directory:root,context,admissionAPI:Object.freeze({assertCurrent:()=>refresh(channelRow),writeImmutable:()=>{throw Error('DATA writer must remain unused');}})};
+ bridgeCopy.exports.__refreshData(channel,channelRow,refresh);copy.exports.__refreshData({context,handle,channel,facts,request,text,renderFile,render,inspect(){events.push('owner-request');}});
+ const read=()=>copy.exports.readExecutionRequest(handle);
+ try{
+  const projected=bridgeCopy.exports.assertOwnedChannel(channel,context);assert(Object.isFrozen(projected));assert(Object.isFrozen(projected.admission));for(const obj of [projected,projected.admission])for(const d of Object.values(Object.getOwnPropertyDescriptors(obj)))assert(Object.hasOwn(d,'value'),'canonical return contains only frozen own data, not getters');events.length=0;
+  assert.deepEqual(read(),request);assert.deepEqual(events,['owner-request','owner-channel'],'request owner validation plus exactly one actual owned-channel refresh');read();assert.deepEqual(events,['owner-request','owner-channel','owner-request','owner-channel'],'each new request revalidates; no cache or retained frame');
+  events.length=0;facts.generation=2;assert.throws(read,e=>e.code==='native-host-owner-authority-changed');assert.deepEqual(events,['owner-request'],'between-call owner drift refuses before channel');facts.generation=1;
+  events.length=0;channelError=new Error('TEST-current-channel-drift');assert.throws(read,e=>e===channelError);assert.deepEqual(events,['owner-request','owner-channel']);channelError=null;
+  events.length=0;assert.throws(()=>copy.exports.assertExecutionRequest(handle,{context:{}}),e=>e.code==='native-host-request-handle-foreign');assert.deepEqual(events,[]);
+  assert.throws(()=>copy.exports.readExecutionRequest({}),e=>e.code==='native-host-request-handle-required');assert.throws(()=>bridgeCopy.exports.assertOwnedChannel(channel,{}),e=>e.code==='native-host-owned-channel-required');
+  fs.writeFileSync(contextFile,'changed');assert.throws(read,e=>e.code==='native-host-request-source-changed');fs.writeFileSync(contextFile,text);
+  fs.writeFileSync(renderFile,'changed');assert.throws(read,e=>e.code==='native-host-render-source-changed');fs.writeFileSync(renderFile,render);
+  request.extra=true;assert.throws(read,e=>e.code==='native-host-request-changed');delete request.extra;assert.deepEqual(read(),request);
+  assert.equal(hash(fs.readFileSync(bridgeFile)),hash(bridgeRaw));assert.equal(hash(fs.readFileSync(requestFile)),hash(requestRaw));console.log('PASS single owned-channel refresh DATA: exact owner counts, fresh calls, owner/channel/request/source/render/foreign guards; no LIVE authority');
+ }finally{assert.equal(fs.readFileSync(path.join(root,'OWNED'),'utf8'),marker);assert(!fs.lstatSync(root).isSymbolicLink());assert.equal(path.dirname(fs.realpathSync.native(root)),fs.realpathSync.native(os.tmpdir()));fs.rmSync(root,{recursive:true,force:true});}
+}
+
 function assertSynchronousReadPrelude(){
+ assertOwnedChannelSingleRefreshData();
  const Module=require('node:module'),saved={...process.env},root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-native-prelude-'))),marker=crypto.randomBytes(16).toString('hex');
  fs.writeFileSync(path.join(root,'OWNED'),marker);
  for(const key of ['HOME','USERPROFILE','CODEX_HOME','CLAUDE_CONFIG_DIR','FORGE_HOME']){process.env[key]=path.join(root,key.toLowerCase());fs.mkdirSync(process.env[key]);}

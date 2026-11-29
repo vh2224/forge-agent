@@ -816,6 +816,24 @@ async function retainedCohort(label, names, providers, options = {}) {
     const outcome = await within(start(fx, options), 300000, `${label} pool`);
     assert(!outcome.error, outcome.error && outcome.error.stack);
     fx.report = outcome.value;
+    if (label === 'u5-operations' && fx.report.barrier.sealed !== true) {
+      const code = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,95}$/.test(value) ? value : value == null ? null : 'other';
+      const oneOf = (value, allowed) => allowed.includes(value) ? value : value == null ? null : 'other';
+      const members = fx.report.members.map(row => ({
+        outcome: oneOf(row.outcome, ['retained','failed','blocked','needs-input','acknowledged']),
+        stage: code(row.stage), reason_code: code(row.reason_code), cause_code: code(row.cause_code),
+        join: oneOf(row.process?.join, ['joined','not-started','live','unknown']),
+        exit_code: Number.isInteger(row.process?.exit_code) ? row.process.exit_code : null,
+        aborted: typeof row.aborted === 'boolean' ? row.aborted : null,
+        provider_called: typeof row.provider_called === 'boolean' ? row.provider_called : 'unknown'
+      }));
+      const row = {kind:'owned-u5-barrier-diagnostic',status:code(fx.report.status),reason_code:code(fx.report.reason_code),
+        barrier:{sealed:fx.report.barrier.sealed,reason_code:code(fx.report.barrier.reason_code)},members,
+        counts:{members:members.length,controls:fx.controls.size,cleanup_unproven:UNPROVEN_FIXTURE_CLEANUP.size,
+          joined:members.filter(x=>x.join==='joined').length,live:members.filter(x=>x.join==='live').length,
+          unknown:members.filter(x=>x.join==='unknown').length}};
+      const encoded=JSON.stringify(row);assert(Buffer.byteLength(encoded)<=8192);console.error(encoded);
+    }
     assert.strictEqual(fx.report.barrier.sealed, true, `${label}: the barrier is sealed`);
     fx.trust = { directory: fx.report.broker.directory, manifest_sha256: fx.report.broker.manifest_sha256 };
     return fx;

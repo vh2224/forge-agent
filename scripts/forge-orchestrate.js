@@ -248,15 +248,21 @@ function validatePendingSingle(inputValue, decision, options = {}, cohort = null
     || own(binding, 'begin_checksum') && checksum(begun) !== binding.begin_checksum
     || begun.unit.key !== decision.unit?.key || begun.milestone !== input.milestone || begun.host_runtime !== input.host_runtime
     || begun.owner_digest !== `sha256:${crypto.createHash('sha256').update(input.owner_token.normalize('NFC').trim()).digest('hex')}`) return { ok: false, reason: 'unit-identity-mismatch' };
-  if (forgeController.pendingTransactions(input.cwd).length) return { ok: false, reason: 'transaction-pending' };
-  const lineage = pendingLineage(input, begun, cohort);
-  if (!lineage.ok) return lineage;
-  const leaseApi = forgeController.dependencies.forgeLease;
-  const held = leaseApi.readLease(leaseApi.leaseFile(input.cwd, begun.unit.key));
-  if (!leaseApi.validRecord(held.record, begun.unit.key) || held.record.owner_token !== input.owner_token
-    || held.record.generation !== begun.lease_generation) return { ok: false, reason: 'lease-owner-mismatch' };
-  const consumed = forgeController.failureProjection(input.cwd, input.milestone).some(item => item.begin.idempotency_key === begun.idempotency_key);
-  if (consumed) return { ok: false, reason: 'failure-deferred' };
+  if (cohort === null) {
+    const checked = forgeController.validatePendingExecutionState(input.cwd, input.milestone, begun.idempotency_key,
+      checksum(begun), begun.unit.key, input.host_runtime, input.owner_token);
+    if (!checked.ok) return checked;
+  } else {
+    if (forgeController.pendingTransactions(input.cwd).length) return { ok: false, reason: 'transaction-pending' };
+    const lineage = pendingLineage(input, begun, cohort);
+    if (!lineage.ok) return lineage;
+    const leaseApi = forgeController.dependencies.forgeLease;
+    const held = leaseApi.readLease(leaseApi.leaseFile(input.cwd, begun.unit.key));
+    if (!leaseApi.validRecord(held.record, begun.unit.key) || held.record.owner_token !== input.owner_token
+      || held.record.generation !== begun.lease_generation) return { ok: false, reason: 'lease-owner-mismatch' };
+    const consumed = forgeController.failureProjection(input.cwd, input.milestone).some(item => item.begin.idempotency_key === begun.idempotency_key);
+    if (consumed) return { ok: false, reason: 'failure-deferred' };
+  }
   const boundary = forgeController.lookupRecord(input.cwd, 'boundary', begun.unit.key);
   if (boundary?.kind === 'needs-input') return { ok: false, reason: 'pending-questions' };
   const context = typeof options.inspectAttempt === 'function'

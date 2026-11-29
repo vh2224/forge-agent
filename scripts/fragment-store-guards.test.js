@@ -278,7 +278,26 @@ test('detectVcs makes zero execFileSync calls in a no-VCS directory (hot-path pe
   } finally { ignore.__setExecFileSync(restore); rmrf(tmp); }
 });
 
+// Composite telemetry is local state, not an owner-acceptance exemption.
+function assertCompositeEvidenceIgnore(){
+  const gitRoot=mkTmp(),svnRoot=mkTmp(),props=new Map();let previous;
+  try{
+    execFileSync('git',['init','--quiet',gitRoot],{stdio:'pipe',windowsHide:true});
+    const empty=path.join(gitRoot,'empty-global-excludes');fs.writeFileSync(empty,'');
+    const result=ignore.applyIgnore(gitRoot);assert(result.added.includes('.gsd/forge/evidence~*.jsonl'),'composite pattern added');
+    assert(ignore.LOCAL_IGNORE_PATHS.includes('.gsd/forge/evidence-*.jsonl'),'legacy pattern retained');
+    for(const name of ['.gsd/forge/evidence-old.jsonl','.gsd/forge/evidence~unit.jsonl','.gsd/forge/evidence~unit.txt','.gsd/forge/other.jsonl','.gsd/tasks/T01.md']){const file=path.join(gitRoot,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,'TEST');}
+    const ignored=name=>{try{execFileSync('git',['-c','core.excludesFile='+empty,'check-ignore','--no-index','--',name],{cwd:gitRoot,stdio:'pipe',windowsHide:true});return true;}catch(e){assert(e.status===1,'git check-ignore must have an observed match/no-match result');return false;}};
+    assert(ignored('.gsd/forge/evidence-old.jsonl'),'legacy Git evidence ignored');assert(ignored('.gsd/forge/evidence~unit.jsonl'),'composite Git evidence ignored');
+    for(const name of ['.gsd/forge/evidence~unit.txt','.gsd/forge/other.jsonl','.gsd/tasks/T01.md'])assert(!ignored(name),'unrelated path stays visible: '+name);
+    seedSvnTree(svnRoot);
+    previous=ignore.__setExecFileSync((file,args)=>{assert(file==='svn','SVN projection only');const target=path.resolve(args[args.length-1]);if(args[0]==='info')return '';if(args[0]==='propget')return props.get(target)||'';if(args[0]==='propset'){assert(args.length===5&&args[1]==='svn:ignore'&&args[2]==='-F','exact SVN tempfile transport');props.set(target,fs.readFileSync(args[3],'utf8'));return '';}throw Error('unexpected SVN projection verb');});
+    ignore.applyIgnore(svnRoot);const patterns=(props.get(path.resolve(svnRoot,'.gsd','forge'))||'').split(/\r?\n/);assert(patterns.includes('evidence-*.jsonl'),'legacy SVN basename retained');assert(patterns.includes('evidence~*.jsonl'),'composite SVN basename projected');assert(!patterns.includes('*.jsonl')&&!patterns.includes('*'),'no broader SVN ignore');assert(ignore.validateIgnore(svnRoot).ok,'exact SVN projected rules validate');
+  }finally{if(previous)ignore.__setExecFileSync(previous);rmrf(gitRoot);rmrf(svnRoot);}
+}
+
 test('detectVcs keeps the git fast-path without probing SVN', () => {
+  assertCompositeEvidenceIgnore();
   const tmp = mkTmp();
   fs.mkdirSync(path.join(tmp, '.git'), { recursive: true });
   let calls = 0;

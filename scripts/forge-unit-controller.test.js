@@ -355,6 +355,83 @@ function testBoundedNamesAndLongKeys() {
   }
 }
 
+function testPendingExecutionSingleCensus() {
+  const f = setup(), extraFixture = setup(), key = 'single-census-begin', unit = 'execute-task/T01';
+  try {
+    controller.begin(f.cwd, request(f, { unit, idempotency_key: key }), { prefsReader });
+    const begin = controller.lookupRecord(f.cwd, 'transaction', key);
+    const args = [f.cwd, f.milestone, key, controller.recordChecksum(begin), unit, 'claude', 'owner-a'];
+    const orchestrate = require('./forge-orchestrate');
+    const endpointSource = fs.readFileSync(path.join(__dirname, 'forge-milestone-endpoint.test.js'), 'utf8');
+    const inventory = endpointSource.match(/assert\.deepEqual\(Object\.keys\(controller\), (\[[^\r\n]*\])\);/);
+    assert(inventory); assert.deepStrictEqual(Object.keys(controller), JSON.parse(inventory[1]), 'strict public inventory and its plan-creators consumer remain current');
+    const input = { cwd: f.cwd, milestone: f.milestone, host_runtime: 'claude', owner_token: 'owner-a' };
+    const decision = { unit: begin.unit, details: { transaction: { idempotency_key: key, begin_checksum: args[3] } } };
+    const originalReadDir = fs.readdirSync; let discoveries = 0;
+    function counted(fn) {
+      discoveries = 0;
+      fs.readdirSync = function(file, ...rest) {
+        if (path.resolve(String(file)) === path.resolve(controller.transactionDir(f.cwd))) discoveries++;
+        return originalReadDir.call(this, file, ...rest);
+      };
+      try { return fn(); } finally { fs.readdirSync = originalReadDir; }
+    }
+    assert.deepStrictEqual(counted(() => controller.validatePendingExecutionState(...args)), { ok: true });
+    assert.strictEqual(discoveries, 1, 'one canonical transaction directory discovery per validation');
+    assert.deepStrictEqual(counted(() => orchestrate.validatePending(input, decision)), { ok: true });
+    assert.strictEqual(discoveries, 1, 'actual nonbatch Orchestrate delegates to one census');
+    for (const [index, value] of [[1, 'foreign-milestone'], [2, 'missing-begin'], [3, '0'.repeat(64)], [4, 'execute-task/T99'], [5, 'codex'], [6, 'foreign-owner']]) {
+      const changed = [...args]; changed[index] = value;
+      assert.strictEqual(controller.validatePendingExecutionState(...changed).reason, 'unit-identity-mismatch');
+    }
+    assert.throws(() => controller.validatePendingExecutionState(...args, []), /invalid-request/);
+    for (const value of [[], {}, true, () => []]) {
+      const changed = [...args]; changed[3] = value;
+      assert.throws(() => controller.validatePendingExecutionState(...changed), /invalid-request/);
+    }
+    // Owned fixture DATA uses canonical checksum/address publication, not worker authority.
+    const extraKey = 'single-census-extra', extraFile = controller.transactionFile(f.cwd, extraKey);
+    controller.begin(extraFixture.cwd, request(extraFixture, { unit, idempotency_key: extraKey }), { prefsReader });
+    const extraBegin = controller.lookupRecord(extraFixture.cwd, 'transaction', extraKey);
+    // Keep the producer's exact event/result/boundary identities and checksums.
+    controller.writeAtomic(extraFile, { ...extraBegin, phase: 'intent' }, false);
+    assert.strictEqual(controller.validatePendingExecutionState(...args).reason, 'transaction-pending');
+    controller.writeAtomic(extraFile, extraBegin, false);
+    assert.strictEqual(controller.validatePendingExecutionState(...args).reason, 'unit-incomplete');
+    fs.unlinkSync(extraFile);
+    assert.deepStrictEqual(controller.validatePendingExecutionState(...args), { ok: true }, 'next call observes removal');
+    fs.writeFileSync(extraFile, '{bad-json');
+    assert.throws(() => controller.validatePendingExecutionState(...args), /invalid-request/);
+    fs.unlinkSync(extraFile);
+    assert.deepStrictEqual(controller.validatePendingExecutionState(...args), { ok: true }, 'throw cannot retain a cached census');
+    assert(lease.release(f.cwd, unit, 'owner-a', begin.lease_generation, { requestId: key }).ok);
+    assert.strictEqual(controller.validatePendingExecutionState(...args).reason, 'lease-owner-mismatch', 'next call sees canonical lease release');
+    // Extracted private DATA checks priority/laziness; this is not genuine ledger admission.
+    const text = fs.readFileSync(require.resolve('./forge-unit-controller.js'), 'utf8'), nl = String.fromCharCode(10);
+    const start = text.indexOf('function validatePendingExecutionState('), stop = text.indexOf(nl + 'function pendingTransactions(', start);
+    assert(start >= 0 && stop > start);
+    const deps = ['ControllerError','opaque','lookupRecord','sha','ownerDigest','discoverRecords','incompleteUnitsFromRecords','forgeLease','failureProjectionFromRecords'];
+    const factory = require('vm').compileFunction(text.slice(start, stop) + nl + 'return validatePendingExecutionState;', deps);
+    let pending = false, incomplete = false, held = true, consumed = false, corruptFailure = false, events = [];
+    const fake = factory(Error, value => { if (typeof value !== 'string' || !value.trim()) throw Error('invalid-request'); },
+      () => { events.push('begin'); return begin; }, controller.recordChecksum, () => begin.owner_digest,
+      () => { events.push('census'); return [{ phase: pending ? 'intent' : 'committed' }]; },
+      () => { events.push('lineage'); return incomplete ? [{ ...begin, idempotency_key: extraKey }] : []; },
+      { leaseFile: () => 'DATA-only', readLease: () => { events.push('lease'); return { record: held ? { owner_token: 'owner-a', generation: begin.lease_generation } : null }; }, validRecord: record => !!record },
+      () => { events.push('failure'); if (corruptFailure) throw Error('DATA-failure-check'); return consumed ? [{ begin }] : []; });
+    function check(reason, expectedEvents) { events = []; const result = fake(...args); assert.strictEqual(result.reason || null, reason); assert.deepStrictEqual(events, expectedEvents); }
+    check(null, ['begin','census','lineage','lease','failure']);
+    pending = incomplete = consumed = corruptFailure = true; held = false;
+    check('transaction-pending', ['begin','census']);
+    pending = false; check('unit-incomplete', ['begin','census','lineage']);
+    incomplete = false; check('lease-owner-mismatch', ['begin','census','lineage','lease']);
+    held = true; events = []; assert.throws(() => fake(...args), /DATA-failure-check/); assert.deepStrictEqual(events, ['begin','census','lineage','lease','failure']);
+    corruptFailure = false; check('failure-deferred', ['begin','census','lineage','lease','failure']);
+    consumed = false; check(null, ['begin','census','lineage','lease','failure']);
+    console.log('single census actual Orchestrate/BEGIN/checksum/discovery/fresh lease plus ordered DATA refusals; no mutex/cache/worker authority');
+  } finally { cleanup(f.cwd); cleanup(extraFixture.cwd); }
+}
+
 function testDiscoveryReadCountAndFreshness() {
   const fixture = setup();
   try {
@@ -2304,6 +2381,7 @@ function main() {
 }
 if (process.argv[2] === '--discovery-reads-only') {
   try {
+    test('pending validation one census and fresh observations', testPendingExecutionSingleCensus);
     test('discovery read count and fresh observations', testDiscoveryReadCountAndFreshness);
     test('legacy lookup and conflicts', testLegacyLookupAndConflicts);
     test('interrupted dual records and anchors', testInterruptedDualRecordPublication);
