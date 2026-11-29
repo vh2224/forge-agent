@@ -147,6 +147,10 @@ try{
   if(mode){
    const marker='PRIVATE_DIAGNOSTIC_MUST_NOT_ESCAPE',error=Object.assign(Error(marker),{code:mode==='other-code'?'native-host-test-other':'native-host-live-ipc-cap'}),touch=()=>{fs.writeFileSync(process.env.TEST_GETTER_CAPTURE,'getter-read');throw Error(marker);};
    let diagnostic={schema_version:1,stage:mode==='queued'?'envelope-queued':'envelope-not-queued'};
+   if(mode.startsWith('new-'))diagnostic={schema_version:1,stage:mode==='new-queued'?'envelope-queued':'envelope-not-queued',connected:mode!=='new-not-connected',header_written:mode!=='new-not-connected',challenge_verified:mode==='new-queued'};
+   if(mode==='new-bad-type')diagnostic.connected='true';
+   if(mode==='new-missing')delete diagnostic.header_written;
+   for(const key of ['connected','header_written','challenge_verified'])if(mode==='new-'+key+'-getter')Object.defineProperty(diagnostic,key,{enumerable:true,get:touch});
    if(mode==='extra')diagnostic.raw=marker;
    if(mode==='unknown-stage')diagnostic.stage=marker;
    if(mode==='bad-schema')diagnostic.schema_version=2;
@@ -214,12 +218,13 @@ try{
  for(const [mode,stage]of [['before','envelope-not-queued'],['queued','envelope-queued']]){
    const r=transport(exact,{TEST_IPC_DIAGNOSTIC:mode,TEST_GETTER_CAPTURE:getterCapture});assert.equal(r.status,2);assert.equal(r.stdout,'{}\n');const lines=r.stderr.trimEnd().split('\n');assert.equal(lines[0],'native-host-live-ipc-cap');assert.equal(lines.length,2);assert.deepEqual(JSON.parse(lines[1]),{schema_version:1,kind:'forge-native-live-ipc-timeout',stage});assert(fs.readFileSync(captureFile).equals(exact));assert(!r.stderr.includes('PRIVATE_DIAGNOSTIC_MUST_NOT_ESCAPE'));
  }
- for(const mode of ['extra','unknown-stage','bad-schema','array','symbol','stage-getter','schema-getter','inherited-stage','property-getter','inherited-property','other-code','write-throw']){
+ for(const [mode,flags]of [['new-not-connected',{connected:false,header_written:false,challenge_verified:false}],['new-header',{connected:true,header_written:true,challenge_verified:false}],['new-queued',{connected:true,header_written:true,challenge_verified:true}]]){const r=transport(exact,{TEST_IPC_DIAGNOSTIC:mode,TEST_GETTER_CAPTURE:getterCapture});assert.equal(r.status,2);assert.equal(r.stdout,'{}\n');const lines=r.stderr.trimEnd().split('\n');assert.equal(lines[0],'native-host-live-ipc-cap');assert.equal(lines.length,2);assert.deepEqual(JSON.parse(lines[1]),{schema_version:1,kind:'forge-native-live-ipc-timeout',stage:mode==='new-queued'?'envelope-queued':'envelope-not-queued',...flags});assert(!fs.existsSync(getterCapture));assert(!r.stderr.includes('PRIVATE_DIAGNOSTIC_MUST_NOT_ESCAPE'));}
+ for(const mode of ['new-bad-type','new-missing','new-connected-getter','new-header_written-getter','new-challenge_verified-getter','extra','unknown-stage','bad-schema','array','symbol','stage-getter','schema-getter','inherited-stage','property-getter','inherited-property','other-code','write-throw']){
    const r=transport(exact,{TEST_IPC_DIAGNOSTIC:mode,TEST_GETTER_CAPTURE:getterCapture});assert.equal(r.status,2);assert.equal(r.stdout,'{}\n');assert.equal(r.stderr,(mode==='other-code'?'native-host-test-other':'native-host-live-ipc-cap')+'\n');assert(!fs.existsSync(getterCapture),'Diagnostic accessors are never invoked');assert(!r.stderr.includes('PRIVATE_DIAGNOSTIC_MUST_NOT_ESCAPE'));
  }
  // Projection may throw through a Proxy trap; it still cannot replace the refusal.
  const projection=transport(exact,{TEST_IPC_DIAGNOSTIC:'projection-throw',TEST_GETTER_CAPTURE:getterCapture});assert.equal(projection.status,2);assert.equal(projection.stdout,'{}\n');assert.equal(projection.stderr,'native-host-live-ipc-cap\n');assert(fs.existsSync(getterCapture));fs.unlinkSync(getterCapture);
- console.log('PASS native-live IPC diagnostics: original refusal, closed stages/schema, no getters/raw and ignored projection/write errors');
+ console.log('PASS native-live IPC diagnostics: legacy2/new5 local facts, original refusal, closed stages/schema, no getters/raw and ignored projection/write errors');
 
  const badReply=transport(exact,{TEST_REPLY:'bad'});assert.equal(badReply.status,2);assert.match(badReply.stderr,/native-host-live-relay-response/);
  // Real private child; only its stdin error/end interleaving is instrumented.

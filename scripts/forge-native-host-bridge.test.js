@@ -249,7 +249,7 @@ async function assertLiveIPCTimeoutDiagnostics(){
  const begin='async function relayCurrentHostHook(',end='\nfunction liveChallenge(';
  assert.equal(raw.split(begin).length,2);const start=raw.indexOf(begin),finish=raw.indexOf(end,start);assert(finish>start);
  const original=raw.slice(start,finish),sourceHash=hash(raw),capture=JSON.stringify({session_id:'fixture-session'});
- for(const queued of [false,true]){
+ for(const state of ['not-connected','header-written','envelope-queued']){const queued=state==='envelope-queued';
   const calls=[],writes=[];let callback=null,keyCopy=null,timeoutError=null;
   class Socket extends EventEmitter{
    setTimeout(ms,fn){calls.push(['timeout',ms]);assert.equal(ms,20000);assert.equal(typeof fn,'function');callback=fn;return this;}
@@ -266,11 +266,16 @@ async function assertLiveIPCTimeoutDiagnostics(){
    unverifiedPrechallengeRefusal:()=>{calls.push('prechallenge-check');return null;},checkLiveMac:(key,value,mac)=>{assert.equal(key,keyCopy);assert.equal(value.domain,'fixture-domain/challenge');assert.equal(mac,'fixture-mac');calls.push('challenge-authenticated');},macLive:()=>{calls.push('envelope-mac');return Buffer.from('fixture-envelope-mac');},
    fail:code=>{throw Object.assign(Error(code),{code});},liveHookOutput:()=>{assert.fail('No success/refusal frame was supplied');},receiveReadyFrame:()=>{assert.fail('No ready frame was supplied');}};
   const relay=vm.runInNewContext('('+original+')',context,{filename:file}),pending=relay({owner:'fixture-owner',phase:'post',capture,hookSource:'fixture-hook'}).then(()=>{assert.fail('Timeout must reject');},error=>error);
-  assert.equal(typeof callback,'function');socket.emit('connect');assert.equal(writes.length,1);assert.equal(writes[0].kind,'live-hook');
+  assert.equal(typeof callback,'function');if(state!=='not-connected'){socket.emit('connect');assert.equal(writes.length,1);assert.equal(writes[0].kind,'live-hook');}
   if(queued){socket.emit('data',Buffer.from(JSON.stringify({protocol_version:1,kind:'native-host-live-challenge',binding:{attempt_id:ref.attempt_id,dispatch_id:ref.dispatch_id,request_sha256:ref.request_sha256,session_sha256:ref.host_session_sha256,window_sha256:observed.sha256},sequence:1,nonce:'fixture-nonce',server_mac:'fixture-mac'})+'\n'));assert.equal(writes.length,2);assert.equal(writes[1].capture,capture);assert(calls.includes('challenge-authenticated'));assert(calls.includes('envelope-mac'));}
-  callback();const error=await pending;assert.equal(error,timeoutError);assert.equal(error.code,'native-host-live-ipc-cap');assert.equal(error.message,'native-host-live-ipc-cap');assert.deepEqual(JSON.parse(JSON.stringify(error.ipc_diagnostic)),{schema_version:1,stage:queued?'envelope-queued':'envelope-not-queued'});assert.deepEqual(calls.filter(Array.isArray),[['timeout',20000]]);assert.equal(writes.length,queued?2:1);assert(keyCopy.every(byte=>byte===0),'Original finally clears the key after rejection');
+  callback();const error=await pending;assert.equal(error,timeoutError);assert.equal(error.code,'native-host-live-ipc-cap');assert.equal(error.message,'native-host-live-ipc-cap');assert.deepEqual(JSON.parse(JSON.stringify(error.ipc_diagnostic)),{schema_version:1,stage:queued?'envelope-queued':'envelope-not-queued',connected:state!=='not-connected',header_written:state!=='not-connected',challenge_verified:queued});assert.deepEqual(calls.filter(Array.isArray),[['timeout',20000]]);assert.equal(writes.length,queued?2:state==='not-connected'?0:1);assert(keyCopy.every(byte=>byte===0),'Original finally clears the key after rejection');
  }
- assert.equal(hash(fs.readFileSync(file,'utf8')),sourceHash);console.log('PASS actual relay timeout callback: both client-local queue stages, unchanged code/20s/rejection/key clearing; synthetic only');
+ const safe=readonlyBridgeData().safeError,legacy={schema_version:1,stage:'envelope-not-queued'},current={...legacy,connected:true,header_written:true,challenge_verified:false},marker='PRIVATE_IPC_MUST_NOT_ESCAPE';
+ for(const diagnostic of [legacy,current,{schema_version:1,stage:'envelope-queued',connected:true,header_written:true,challenge_verified:true}]){const error=Object.assign(Error(marker),{code:'native-host-live-ipc-cap',ipc_diagnostic:diagnostic}),value=safe(error);assert.deepEqual(value.ipc_diagnostic,diagnostic);assert(!JSON.stringify(value).includes(marker));}
+ let touched=0;const accessor={...current};Object.defineProperty(accessor,'challenge_verified',{enumerable:true,get(){touched++;throw Error(marker);}});const symbol={...current};symbol[Symbol('DATA')]=marker;
+ for(const diagnostic of [{...current,connected:'true'},{...current,header_written:1},{...current,challenge_verified:null},{...current,extra:marker},{...current,schema_version:2},{...current,stage:marker},accessor,symbol,[],Object.create(current)]){const value=safe(Object.assign(Error(marker),{code:'native-host-live-ipc-cap',ipc_diagnostic:diagnostic}));assert(!Object.hasOwn(value,'ipc_diagnostic'));assert(!JSON.stringify(value).includes(marker));}assert.equal(touched,0);
+ const getterError=Object.assign(Error(marker),{code:'native-host-live-ipc-cap'});Object.defineProperty(getterError,'ipc_diagnostic',{get(){touched++;throw Error(marker);}});assert(!Object.hasOwn(safe(getterError),'ipc_diagnostic'));assert.equal(touched,0);assert(!Object.hasOwn(safe(Object.assign(Error(marker),{code:'native-host-other',ipc_diagnostic:current})),'ipc_diagnostic'));
+ assert.equal(hash(fs.readFileSync(file,'utf8')),sourceHash);console.log('PASS actual relay timeout callback: three local connect/header/challenge states, legacy2/new5 safeError, unchanged code/20s/rejection/key clearing; synthetic only');
 }
 
 async function assertSynchronousPreludeWiring(){

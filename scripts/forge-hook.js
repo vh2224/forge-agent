@@ -549,11 +549,14 @@ if (phase === 'native-live') {
         const value = property && Object.hasOwn(property, 'value') ? property.value : null;
         if (value && typeof value === 'object' && !Array.isArray(value)
             && [Object.prototype, null].includes(Object.getPrototypeOf(value))) {
-          const keys = Reflect.ownKeys(value), schema = Object.getOwnPropertyDescriptor(value, 'schema_version'), stage = Object.getOwnPropertyDescriptor(value, 'stage');
-          if (keys.length === 2 && keys.includes('schema_version') && keys.includes('stage')
-              && schema && Object.hasOwn(schema, 'value') && schema.value === 1
-              && stage && Object.hasOwn(stage, 'value') && ['envelope-not-queued', 'envelope-queued'].includes(stage.value)) {
-            process.stderr.write(JSON.stringify({ schema_version: 1, kind: 'forge-native-live-ipc-timeout', stage: stage.value }) + '\n');
+          const descriptors = Object.getOwnPropertyDescriptors(value), keys = Reflect.ownKeys(descriptors);
+          const fields = keys.length === 2 ? ['schema_version', 'stage'] : ['schema_version', 'stage', 'connected', 'header_written', 'challenge_verified'];
+          if (keys.length === fields.length && keys.every(key => typeof key === 'string' && fields.includes(key)
+              && Object.hasOwn(descriptors[key], 'value') && descriptors[key].enumerable)
+              && descriptors.schema_version.value === 1 && ['envelope-not-queued', 'envelope-queued'].includes(descriptors.stage.value)
+              && (fields.length === 2 || fields.slice(2).every(key => typeof descriptors[key].value === 'boolean'))) {
+            const diagnostic = Object.fromEntries(fields.map(key => [key, descriptors[key].value]));
+            process.stderr.write(JSON.stringify({ schema_version: 1, kind: 'forge-native-live-ipc-timeout', ...Object.fromEntries(Object.entries(diagnostic).filter(([key]) => key !== 'schema_version')) }) + '\n');
           }
         }
       }
