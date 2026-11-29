@@ -230,7 +230,15 @@ jobs:
         shell: pwsh
         run: |
           choco install sliksvn --version=1.14.5 --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installExit = $LASTEXITCODE
+          foreach ($delaySeconds in 15, 30) {
+            if ($installExit -eq 0) { break }
+            Write-Warning "SlikSvn install failed (exit $installExit); retrying in $delaySeconds seconds."
+            Start-Sleep -Seconds $delaySeconds
+            choco install sliksvn --version=1.14.5 --yes --no-progress
+            $installExit = $LASTEXITCODE
+          }
+          if ($installExit -ne 0) { exit $installExit }
           $svnBin = Join-Path $env:ProgramFiles 'SlikSvn\bin'
           $expectedVersion = '1.14.5'
           $expectedVersionPattern = '\A' + [regex]::Escape($expectedVersion) + '(-SlikSvn)?\z'
