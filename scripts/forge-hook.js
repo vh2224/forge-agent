@@ -1100,7 +1100,7 @@ function publishClaudeOwnerEnvironment(data) {
       let nativeFileLockDeferred=false;
       if(!blockMessage&&toolName==='Write'&&filelock&&runs&&sessionId&&readFileLocksEnabled(cwd)){
         try{const nativeBridge=loadCoreModule('forge-native-host-bridge.js');if(typeof nativeBridge?.deferCurrentHostFileLock==='function'){
-          const proof=nativeBridge.deferCurrentHostFileLock({owner:cwd,capture:JSON.stringify(data),hookSource:__filename});
+          const proof=nativeBridge.deferCurrentHostFileLock({owner:resolveOwnerDir(cwd,sessionId),capture:JSON.stringify(data),hookSource:__filename});
           if(proof!==null){nativeBridge.assertFileLockDeferral(proof);nativeFileLockDeferred=true;}
         }}catch(error){blockMessage='[forge-hook] Bloqueado: não foi possível coordenar o file-lock Native ('+String(error?.code||'native-host-filelock-deferral-refused').replace(/[^A-Za-z0-9_-]/g,'').slice(0,160)+')';}
       }
@@ -1328,7 +1328,7 @@ function publishClaudeOwnerEnvironment(data) {
       }
 
       if (blockMessage) {
-        process.stdout.write(blockMessage + '\n');
+        process.stderr.write(blockMessage + '\n');
         process.exit(2);
       }
     }
