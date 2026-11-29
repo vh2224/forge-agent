@@ -218,7 +218,7 @@ function assertOwnedChannel(channel,context) {const row=channels.get(channel);if
 function checkpoint(row,phase,details={}) {
   currentChannel(row);if(row.checkpointCount>=LIMIT.checkpoints)fail('native-host-checkpoint-count');
   const value={schema_version:1,attempt_id:row.attempt,sequence:++row.sequence,phase,previous_sha256:row.lastCheckpoint?.sha256||null,
-    owner_sha256:digest(contextFacts(row.context)),details};const bytes=json(value);if(bytes.length>LIMIT.terminal)fail('native-host-checkpoint-bound');
+    owner_sha256:digest(contextFacts(row.context)),details:phase==='failed'?withLivePrechallengeTiming(row,details):details};const bytes=json(value);if(bytes.length>LIMIT.terminal)fail('native-host-checkpoint-bound');
   const result=writeImmutable(row,phase==='failed'?'checkpoint-terminal':'checkpoint',path.join(row.directory,'checkpoint-'+String(row.checkpointCount).padStart(2,'0')+'.json'),bytes);
   row.checkpointCount++;row.lastCheckpoint=result;row.phase=phase;return result;
 }
@@ -244,7 +244,7 @@ function retainMessage(row,kind,issuer,messageId,bytes,metadata) {
   const already=[...row.dedup.values()].some(v=>v.kind===kind&&v.sha256===sha256);
   if(role==='candidate'&&!already&&row.counts.candidate>=LIMIT.candidates)fail('native-host-body-count');
   const body=writeImmutable(row,role,path.join(row.directory,kind+'-'+sha256+'.capture'),bytes);
-  const seq=++row.sequence,record={schema_version:1,sequence:seq,kind,issuer,message_id:messageId,sha256,file:body.file,metadata};
+  const seq=++row.sequence,record={schema_version:1,sequence:seq,kind,issuer,message_id:messageId,sha256,file:body.file,metadata:kind==='live-observation'?withLivePrechallengeTiming(row,metadata):metadata};
   const admitted=writeImmutable(row,'evidence',path.join(row.directory,'admission-'+String(seq).padStart(4,'0')+'.json'),json(record));
   row.counts.evidence++;if(!already&&role==='candidate')row.counts.candidate++;const ack={kind,sha256,file:body.file,admission:admitted};row.dedup.set(key,ack);return ack;
 }
@@ -369,24 +369,33 @@ function safeError(error) {let sourceError=null,osDiagnostic=null,unverifiedRefu
   stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{})};}
 function tellParent(message) {if(process.connected&&typeof process.send==='function')process.send(message,()=>{});}
 function reply(socket,value) {const bytes=json(value);if(bytes.length>LIMIT.header)fail('native-host-ack-bound');socket.write(bytes);}
+// Local-only bounded timing DATA. Never read by an admission/authority decision.
+const livePrechallengeRows=new WeakMap();
+function livePrechallengeClock(){return Number(process.hrtime.bigint()/1000000n);}
+function livePrechallengeStamp(){try{const wall=Date.now(),tick=livePrechallengeClock();return Number.isSafeInteger(wall)&&wall>=0&&Number.isSafeInteger(tick)?{wall,tick}:null;}catch{return null;}}
+function beginLivePrechallenge(row,phase,stamp){try{if(!stamp||!LIVE_PHASES.includes(phase))return null;const sample={start:stamp.tick,header_callback_ms:stamp.wall,phase,header_ms:0,binding_ms:0,key_ms:0,total_ms:0,counts:[0,0,0],state:'pending'},ring=livePrechallengeRows.get(row)||[];ring.push(sample);if(ring.length>16)ring.shift();livePrechallengeRows.set(row,ring);return sample;}catch{return null;}}
+function measureLivePrechallenge(sample,phase,operation){if(!sample)return operation();const index=['header','binding','key'].indexOf(phase);if(index<0)return operation();let start;try{start=livePrechallengeClock();}catch{}let ok=false;try{const value=operation();ok=true;return value;}finally{try{const now=livePrechallengeClock(),ms=n=>Math.min(2147483647,Math.max(0,Number.isSafeInteger(n)?n:0));sample.counts[index]=Math.min(2147483647,sample.counts[index]+1);sample[phase+'_ms']=ms(now-start);sample.total_ms=ms(now-sample.start);sample.state=ok?phase+'-complete':'refused';}catch{}}}
+function finishLivePrechallenge(sample,refused=false){try{if(sample){sample.total_ms=Math.min(2147483647,Math.max(0,livePrechallengeClock()-sample.start));if(refused)sample.state='refused';}}catch{}}
+function withLivePrechallengeTiming(row,value){try{const ring=livePrechallengeRows.get(row);if(!ring?.length||!value||typeof value!=='object'||Array.isArray(value))return value;const fields=Object.getOwnPropertyDescriptors(value);if(Reflect.ownKeys(fields).some(k=>typeof k!=='string'||!Object.hasOwn(fields[k],'value')||!fields[k].enumerable))return value;const samples=ring.slice(-16).map(s=>({header_callback_ms:s.header_callback_ms,phase:s.phase,header_ms:s.header_ms,binding_ms:s.binding_ms,key_ms:s.key_ms,total_ms:s.total_ms,counts:[...s.counts],state:s.state})),summary={schema_version:1,kind:'native-host-prechallenge-timing-v1',samples};while(samples.length&&json(summary).length>4096)samples.shift();if(!samples.length)return value;return{...Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value])),prechallenge_timing:summary};}catch{return value;}}
+
 function startServer(row) {
   let active=null,connections=0;
   const server=net.createServer(socket=>{
     if(++connections>16){connections--;socket.destroy();return;}socket.once('close',()=>connections--);
-    let headerBytes=Buffer.alloc(0),header=null,body=null,n=0,reservation=null,finished=false;
+    let headerBytes=Buffer.alloc(0),header=null,body=null,n=0,reservation=null,finished=false,prechallengeObservation=null;
     function releaseAdmission(){if(active===socket)active=null;}
-    function reject(error){if(finished)return;finished=true;try{if(reservation&&row.reservations.has(reservation))reconcile(row,reservation);}finally{releaseAdmission();}
+    function reject(error){if(finished)return;finishLivePrechallenge(prechallengeObservation,true);finished=true;try{if(reservation&&row.reservations.has(reservation))reconcile(row,reservation);}finally{releaseAdmission();}
       try{reply(socket,{protocol_version:1,ack:'refused',error:safeError(error)});}finally{socket.end();}}
     socket.on('error',()=>{});
     socket.on('close',()=>{if(!finished&&active===socket){try{if(reservation&&row.reservations.has(reservation))reconcile(row,reservation);}finally{releaseAdmission();}}});
-    socket.on('data',chunk=>{try{
+    socket.on('data',chunk=>{const headerCallbackStamp=livePrechallengeStamp();try{
       if(finished)return;
       if(!header){headerBytes=Buffer.concat([headerBytes,chunk]);const end=headerBytes.indexOf(10);
         if(headerBytes.length>LIMIT.header||end<0&&headerBytes.length>=LIMIT.header)fail('native-host-header-bound');if(end<0)return;
         // Client must wait for admission; pre-admission body is not accepted.
         if(end!==headerBytes.length-1)fail('native-host-body-before-admission');header=parse(headerBytes.subarray(0,end),LIMIT.header);
         if(header.kind==='live-control'){closed(header,['protocol_version','kind','command'],'native-host-live-control-header');if(!row.enrollment.live||header.protocol_version!==1||!['accept','status','replay'].includes(header.command))fail('native-host-live-control-header');currentChannel(row);if(active)fail('native-host-ingress-busy');active=socket;socket.once('close',releaseAdmission);socket.setTimeout(20000,()=>socket.destroy());serveLiveControl(row,socket,header);finished=true;return;}
-        if(header.kind==='live-hook'){closed(header,['protocol_version','kind','phase'],'native-host-live-header');if(!row.enrollment.live||header.protocol_version!==1||!LIVE_PHASES.includes(header.phase))fail('native-host-live-header');currentChannel(row);if(active)fail('native-host-ingress-busy');active=socket;socket.once('close',releaseAdmission);socket.setTimeout(20000,()=>socket.destroy());serveLiveHook(row,socket,header);finished=true;return;}
+        if(header.kind==='live-hook'){closed(header,['protocol_version','kind','phase'],'native-host-live-header');if(!row.enrollment.live||header.protocol_version!==1||!LIVE_PHASES.includes(header.phase))fail('native-host-live-header');prechallengeObservation=beginLivePrechallenge(row,header.phase,headerCallbackStamp);measureLivePrechallenge(prechallengeObservation,'header',()=>currentChannel(row));if(active)fail('native-host-ingress-busy');active=socket;socket.once('close',releaseAdmission);socket.setTimeout(20000,()=>socket.destroy());serveLiveHook(row,socket,header,prechallengeObservation);finished=true;return;}
         closed(header,['protocol_version','kind','attempt_id','issuer_message_id','body_bytes','body_sha256'],'native-host-header-schema');
         if(header.protocol_version!==1||header.attempt_id!==row.attempt||!['candidate','captured-candidate','relay','status','replay'].includes(header.kind))fail('native-host-header-binding');
         if(row.enrollment.live&&['candidate','captured-candidate','relay','status','replay'].includes(header.kind))fail('native-host-authenticated-control-required');
@@ -984,8 +993,8 @@ function retainLiveObservation(row,phase,raw,authentication,agentInput){
  if(decision?.capture){row.genuineReturn=copyBuffer(decision.capture);row.wake?.();}
  return liveHookOutput(phase,true);
 }
-function serveLiveHook(row,socket,first){
- let handled=false,buffer=Buffer.alloc(0),completionAccepted=false;const challenge={protocol_version:1,kind:'native-host-live-challenge',nonce:crypto.randomBytes(32).toString('hex'),sequence:(row.liveSequence||0)+1,binding:currentLiveBinding(row)};reply(socket,liveChallenge(row,challenge));
+function serveLiveHook(row,socket,first,prechallengeObservation){
+ let handled=false,buffer=Buffer.alloc(0),completionAccepted=false;const challenge={protocol_version:1,kind:'native-host-live-challenge',nonce:crypto.randomBytes(32).toString('hex'),sequence:(row.liveSequence||0)+1,binding:measureLivePrechallenge(prechallengeObservation,'binding',()=>currentLiveBinding(row))};reply(socket,measureLivePrechallenge(prechallengeObservation,'key',()=>liveChallenge(row,challenge)));finishLivePrechallenge(prechallengeObservation);
  socket.on('data',chunk=>{if(handled)return;buffer=Buffer.concat([buffer,chunk]);const at=buffer.indexOf(10);if(buffer.length>LIMIT.body*2){handled=true;socket.end();return;}if(at<0)return;handled=true;
   Promise.resolve().then(async()=>{currentChannel(row);const packet=parse(buffer.subarray(0,at),LIMIT.body*2);const hasAgentInput=Object.hasOwn(packet,'agent_input');closed(packet,['authentication','capture',...(hasAgentInput?['agent_input']:[]),'mac'],'native-host-live-envelope');const a=packet.authentication;closed(a,['domain','binding','sequence','nonce','phase','raw_sha256','raw_bytes','sender',...(hasAgentInput?['agent_input_sha256']:[])],'native-host-live-authentication');if(a.domain!==LIVE_DOMAIN||!LIVE_PHASES.includes(a.phase)||a.nonce!==challenge.nonce||a.sequence!==challenge.sequence||a.sequence!==(row.liveSequence||0)+1||nativeDigest(a.binding)!==nativeDigest(challenge.binding))fail('native-host-live-replay');
    const key=liveKey(row);try{checkLiveMac(key,a,packet.mac);}finally{key.fill(0);}if(typeof packet.capture!=='string'||Buffer.byteLength(packet.capture)!==a.raw_bytes||a.raw_bytes>LIMIT.body||hash(Buffer.from(packet.capture))!==a.raw_sha256)fail('native-host-live-capture-bound');
