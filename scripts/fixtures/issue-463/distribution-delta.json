@@ -5,9 +5,9 @@
   "files": {
     ".github/workflows/ci.yml": {
       "before": "0c2deeaa3f7b429ba1d7c208836159f80ca48f0cae36ab171b4a1d26b18dc8ad",
-      "after": "8db0c9aea970865bb5eca90666d6e9374c661455703aa399c6192f2367b961bb",
+      "after": "cb3f46adf3e998e50eda4772cd3c31d675a2725f45876fbfd1ddcd274522871e",
       "attributed_before": "0c2deeaa3f7b429ba1d7c208836159f80ca48f0cae36ab171b4a1d26b18dc8ad",
-      "attributed_after": "8db0c9aea970865bb5eca90666d6e9374c661455703aa399c6192f2367b961bb",
+      "attributed_after": "cb3f46adf3e998e50eda4772cd3c31d675a2725f45876fbfd1ddcd274522871e",
       "before_gzip_base64": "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"
     },
     ".github/workflows/release.yml": {
@@ -845,9 +845,9 @@
     },
     "scripts/forge-release-policy.js": {
       "before": "6abdb5919132b21b3f2e97666846c6a730f35ff31d3be15d3ff1364b96bca7b8",
-      "after": "02183bbb685c8cd248175bccddecb1327a72de4990df87cc2d58c8dbba0de696",
+      "after": "e0d23b4a5595e625291669f28ac063d2d7034ee8f2a030c65ffd0ecae69faa9b",
       "attributed_before": "6abdb5919132b21b3f2e97666846c6a730f35ff31d3be15d3ff1364b96bca7b8",
-      "attributed_after": "02183bbb685c8cd248175bccddecb1327a72de4990df87cc2d58c8dbba0de696",
+      "attributed_after": "e0d23b4a5595e625291669f28ac063d2d7034ee8f2a030c65ffd0ecae69faa9b",
       "before_gzip_base64": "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"
     },
     "scripts/forge-release-publish.js": {
@@ -8598,7 +8598,7 @@
   },
   "provenance": {
     "logical_after_inventory_excludes_current_own4": true,
-    "physical_after_inventory_sha256": "aa9e053612d5be074ae09e31311715b84860e78efe02bdbd3ab1ea3a97f48a35",
+    "physical_after_inventory_sha256": "749900cff9953e94ebd5f402019149b589d13bbbeba3bc407a480d6f662370cf",
     "current_own4_exclusion": {
       "schema_version": 1,
       "files": {
@@ -8607,11 +8607,11 @@
           "bytes": 3577
         },
         "scripts/fixtures/issue-463/distribution-delta.json": {
-          "sha256": "62ef5a7fdf5b673efed940ba6a3643daec0f171ac4be81159ae8c795e4cc0298",
+          "sha256": "bc1feb54c6e0b4769992498403f7c9e85b0588a623a3b38d79a784c37b6a57f5",
           "bytes": 5075627
         },
         "scripts/fixtures/issue-463/distribution.cjs": {
-          "sha256": "f04fb6f528788c8b890bb6ff65b5b06bc3f2e2a2f1eaaf9e3b734ed798bba266",
+          "sha256": "761c7137078376f75d9f65984a0b6f3e58fc445e235473fbe97311701b3573ba",
           "bytes": 20163
         },
         "scripts/forge-issue-463-distribution.test.js": {
@@ -8623,8 +8623,8 @@
     "baseline_version": "4.52.5",
     "baseline_pin_sha256": "6b90f5919d91f86a34d63b09cc7eb752380fe7effa13f63d9932408927ee6938",
     "before_inventory_sha256": "69a97ad785244aec822a5ba9406f9e6dfaf08f38aaf4a9edde49160370200516",
-    "after_inventory_sha256": "329ee0711b42b8b3dd64b315158cf8926bb2bf47ea0bc8522f85783ffeeae563",
-    "render_proof_sha256": "a36e529ce53d62a254e1c24882db2ee6b4fbf534b49bdd269319e239812ef7d9",
+    "after_inventory_sha256": "27a2ae1c904e8948509d2ee48e2fecb3113be434933c64a25e15ff938541a01c",
+    "render_proof_sha256": "fe0c4d306759a3065a82d16fa62885e4925bf609011761cfb7fb7626bae1f1e7",
     "artifact_inventory_sha256": "12d35e6e67440c4627f0fd06fd709185d7bb2b59f2dfcd26de36dc2e67ff576f",
     "surface_sha256": "33a28f7c1f549f935dd07886662d54a972c7b707eb35935c11ce1f4df4e073d5",
     "rendered_changes": 14,
