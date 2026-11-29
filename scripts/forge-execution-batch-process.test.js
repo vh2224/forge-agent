@@ -257,6 +257,7 @@ let failed = 0;
 const CASES = [];
 const UNPROVEN_FIXTURE_CLEANUP = new Set();
 function test(name, fn) {
+  if (process.argv.includes('--writer-identity-only') && !name.startsWith('issue516 ')) return;
   // These four existing scenarios deliberately reuse the same genuine
   // consolidated fixtures. Keep their original order in one process.
   const shared = ['issue343 U5-1 after the barrier ', 'issue343 U5-2 a done member ',
@@ -1968,6 +1969,29 @@ test('review R18 post-unit queue waits for real ready memory and publishes canon
     await assert.rejects(()=>batch.consolidateCohort(fx.scope,{members:fx.inputs,broker_manifest_sha256:fx.trust.manifest_sha256}),/broker-operation-invalid/);
     fs.writeFileSync(queue,bytes);
   } finally { await finish(fx); }
+});
+
+test('issue516 real runCohort and joinWriters use the exact terminal child despite ambiguous PID visibility', async () => {
+  const children = [], owned = new Set(), realKill = process.kill;
+  let probes = 0, fx;
+  process.kill = function(pid, signal) {
+    if (signal === 0 && owned.has(pid)) {
+      probes++;
+      throw Object.assign(new Error('fixture ambiguous numeric PID'), { code: 'EPERM' });
+    }
+    return realKill.apply(this, arguments);
+  };
+  try {
+    fx = await retainedCohort('writer-identity', PAIR, PAIR_GO, { onSpawn({ child }) { children.push(child); owned.add(child.pid); } });
+    assert.strictEqual(children.length, 2);
+    assert(children.every(child => child.exitCode === 0 && child.signalCode === null));
+    assert(fx.report.barrier.sealed);
+    assert(fx.report.members.every(member => member.process.join === 'joined' && member.outcome === 'retained'));
+    assert.strictEqual(probes, 0, 'normal run, member join and top-level joinWriters do not use a bare PID as identity');
+  } finally {
+    process.kill = realKill;
+    await finish(fx);
+  }
 });
 
 (async () => {

@@ -202,7 +202,7 @@ verifyApi.captureRootDelivery = function countedCapture(contract, planText, opti
 let passed = 0;
 let failed = 0;
 const CASES = [];
-function test(name, fn) { CASES.push({ name, fn }); }
+function test(name, fn) { if (!process.argv.includes('--writer-identity-only') || name.startsWith('issue516 ')) CASES.push({ name, fn }); }
 async function runCases() {
   for (const { name, fn } of CASES) {
     const started = Date.now();
@@ -1310,6 +1310,67 @@ test('issue343 U3b-3 the single path publishes exactly as before; member request
       assert.throws(() => verifyApi.assertExecutionVerification(receipt.verification_seal, contract, plan, identity, { memberView: view }), { code: 'verification-member-view-invalid' });
     }
   } finally { removeLockRoot(ownerLockRoot(dir)); }
+});
+
+test('issue516 owned writer terminal identity cannot be vetoed by ambiguous numeric PID visibility', async () => {
+  const dir = owner('writer-identity'), ids = cohort(dir), scope = scopeOf(dir, ids, 'writer-identity'), handles = [];
+  const prepared = batch.prepareIsolation(scope, { onMember: handle => handles.push(handle) });
+  assert.strictEqual(prepared.status, 'prepared');
+  heartbeatMembers(dir, prepared);
+  const requests = handles.map((handle, index) => memberRequest(dir, scope, prepared, index, handle));
+  requests.forEach((request, index) => batch.bindMemberExecution(handles[index], request));
+  const { cohort: cohortHandle, broker } = await batch.openCohortBroker(scope, handles);
+  const children = [], owned = new Set(), realKill = process.kill;
+  let probeMode = 'absent', probes = 0;
+  process.kill = function(pid, signal) {
+    if (signal === 0 && owned.has(pid)) {
+      probes++;
+      if (probeMode === 'visible') return true;
+      throw Object.assign(new Error('fixture numeric PID observation'), { code: probeMode === 'denied' ? 'EPERM' : 'ESRCH' });
+    }
+    return realKill.apply(this, arguments);
+  };
+  const outcomes = () => handles.map(handle => ({ handle, outcome: 'retained' }));
+  try {
+    await rejectsCode(broker.bindMemberResponse(handles[0], retained('T01')), 'broker-member-join-required', 'missing attached writer');
+    throwsCode(() => broker.attachMemberProcess(handles[0], { pid: process.pid, exitCode: null, signalCode: null, once() {} }),
+      'broker-process-invalid', 'a caller process record is never a process identity');
+    for (const handle of handles) {
+      const child = spawn(process.execPath, ['-e', "process.stdin.resume(); process.stdin.once('end', () => process.exit(0));"],
+        { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+      children.push(child); owned.add(child.pid);
+      broker.attachMemberProcess(handle, child);
+    }
+    await rejectsCode(broker.bindMemberResponse(handles[0], retained('T01')), 'broker-member-writer-live', 'live child remains denied even if a numeric probe reports absent');
+    await rejectsCode(broker.sealExecutionBarrier(cohortHandle, outcomes()), 'broker-barrier-writer-live', 'live writers never pass the barrier');
+    const closed = children.map(child => new Promise((resolve, reject) => { child.once('error', reject); child.once('close', (code, signal) => { assert.strictEqual(code, 0); assert.strictEqual(signal, null); resolve(); }); }));
+    children.forEach(child => child.stdin.end());
+    await Promise.all(closed);
+    const child = children[0], originalPid = child.pid;
+    child.pid = process.pid;
+    await rejectsCode(broker.bindMemberResponse(handles[0], retained('T01')), 'broker-member-writer-live', 'different pinned PID remains denied');
+    child.pid = originalPid;
+    child.exitCode = 99;
+    await rejectsCode(broker.bindMemberResponse(handles[0], retained('T01')), 'broker-member-writer-live', 'terminal fields must match the lexical event');
+    child.exitCode = 0;
+    for (let index = 0; index < handles.length; index++) {
+      probeMode = index ? 'denied' : 'visible';
+      await broker.bindMemberResponse(handles[index], retained(NAMES[index]));
+    }
+    await rejectsCode(broker.sealExecutionBarrier({ ...cohortHandle }, outcomes()), 'broker-cohort-handle-required', 'foreign barrier handle');
+    await rejectsCode(broker.sealExecutionBarrier(cohortHandle, handles.map(handle => ({ handle, outcome: 'failed' }))),
+      'broker-barrier-outcome-mismatch', 'terminal proof never bypasses anchors/outcomes');
+    const barrier = await broker.sealExecutionBarrier(cohortHandle, outcomes());
+    assert(signatureValid(broker.manifest.public_key, barrier), 'the barrier retains its real signature');
+    assert(barrier.members.every(row => row.outcome === 'retained' && row.exit_code === 0));
+    assert.strictEqual(probes, 0, 'an ended identity never consults a potentially recycled numeric PID');
+  } finally {
+    process.kill = realKill;
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.stdin.end();
+    await Promise.all(children.map(child => child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise(resolve => child.once('close', resolve))));
+    await broker.close();
+    removeLockRoot(broker.manifest.lock_root);
+  }
 });
 
 (async () => {
