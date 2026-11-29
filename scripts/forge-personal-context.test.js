@@ -142,7 +142,61 @@ try {
 }
 
 
+function testWindowsRenamePublication() {
+  // Execute the ORIGINAL mutation body in a private module copy. The platform
+  // override is TEST-only; all paths, store validation and lock operations are real.
+  const Module = require('module'), filename = require.resolve('./forge-personal-context');
+  const bytes = fs.readFileSync(filename), source = bytes.toString('utf8').replace(/^\uFEFF/, '').replace(/^#![^\n]*(?:\n|$)/, '');
+  function mutation(platform) {
+    const copy = new Module(filename + '#rename-publication', module);
+    copy.filename = filename; copy.paths = Module._nodeModulePaths(path.dirname(filename));
+    copy._compile('const process = Object.create(global.process); Object.defineProperty(process,"platform",{value:' + JSON.stringify(platform) + '});\n' + source + '\nmodule.exports.__renameMutation = mutate;\n', filename);
+    return copy.exports.__renameMutation;
+  }
+  const lock = require('./forge-lock');
+  for (const scenario of ['EPERM-once', 'EBUSY-twice', 'exhausted', 'EACCES', 'non-Windows', 'lock-lost', 'location-drift', 'namespace-escape']) {
+    const f = fixture(), root = path.join(f.home, '.forge-personal'), file = path.join(root, 'context.json');
+    fs.mkdirSync(root); const old = Buffer.from('{"schemaVersion":1,"projects":{}}\n'); fs.writeFileSync(file, old);
+    const options = { ...f.options }, native = { rename: fs.renameSync, write: fs.writeFileSync, realpath: fs.realpathSync, acquire: lock.acquireSync, owned: lock.assertOwned, release: lock.releaseHandle, wait: Atomics.wait };
+    let renames = 0, writes = 0, callbacks = 0, acquires = 0, releases = 0, owned = 0, waited = false; const waits = [];
+    try {
+      fs.writeFileSync = function (target, value, opts) { if (typeof target === 'string' && target.startsWith(file + '.') && target.endsWith('.tmp')) { writes++; assert.equal(opts.flag, 'wx'); } return native.write.apply(this, arguments); };
+      lock.acquireSync = function () { acquires++; return native.acquire.apply(this, arguments); };
+      lock.assertOwned = function (handle) { owned++; return !(scenario === 'lock-lost' && waited) && native.owned(handle); };
+      lock.releaseHandle = function (handle) { releases++; return native.release(handle); };
+      fs.realpathSync = function (target) { if (scenario === 'namespace-escape' && waited && target === root) return native.realpath(f.otherHome); return native.realpath.apply(this, arguments); };
+      Atomics.wait = function (array, index, expected, ms) { assert(array instanceof Int32Array); assert.equal(index, 0); assert.equal(expected, 0); waits.push(ms); waited = true; if (scenario === 'location-drift') options.userHome = f.otherHome; return 'timed-out'; };
+      fs.renameSync = function (from, to) {
+        if (to !== file) return native.rename.apply(this, arguments);
+        renames++;
+        const failures = scenario === 'EPERM-once' ? 1 : scenario === 'EBUSY-twice' ? 2 : Infinity;
+        if (renames <= failures) throw Object.assign(new Error('DATA-rename-contention'), { code: scenario === 'EACCES' ? 'EACCES' : scenario === 'EBUSY-twice' ? 'EBUSY' : 'EPERM' });
+        return native.rename.apply(this, arguments);
+      };
+      const result = mutation(scenario === 'non-Windows' ? 'linux' : 'win32')(options, store => { callbacks++; store.projects = {}; return { status: 'ok', reason: 'DATA-mutated-once' }; });
+      assert.equal(callbacks, 1); assert.equal(writes, 1); assert.equal(acquires, 1); assert.equal(releases, 1);
+      if (scenario === 'EPERM-once' || scenario === 'EBUSY-twice') {
+        assert.equal(result.status, 'ok'); assert.equal(renames, scenario === 'EPERM-once' ? 2 : 3); assert.deepEqual(waits, scenario === 'EPERM-once' ? [50] : [50, 100]); assert.equal(owned, renames);
+        assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { schemaVersion: 1, projects: {} }); assert(!fs.readFileSync(file).equals(old));
+      } else {
+        assert.equal(result.reason, scenario === 'lock-lost' ? 'lock-lost' : 'write-failed'); assert.deepEqual(fs.readFileSync(file), old);
+        assert.equal(renames, scenario === 'exhausted' ? 3 : 1); assert.deepEqual(waits, scenario === 'exhausted' ? [50, 100] : ['EACCES', 'non-Windows'].includes(scenario) ? [] : [50]);
+        if (scenario === 'location-drift') assert.equal(result.message, 'personal-namespace-changed');
+        if (scenario === 'namespace-escape') assert.equal(result.message, 'personal-namespace-escape');
+      }
+      assert(!fs.readdirSync(root).some(name => name.startsWith('context.json.') && name.endsWith('.tmp')), 'owned temporary cleaned');
+      assert(!fs.existsSync(path.join(root, '.gsd', '.locks', 'context')), 'same actual lock released');
+      assert(!fs.existsSync(path.join(f.otherHome, '.forge-personal')), 'changed boundary never receives publication');
+    } finally {
+      fs.renameSync = native.rename; fs.writeFileSync = native.write; fs.realpathSync = native.realpath; lock.acquireSync = native.acquire; lock.assertOwned = native.owned; lock.releaseHandle = native.release; Atomics.wait = native.wait; f.cleanup();
+    }
+  }
+  assert.deepEqual(fs.readFileSync(filename), bytes, 'private TEST module leaves Source bytes unchanged');
+  console.log('PASS personal rename: Windows bounded retries, callback/temp/lock once, errno, ownership and namespace refusals');
+}
+
 async function main() {
+  testWindowsRenamePublication();
   testMutexLeafNamespaceObservation();
   const f = fixture();
   try {
