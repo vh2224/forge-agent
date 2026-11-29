@@ -271,7 +271,7 @@ function liveInvocationOptionsRow(handle,row,requestHandle){const request=reques
 }
 function liveReturnSchema(value,row){
  const fields=['status','prompt','agentId','agentType','toolsUsed','harnessNoteCount','harnessTailCount','harnessSectionHash','content','resolvedModel','totalDurationMs','totalTokens','totalToolUseCount','usage','toolStats','canContinueAgent'];liveKeys(value,fields);
- const l=row.live;if(value.status!=='completed'||value.agentId!==l.agentId||value.agentType!=='forge-native-files'||hash(value.prompt)!==hash(row.liveArgs.prompt)||value.canContinueAgent!==false||l.pending.size||!l.started||!l.stopped)fail('native-host-live-agent-return-unjoined');
+ const l=row.live;if(value.status!=='completed'||value.agentId!==l.agentId||value.agentType!=='forge-native-files'||hash(value.prompt)!==hash(row.liveArgs.prompt)||typeof value.canContinueAgent!=='boolean'||l.pending.size||!l.started||!l.stopped)fail('native-host-live-agent-return-unjoined');
  liveCount(value.totalToolUseCount);if(value.totalToolUseCount!==l.completed.size)fail('native-host-live-tool-ledger');
  const used=[...new Set([...l.completed.values()].map(v=>v.tool))].sort();if(!Array.isArray(value.toolsUsed)||new Set(value.toolsUsed).size!==value.toolsUsed.length||JSON.stringify([...value.toolsUsed].sort())!==JSON.stringify(used))fail('native-host-live-tool-ledger');
  const counts={Read:0,Write:0};for(const v of l.completed.values())counts[v.tool]++;
