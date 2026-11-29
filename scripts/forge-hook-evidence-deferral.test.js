@@ -1,6 +1,17 @@
 'use strict';
 const assert=require('assert/strict'),fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process'),crypto=require('crypto');
 
+function createNativeFileLockHookDataRunner() {
+ const vm=require('node:vm'),source=fs.readFileSync(path.join(__dirname,'forge-hook.js'),'utf8'),begin=source.indexOf('      let nativeFileLockDeferred=false;'),mark=source.indexOf('Command-rewrite branch',begin),end=source.lastIndexOf('\n',mark);assert(begin>=0&&end>begin);
+ const body=source.slice(begin,end)+'\nreturn {blockMessage,nativeFileLockDeferred};';
+ const execute=vm.compileFunction(body,['blockMessage','toolName','toolInput','data','cwd','filelock','runs','sessionId','readFileLocksEnabled','loadCoreModule','resolveRunForSession','path','__filename'],{filename:'TEST-actual-ordinary-filelock-branch.js'});
+ return ({owner,data,bridge,filelock,runs,runId,hook,enabled=true})=>{
+  let ordinaryCalls=0;const handles=[],guarded={...filelock,acquireFileLock(...args){ordinaryCalls++;const result=filelock.acquireFileLock(...args);if(result.acquired)handles.push(result);return result;},touchFileLock(...args){ordinaryCalls++;return filelock.touchFileLock(...args);}};
+  const result=execute(null,data.tool_name,data.tool_input,data,owner,guarded,runs,data.session_id,()=>enabled,name=>{assert.equal(name,'forge-native-host-bridge.js');return bridge;},()=>runs.get(owner,runId),path,hook);
+  return {...result,ordinaryCalls,handles};
+ };
+}
+
 async function assertAgentHookOutputData(){
  // Execute the actual selected native-live branch with private input/output
  // and explicit resolver/window/Bridge DATA facades; no OS/owner authority.
