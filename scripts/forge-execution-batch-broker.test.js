@@ -184,6 +184,11 @@ xllm.runExecute = async function syntheticTransport(options) {
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => { stderr += chunk; });
   if (writer.broker) writer.broker.attachMemberProcess(writer.handle, child);
+  // TEST observation only: the broker keeps its original first exit listener and authority.
+  const observed = writer.barrierObservation = { spawned_at: new Date().toISOString(), started_ns: process.hrtime.bigint(), exit: null, close: null };
+  const event = (code, signal) => ({ at: new Date().toISOString(), elapsed_ms: Number(process.hrtime.bigint() - observed.started_ns) / 1e6, code, signal });
+  child.once('exit', (code, signal) => { observed.exit = event(code, signal); });
+  child.once('close', (code, signal) => { observed.close = event(code, signal); });
   await within(exited(child), 90000, `${writer.name} synthetic writer`);
   if (child.exitCode !== 0) throw new Error(`${writer.name} synthetic writer failed: ${stderr}`);
   return { status: 'done', summary: `${writer.name} synthetic delivery`, files_changed: [writer.files[0]], must_haves_status: [] };
@@ -378,6 +383,25 @@ function within(promise, ms, label) {
 }
 function exited(child) {
   return child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise(resolve => child.once('exit', () => resolve()));
+}
+// Closed metadata of this fixture's own children; a PID-only probe is never identity or barrier proof.
+function barrierMemberSnapshot(lab, probeAfterRefusal) {
+  return lab.writers.map((writer, index) => {
+    const child = writer.child, observed = writer.barrierObservation;
+    const row = { member_index: index, task_id: NAMES[index], pid: Number.isSafeInteger(child?.pid) ? child.pid : null,
+      child_exit_code: child?.exitCode ?? null, child_signal_code: child?.signalCode ?? null,
+      spawn_returned_at: observed?.spawned_at ?? null, exit_event: observed?.exit ? { ...observed.exit } : null,
+      close_event: observed?.close ? { ...observed.close } : null };
+    if (probeAfterRefusal) {
+      const probe = { at: new Date().toISOString(), scope: 'numeric-pid-only-after-refusal', alive: null, code: 'NOT_PROBED' };
+      if (row.pid > 0) {
+        try { process.kill(row.pid, 0); probe.alive = true; probe.code = 'VISIBLE'; }
+        catch (error) { probe.code = ['ESRCH', 'EPERM'].includes(error?.code) ? error.code : 'OTHER'; probe.alive = probe.code === 'ESRCH' ? false : probe.code === 'EPERM' ? true : null; }
+      }
+      row.liveness_after_refusal = probe;
+    }
+    return row;
+  });
 }
 // Line-by-line reader of one provider's stdout.
 function lineReader(child, label) {
@@ -1109,7 +1133,23 @@ test('issue343 U3b-2 a saved returned response alone is never replay authority, 
     assert.strictEqual(replayed.error && replayed.error.code, 'execution-outside-claim');
     assert.strictEqual(TRANSPORTS, transports + 2, 'zero second inference');
     // The barrier seals from the broker's own process observations: T01 retained, T02 failed.
-    const barrier = await broker.sealExecutionBarrier(lab.cohortHandle, [{ handle: handles[0], outcome: 'retained' }, { handle: handles[1], outcome: 'failed' }]);
+    const barrierStarted = process.hrtime.bigint(), barrierStartedAt = new Date().toISOString();
+    const beforeBarrier = barrierMemberSnapshot(lab, false);
+    let barrier;
+    try {
+      barrier = await broker.sealExecutionBarrier(lab.cohortHandle, [{ handle: handles[0], outcome: 'retained' }, { handle: handles[1], outcome: 'failed' }]);
+    } catch (error) {
+      if (error?.code === 'broker-barrier-writer-live') {
+        // Emit before the original finally/cleanup. No extra probe precedes the real broker guard.
+        try {
+          console.log(JSON.stringify({ schema_version: 1, kind: 'broker-barrier-process-test-diagnostic', code: error.code,
+            stage: 'saved-response-barrier-refused', started_at: barrierStartedAt, refused_at: new Date().toISOString(),
+            elapsed_ms: Number(process.hrtime.bigint() - barrierStarted) / 1e6, before_barrier: beforeBarrier,
+            after_refusal: barrierMemberSnapshot(lab, true), broker_internal_exit_state: 'not-exposed' }));
+        } catch (_) { /* Diagnostic failure must never replace the original refusal. */ }
+      }
+      throw error;
+    }
     assert.deepStrictEqual(barrier.members.map(row => [row.outcome, row.anchor_sha256]), [['retained', result.anchor_sha256], ['failed', null]]);
     // After the barrier, the post-barrier verification refuses custody alone, and a RetainedRef
     // forged over the custodial bytes, with no anchor of the broker behind it.
