@@ -192,7 +192,10 @@ function bindSealedInvocation(handle,requestHandle,witness,call){return withProf
  row.sealed=sealed;row.requestHandle=requestHandle;row.request=request;if(row.state.live)row.liveArgs=structuredClone(args);return{...describeProfileRow(row),original_callback_binding:proof};
 });}
 function assertSealedIntent(handle){const row=current(handle);if(!row.sealed)fail('native-host-sealed-invocation-required');requestApi().assertExecutionRequest(row.requestHandle,{context:row.context});return describeProfile(handle);}
-function assertLaunchAdmission(handle){const row=current(handle);assertSealedIntent(handle);if(row.state.live&&!row.executionAdmitted)fail('native-host-original-pretooluse-required');return describeProfile(handle);}
+function assertLaunchAdmission(handle){return withProfileOperation(handle,row=>{
+ if(!row.sealed)fail('native-host-sealed-invocation-required');requestApi().assertExecutionRequest(row.requestHandle,{context:row.context});
+ if(row.state.live&&!row.executionAdmitted)fail('native-host-original-pretooluse-required');return describeProfileRow(row);
+});}
 function parsedReturn(raw){const p=require('./forge-worker-result').parseJsonEnvelope(raw.toString('utf8'));if(!p.ok||p.status!==p.payload?.status||require('./forge-native-recovery-delivery').resultContract.validate(p.payload).ok!==true)fail('native-host-return-contract');return p;}
 function captured(witness,row,kind){const b=bridge(),read=requireFunction(b,kind==='candidate'?'assertCandidate':'assertObservation','native-host-capture-producer-unavailable'),v=read(witness,row.context);
 if(!v||!Buffer.isBuffer(v.raw)||v.raw.length>1024*1024||hash(v.raw)!==v.sha256||v.dispatch_id!==row.sealed?.dispatch_id||v.invocation_sha256!==row.sealed?.invocation_sha256||v.host_session!==row.state.observation.host_session||(row.state.live?v.provenance!=='observed-host'||v.live_authenticated!==true:v.provenance!=='fixture-origin'))fail('native-host-capture-mismatch');

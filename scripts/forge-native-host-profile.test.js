@@ -28,7 +28,7 @@ try{
  // They neither create a real owner context nor a production profile capability.
  let dataBindingCalls=0;const dataBindings=[],dataFacts={actor:{hostRuntime:'claude',sessionId:'DATA-only-session'},route:{effort:'high',model:'DATA-only-model'}},originalCopyRequire=copy.require.bind(copy);
  copy.require=name=>name==='./forge-native-host-request'?{assertOwnerContext(){return dataFacts;}}:name==='./forge-native-invocation'?{observeClaudeAgentBinding(binding){dataBindingCalls++;dataBindings.push(binding);return{ok:true};}}:originalCopyRequire(name);
- copy._compile(sourceBytes.toString('utf8')+'\nmodule.exports.__frameData={withIntentFrame,canBorrowIntent,assertLiveHostBinary,liveHostState,seedPreludeProfile:(h,row)=>profiles.set(h,row)};\n',filename);const frameData=copy.exports.__frameData;
+ copy._compile(sourceBytes.toString('utf8')+'\nmodule.exports.__frameData={withIntentFrame,canBorrowIntent,assertLiveHostBinary,liveHostState,seedPreludeProfile:(h,row)=>profiles.set(h,row),withLaunchStateData:(readState,body)=>{const priorHostState=hostState;hostState=readState;try{return body();}finally{hostState=priorHostState;}}};\n',filename);const frameData=copy.exports.__frameData;
  // live-host-binary is private DATA validation, never enrollment authority.
  const binary={physical_path:path.join(root,'host.cjs'),sha256:'1'.repeat(64),observed_version:'2.1.322'};
  const dataObservation={schema_version:1,profile_id:profile.LIVE_PROFILE_ID,host_session:dataFacts.actor.sessionId,provenance:'observed-host',host_binary:binary,agent_definition:{agent_type:'forge-native-files',physical_path:path.join(root,'agent.md'),sha256:'3'.repeat(64)},effort_requested:dataFacts.route.effort,model_requested:dataFacts.route.model},dataSource={provenance:'observed-host',host_session:dataFacts.actor.sessionId};
@@ -65,6 +65,28 @@ try{
  let ownerDelegated=0,ownerActive=false;const ownerPreviousRequire=copy.require;copy.require=name=>name==='./forge-native-host-request'?{synchronousReadPreludeActive(h,p){assert.equal(h,ownerRequestHandle);assert.equal(p,ownerProfile);return ownerActive;},runSynchronousReadPrelude(h,p,kind,payload){ownerDelegated++;assert.equal(h,ownerRequestHandle);assert.equal(p,ownerProfile);assert.equal(kind,'activity-owner-check');assert.strictEqual(payload.request,ownerRequest);assert.strictEqual(payload.baseline,ownerBaseline);return true;}}:ownerPreviousRequire(name);
  assert.equal(copy.exports.assertProtectedOwner(ownerProfile,ownerRequest,ownerBaseline),true);assert.equal(ownerDelegated,1);ownerActive=true;assert.equal(copy.exports.assertProtectedOwner(ownerProfile,ownerRequest,ownerBaseline),false,'nested frame selects original fallback');assert.equal(ownerDelegated,1);ownerActive=false;
  const ownerInvalid=new Error('TEST_OWNER_PROFILE_INVALID');ownerRow.invalid=ownerInvalid;assert.throws(()=>copy.exports.assertProtectedOwner(ownerProfile,ownerRequest,ownerBaseline),e=>e===ownerInvalid);assert.equal(ownerDelegated,1);copy.require=ownerPreviousRequire;
+
+ // Existing private DATA module: exercise ORIGINAL launch checks and ENTRY/EXIT,
+ // not an enrolled profile, host observation, Request producer or Native admission.
+ const launchPreviousRequire=copy.require,launchHandle=Object.freeze({}),launchContext={},launchRequest=Object.freeze({TEST_ONLY:true});
+ let launchEvents=[],launchStamp='launch-A',launchRequestError=null,launchDriftOnRequest=false;
+ copy.require=name=>name==='./forge-native-host-request'?{assertExecutionRequest(h,expected){launchEvents.push('request');assert.strictEqual(h,launchRequest);assert.strictEqual(expected.context,launchContext);if(launchDriftOnRequest)launchStamp='launch-B';if(launchRequestError)throw launchRequestError;return{TEST_ONLY:true};}}:launchPreviousRequire(name);
+ const newLaunchRow=()=>({context:launchContext,initial:{stamp:'launch-A'},state:{live:true,protocol:profile.LIVE_PROFILE_ID},invalid:null,sealed:{TEST_ONLY:true},requestHandle:launchRequest,executionAdmitted:true,workers:new Map(),waiters:new Set(),capture:null,candidate:null});
+ const readLaunchState=()=>{launchEvents.push('host');return{live:true,protocol:profile.LIVE_PROFILE_ID,stamp:launchStamp};};
+ const callLaunch=h=>frameData.withLaunchStateData(readLaunchState,()=>copy.exports.assertLaunchAdmission(h));
+ const resetLaunch=()=>{launchEvents=[];launchStamp='launch-A';launchRequestError=null;launchDriftOnRequest=false;const row=newLaunchRow();frameData.seedPreludeProfile(launchHandle,row);return row;};
+ try{
+  let row=resetLaunch(),result=callLaunch(launchHandle);assert.equal(result.profile_id,profile.LIVE_PROFILE_ID);assert.equal(result.stage,'sealed');assert.equal(result.joined,false);assert.deepEqual(launchEvents,['host','request','host'],'one ENTRY and one fresh EXIT, not nested current/description revalidation');assert.equal(row.intentFrame,undefined);
+  callLaunch(launchHandle);assert.deepEqual(launchEvents,['host','request','host','host','request','host'],'each new call re-observes authority; no retained validation frame');
+  launchStamp='launch-B';assert.throws(()=>callLaunch(launchHandle),e=>e.code==='native-host-profile-changed');assert.deepEqual(launchEvents.slice(6),['host'],'between-call drift refuses before request');const invalid=row.invalid,reads=launchEvents.length;assert(invalid);assert.throws(()=>callLaunch(launchHandle),e=>e===invalid);assert.equal(launchEvents.length,reads,'invalid profile never reuses prior success');
+  row=resetLaunch();launchStamp='launch-B';assert.throws(()=>callLaunch(launchHandle),e=>e.code==='native-host-profile-changed');assert.deepEqual(launchEvents,['host']);
+  row=resetLaunch();launchDriftOnRequest=true;assert.throws(()=>callLaunch(launchHandle),e=>e.code==='native-host-profile-changed');assert.deepEqual(launchEvents,['host','request','host'],'EXIT drift refuses the descriptor');assert.equal(row.invalid.code,'native-host-profile-changed');assert.equal(row.intentFrame,undefined);
+  row=resetLaunch();row.sealed=null;assert.throws(()=>callLaunch(launchHandle),e=>e.code==='native-host-sealed-invocation-required');assert.deepEqual(launchEvents,['host','host'],'sealed refusal retains fresh EXIT without request');
+  row=resetLaunch();row.executionAdmitted=false;assert.throws(()=>callLaunch(launchHandle),e=>e.code==='native-host-original-pretooluse-required');assert.deepEqual(launchEvents,['host','request','host'],'live pretool admission guard remains after request validation');
+  row=resetLaunch();launchRequestError=new Error('TEST-launch-request-refused');assert.throws(()=>callLaunch(launchHandle),e=>e===launchRequestError);assert.deepEqual(launchEvents,['host','request','host'],'original request error still receives fresh EXIT');assert.equal(row.intentFrame,undefined);
+  resetLaunch();assert.throws(()=>callLaunch(Object.freeze({})),e=>e.code==='native-host-profile-required');assert.deepEqual(launchEvents,[],'foreign handles cannot enter DATA row or request');
+  console.log('PASS launch admission DATA: ENTRY/request/EXIT ordering, two host revalidations per call, no retained validation, entry/exit/between-call drift and original sealed/request/pretool/foreign guards; no Native authority');
+ }finally{copy.require=launchPreviousRequire;}
 
  assert.equal(crypto.createHash('sha256').update(fs.readFileSync(filename)).digest('hex'),crypto.createHash('sha256').update(sourceBytes).digest('hex'),'private DATA inspection leaves actual Source untouched');
  // DATA-only selected branch test. The cloned module's current/capture/launch
