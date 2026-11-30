@@ -31,7 +31,8 @@
         "recovered",
         "contended-recovery",
         "invalid-request",
-        "guard-busy"
+        "guard-busy",
+        "lease-publish-contended"
       ]
     },
     "opaqueToken": {

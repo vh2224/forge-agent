@@ -18,8 +18,11 @@ const DEFAULT_GRACE_MS = 5_000;
 const REASON_CODES = Object.freeze([
   'acquired', 'already-acquired', 'lease-active', 'owner-mismatch',
   'renewed', 'released', 'already-released', 'expired-awaiting-grace',
-  'recovered', 'contended-recovery', 'invalid-request', 'guard-busy',
+  'recovered', 'contended-recovery', 'invalid-request', 'guard-busy', 'lease-publish-contended',
 ]);
+
+// Only internally created exhaustion errors may become a typed refusal.
+const publicationContention = new WeakSet();
 
 function own(value, key) { return Object.prototype.hasOwnProperty.call(value || {}, key); }
 function nowOf(options) { return options && typeof options.now === 'function' ? options.now() : Date.now(); }
@@ -90,15 +93,27 @@ function removeQuarantine(file) { try { fs.unlinkSync(file); } catch { /* diagno
 function publish(file, record, options, guard) {
   const temporary = path.join(path.dirname(file), `${temporaryPrefix(file)}${process.pid}.${crypto.randomUUID()}.tmp`);
   if (guard && !mutex.assertOwned(guard)) throw Object.assign(new Error('forge-unit-lease: guard perdido'), { code: 'GUARD_LOST' });
-  fail(options, 'before-write');
-  fs.writeFileSync(temporary, JSON.stringify(record, null, 2) + '\n', 'utf8');
-  fail(options, 'after-write-before-rename');
-  if (guard && !mutex.assertOwned(guard)) {
-    try { fs.unlinkSync(temporary); } catch { /* next recovery cleans it */ }
-    throw Object.assign(new Error('forge-unit-lease: guard perdido'), { code: 'GUARD_LOST' });
+  try {
+    fail(options, 'before-write');
+    fs.writeFileSync(temporary, JSON.stringify(record, null, 2) + '\n', 'utf8');
+    fail(options, 'after-write-before-rename');
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    for (let attempt = 0; ; attempt++) {
+      if (guard && !mutex.assertOwned(guard)) throw Object.assign(new Error('forge-unit-lease: guard perdido'), { code: 'GUARD_LOST' });
+      try { fs.renameSync(temporary, file); break; }
+      catch (error) {
+        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+        if (attempt === 2) {
+          const refused = new Error('forge-unit-lease: lease-publish-contended');
+          publicationContention.add(refused); throw refused;
+        }
+        Atomics.wait(sleeper, 0, 0, 50 * (attempt + 1));
+      }
+    }
+    fail(options, 'after-rename');
+  } finally {
+    try { fs.unlinkSync(temporary); } catch { /* own temporary only; recovery retries cleanup if IO still refuses */ }
   }
-  fs.renameSync(temporary, file);
-  fail(options, 'after-rename');
 }
 function sameOwner(record, ownerToken, generation) {
   return !!record && record.owner_token === ownerToken && record.generation === generation;
@@ -141,8 +156,9 @@ function withGuard(cwd, unit, fn, guardOptions) {
   let output; let thrown;
   try { output = fn(handle); } catch (error) { thrown = error; }
   const released = handle.release();
-  if (thrown) throw thrown;
+  if (thrown && !publicationContention.has(thrown)) throw thrown;
   if (!released.ok) return result(false, 'guard-busy');
+  if (thrown) return result(false, 'lease-publish-contended');
   return output;
 }
 function normalizedOptions(options) {
