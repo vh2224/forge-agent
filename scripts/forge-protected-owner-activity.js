@@ -1016,18 +1016,23 @@ function resumeAttemptOwnerInside(options) {
     request_sha256: roots.digest(r), parent_receipt_sha256: sha(view.receiptBytes) };
   if (before.active !== false) {
     const latest = Array.isArray(before.owner_resume_history) ? before.owner_resume_history.at(-1) : null;
-    // History permits only this exact retained-attempt continuation. It is not
-    // authority or a death proof: fresh live callbacks and fenced source checks
-    // below remain mandatory, as do resumeOwner's explicit stop/quiescence gates.
-    if (before.active !== true || before.session_id === actor.sessionId
-        || latest?.kind !== 'stopped-owner-transfer'
-        || latest.current_session_sha256 !== roots.digest(before.session_id)
-        || latest.current_host_runtime !== before.host_runtime
-        || latest.previous_owner_stopped_attested !== true || latest.workspace_quiescent_attested !== true
-        || latest.mechanism !== 'trusted-caller-attestation-v1'
-        || !latest.boundary?.attempt_recovery || typeof latest.boundary.attempt_recovery !== 'object'
-        || Array.isArray(latest.boundary.attempt_recovery)
-        || roots.digest(latest.boundary?.attempt_recovery) !== roots.digest(scope)) fail('owner-reconciliation-resume-scope-invalid');
+    // The original retained lease may still name the first owner of this begin.
+    // This is identity consistency only, never authority, death proof or a TTL bypass.
+    const originalOwner = held.session !== null && held.session !== undefined
+      ? held.session === before.session_id
+      : held.owner_token === held.host_runtime + '-' + before.session_id;
+    const repeatedTransfer = latest?.kind === 'stopped-owner-transfer'
+      && latest.current_session_sha256 === roots.digest(before.session_id)
+      && latest.current_host_runtime === before.host_runtime
+      && latest.previous_owner_stopped_attested === true && latest.workspace_quiescent_attested === true
+      && latest.mechanism === 'trusted-caller-attestation-v1'
+      && latest.boundary?.attempt_recovery && typeof latest.boundary.attempt_recovery === 'object'
+      && !Array.isArray(latest.boundary.attempt_recovery)
+      && roots.digest(latest.boundary.attempt_recovery) === roots.digest(scope);
+    // Fresh callbacks and all fenced source/claim/lease checks below still apply.
+    if (before.active !== true || before.session_id === actor.sessionId || !originalOwner && !repeatedTransfer) {
+      fail('owner-reconciliation-resume-scope-invalid');
+    }
   }
   const challenge = Object.freeze({ owner: view.owner, run_id: runId, unit, dispatch_id: r.dispatchId,
     request_sha256: roots.digest(r), receipt_sha256: sha(view.receiptBytes), original_owner_record_sha256: sha(beforeBytes),

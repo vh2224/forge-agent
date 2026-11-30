@@ -180,6 +180,32 @@ withHermeticHome((cliEnv) => {
       assertEqual(omitted.resolution_context.milestone_id, null, 'standalone never invents milestone context');
     } finally { cleanup(f); }
   });
+  runCase('relative milestone paths stay owner-bound when the caller CWD changes', () => {
+    const strict = require('node:assert/strict'), api = require('./forge-dispatch-resolve');
+    const f = mkFixture({ plan: '---\ntier: max\n---\n# Plan\n', roadmap: '# Roadmap\n' });
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-resolver-caller-')), originalCwd = process.cwd();
+    const options = { cwd: f.dir, unitType: 'execute-task', hostRuntime: 'codex', milestoneId: 'M001', unitId: 'T01',
+      planPath: path.relative(f.dir, f.planPath), roadmapPath: path.relative(f.dir, f.roadmapPath) };
+    const originalOptions = JSON.parse(JSON.stringify(options));
+    try {
+      process.chdir(f.dir); const ownerRoute = resolveDispatch(options);
+      const request = { cwd: f.dir, contextRoot: f.dir, unitType: 'execute-task', scope: 'milestone',
+        milestoneId: 'M001', taskId: 'T01', planFile: f.planPath, roadmapFile: f.roadmapPath, route: ownerRoute };
+      process.chdir(outside); const awayRoute = resolveDispatch(options);
+      strict.deepEqual(options, originalOptions, 'caller options are never mutated');
+      strict.deepEqual(awayRoute.resolution_context, ownerRoute.resolution_context);
+      strict.deepEqual(awayRoute.resolution_sources, ownerRoute.resolution_sources);
+      strict.equal(awayRoute.tier, 'max'); strict.equal(awayRoute.resolution_options.planPath, f.planPath);
+      strict.equal(awayRoute.resolution_options.roadmapPath, f.roadmapPath);
+      strict.deepEqual(awayRoute.chain, ownerRoute.chain); strict.equal(awayRoute.effort, ownerRoute.effort);
+      api.assertMilestoneContext(request);
+      const absolute = resolveDispatch({ ...options, planPath: f.planPath, roadmapPath: f.roadmapPath });
+      strict.deepEqual(absolute.resolution_context, ownerRoute.resolution_context);
+      strict.deepEqual(absolute.resolution_sources, ownerRoute.resolution_sources);
+      fs.appendFileSync(f.planPath, '\nchanged plan source\n');
+      strict.throws(() => api.assertMilestoneContext(request), /milestone-resolver-context-required/);
+    } finally { process.chdir(originalCwd); cleanup(f); fs.rmSync(outside, { recursive: true, force: true }); }
+  });
   runCase('sidecar ceiling follows the tier unless explicitly configured', () => {
     // workers_timeout is the per-attempt safety ceiling: the tier ceiling by
     // default, an explicit valid value verbatim, and the inherited 300 ignored.

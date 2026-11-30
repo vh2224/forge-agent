@@ -13,6 +13,8 @@ const { scrubEnvironment } = require('./forge-offline-ci.js');
 
 const ORIGIN = 'https://api.github.com';
 const API_VERSION = '2026-03-10';
+// The current PR schema omits merge_commit_sha; retain exact merge identity via this supported version only.
+const PR_IDENTITY_API_VERSION = '2022-11-28';
 // CI duration is observational, not a publication eligibility deadline.
 // Explicit callers may contract a deadline; per-request and cumulative IO
 // bounds remain independent, as do exact-candidate and terminal-state checks.
@@ -84,6 +86,7 @@ function createGitHubReader(options = {}) {
   const sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
   const request = options.request || requestHttps;
   const sessions = new WeakSet();
+  const authenticatedRepositories = new WeakMap();
   const startSession = () => {
     const started = clock(); if (!Number.isFinite(started)) fail('invalid-clock');
     const session = { started, observed: started, deadline: limits.deadlineMs === null ? null : started + limits.deadlineMs, bytes: 0, requests: 0, pages: 0 };
@@ -110,8 +113,14 @@ function createGitHubReader(options = {}) {
     return byteLimitError({ budget, stage, request: session.requests, response_bytes: responseBytes,
       session_bytes: session.bytes, max_response_bytes: limits.responseBytes, max_session_bytes: limits.maxBytes });
   }
-  async function get(value, session, { allow404 = false, allowArray = false } = {}) {
-    const url = safeUrl(value).href;
+  async function get(value, session, { allow404 = false, allowArray = false, apiVersion = API_VERSION } = {}) {
+    const parsed = safeUrl(value), url = parsed.href;
+    if (apiVersion !== API_VERSION) {
+      const base = authenticatedRepositories.get(session);
+      const number = base && parsed.pathname.startsWith(base + '/pulls/') ? parsed.pathname.slice((base + '/pulls/').length) : '';
+      if (apiVersion !== PR_IDENTITY_API_VERSION || !base || parsed.href !== ORIGIN + base + '/pulls/' + number || !/^[1-9]\d*$/.test(number) ||
+          !Number.isSafeInteger(Number(number))) fail('invalid-api-version');
+    }
     if (url.includes(token) || url.includes(encodeURIComponent(token))) fail('unsafe-url');
     let retries = 0;
     while (true) {
@@ -122,7 +131,7 @@ function createGitHubReader(options = {}) {
       try {
         response = await Promise.race([
           Promise.resolve().then(() => request({ url, method: 'GET', headers: { Accept: 'application/vnd.github+json',
-            'X-GitHub-Api-Version': API_VERSION, Authorization: `Bearer ${token}`, 'User-Agent': 'forge-release-reader' },
+            'X-GitHub-Api-Version': apiVersion, Authorization: `Bearer ${token}`, 'User-Agent': 'forge-release-reader' },
           timeoutMs, maxBytes: Math.min(limits.responseBytes, limits.maxBytes - session.bytes), signal: controller.signal })),
           new Promise((_, reject) => { timer = setTimeout(() => { const error = new Error(); error.code = 'request-timeout'; reject(error); controller.abort(); }, timeoutMs); }),
         ]);
@@ -166,6 +175,7 @@ function createGitHubReader(options = {}) {
   async function authenticate(repository, session) {
     const { data } = await get(repoPath(repository), session);
     if (!checks.sameRepository(data, repository) || data.fork !== false) fail('repository-identity');
+    authenticatedRepositories.set(session, repoPath(repository));
     return { id: data.id, full_name: data.full_name, fork: false };
   }
   return Object.freeze({ get, authenticate, startSession, remaining, pause, limits: Object.freeze(limits) });
