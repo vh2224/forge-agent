@@ -514,26 +514,26 @@ async function assertSynchronousPreludeWiring(){
 
 // Private Module DATA exercises the original spool functions. These rows are
 // never exported by production or admitted as a host/profile/Agent capability.
-async function assertManifestSpoolBounds(){
+async function assertManifestSpoolBounds(actualOwnerMetadata=null){
  const Module=require('node:module'),filename=require.resolve('./forge-native-host-bridge'),raw=fs.readFileSync(filename,'utf8'),copy=new Module(filename+'#manifest-spool-data',module);
  copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
  const context={},request={resultFile:null,route:{fixture:true}},realRequire=copy.require.bind(copy);
  copy.require=name=>name==='./forge-native-host-request'?{assertOwnerContext(value){assert.equal(value,context);return{};},assertExecutionRequest(){return request;}}:name==='./forge-unit-sidecar'?{artifactFingerprint(){return'fixture';}}:name==='./forge-attempt-recovery'?{canonicalRequest:r=>r,requestIdentity:()=>({fixture:true})}:realRequire(name);
  copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__spoolData={writeImmutable,reserve,reconcile,read,parse,persistReceipt,spoolBound};\n',filename);
- const d=copy.exports.__spoolData,limit=copy.exports.LIMIT,root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-manifest-bound-'))),st=fs.statSync(root),row={context,directory:root,identity:{dev:st.dev,ino:st.ino},reservations:new Set(),dispatch:'fixture'};
+ const d=copy.exports.__spoolData,limit=copy.exports.LIMIT,root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-manifest-bound-'))),st=fs.statSync(root),row={context,enrollment:{live:false},directory:root,identity:{dev:st.dev,ino:st.ino},reservations:new Set(),dispatch:'fixture'};
  const target=path.join(root,'native-result.manifest.json'),clear=()=>{for(const name of fs.readdirSync(root))fs.unlinkSync(path.join(root,name));};request.resultFile=path.join(root,'native-result');
  try{
-  assert.equal(limit.manifest,8*1024*1024);assert.equal(limit.input,2*1024*1024);assert.equal(limit.aggregate,16*1024*1024);assert.equal(limit.body,1024*1024);
+  assert.equal(limit.manifest,8*1024*1024);assert.equal(limit.input,2*1024*1024);assert.equal(limit.aggregate,16*1024*1024);assert.equal(limit.body,1024*1024);assert.equal(d.spoolBound('native-receipt'),limit.manifest);
   // Representative 19,940-entry owner metadata map: no source/provider contents.
-  const map={};for(let i=0;i<19940;i++)map[('.gsd/fixture/'+String(i).padStart(5,'0')+'/').padEnd(100,'x')+(i<1547?'/':'')]=i<1547?'directory':'a'.repeat(64);
+  const map=actualOwnerMetadata||{};if(actualOwnerMetadata===null)for(let i=0;i<19940;i++)map[('.gsd/fixture/'+String(i).padStart(5,'0')+'/').padEnd(100,'x')+(i<1547?'/':'')]=i<1547?'directory':'a'.repeat(64);
   const manifest=Buffer.from(JSON.stringify({request,prepared:{protected_owner:map}}));assert(manifest.length>3247653&&manifest.length<limit.manifest);
-  const written=d.writeImmutable(row,'native-manifest',target,manifest);assert.equal(written.sha256,hash(manifest));assert.equal(row.reservations.size,0);assert.equal(Object.keys(d.parse(d.read(target,limit.manifest),limit.manifest).prepared.protected_owner).length,19940);
+  const written=d.writeImmutable(row,'native-manifest',target,manifest);assert.equal(written.sha256,hash(manifest));assert.equal(row.reservations.size,0);assert.equal(Object.keys(d.parse(d.read(target,limit.manifest),limit.manifest).prepared.protected_owner).length,Object.keys(map).length);
   assert.throws(()=>d.read(target),e=>e.code==='native-host-read-bound');assert.throws(()=>d.parse(manifest),e=>e.code==='native-host-json-bound');
   assert.deepEqual(d.writeImmutable(row,'native-manifest',target,manifest),written);
   const tampered=Buffer.from(manifest);tampered[tampered.length-2]^=1;fs.writeFileSync(target,tampered);assert.throws(()=>d.writeImmutable(row,'native-manifest',target,manifest),e=>e.code==='native-host-immutable-conflict');clear();
   for(const size of [limit.manifest-1,limit.manifest]){const bytes=Buffer.from('{"padding":"'+'x'.repeat(size-14)+'"}');assert.equal(bytes.length,size);d.writeImmutable(row,'native-manifest',target,bytes);assert.equal(d.parse(d.read(target,limit.manifest),limit.manifest).padding.length,size-14);clear();}
   assert.throws(()=>d.writeImmutable(row,'native-manifest',target,Buffer.alloc(limit.manifest+1)),e=>e.code==='native-host-spool-bound');assert(!fs.existsSync(target));
-  for(const role of ['context','sealed','native-evidence','native-receipt','native-review','native-verification','unknown'])assert.throws(()=>d.reserve(row,role,limit.input+1,target),e=>e.code==='native-host-spool-bound');
+  for(const role of ['context','sealed','native-evidence','native-review','native-verification','unknown'])assert.throws(()=>d.reserve(row,role,limit.input+1,target),e=>e.code==='native-host-spool-bound');
   for(const role of ['candidate','return'])assert.throws(()=>d.reserve(row,role,limit.body+1,target),e=>e.code==='native-host-spool-bound');assert.throws(()=>d.reserve(row,'checkpoint',limit.terminal+1,target),e=>e.code==='native-host-spool-bound');
   for(const size of [-1,NaN,Infinity,1.5])assert.throws(()=>d.reserve(row,'native-manifest',size,target),e=>e.code==='native-host-spool-bound');assert.throws(()=>d.reserve(row,'native-manifest',0,target,Array(5).fill(path.join(root,'stage'))),e=>e.code==='native-host-spool-bound');
   const reservation=d.reserve(row,'native-manifest',manifest.length,target);fs.writeFileSync(target,manifest);assert.equal(d.reconcile(row,reservation),true,'failed-write reconciliation uses the manifest role bound');assert.equal(row.reservations.size,0);clear();
@@ -543,10 +543,21 @@ async function assertManifestSpoolBounds(){
   const record={phase:'failed',dispatch_id:row.dispatch,fingerprint:'fixture',route:request.route,manifest_sha256:hash(manifest),recovery_identity_sha256:require('./forge-code-roots').digest({fixture:true})};
   const receipt=Buffer.from(JSON.stringify(record)),receiptSHA=hash(receipt),receiptFile=request.resultFile+'.receipt.json.'+receiptSHA+'.json';fs.writeFileSync(receiptFile,receipt);const pointer={file:receiptFile,sha256:receiptSHA};
   assert.doesNotThrow(()=>d.persistReceipt(row,pointer),'actual receipt consumer reads and parses the larger manifest');
+  // Owner ready metadata uses the manifest budget, never the worker/IPC budget.
+  const ready={...record,kind:'native-execute-task',phase:'ready',milestone_delivery:{protected_owner:map,protected_roots:{}}},readyBytes=Buffer.from(JSON.stringify(ready)),readySHA=hash(readyBytes),readyFile=request.resultFile+'.receipt.json.'+readySHA+'.json',readyPointer={file:readyFile,sha256:readySHA};
+  assert(readyBytes.length>limit.input&&readyBytes.length<=limit.manifest);const ownerReceipt=d.writeImmutable(row,'native-receipt',readyFile,readyBytes);assert.equal(ownerReceipt.sha256,readySHA);
+  assert.deepEqual(d.parse(d.read(readyFile,limit.manifest),limit.manifest),ready);assert.equal(row.reservations.size,0);
+  assert.throws(()=>d.read(readyFile),e=>e.code==='native-host-read-bound');assert.throws(()=>d.parse(readyBytes),e=>e.code==='native-host-json-bound');
+  // A DATA ready-shaped JSON is not an ORIGINAL publication witness. Reaching
+  // this unchanged guard proves the actual read/parser passed without minting authority.
+  assert.throws(()=>d.persistReceipt(row,readyPointer),e=>e.code==='native-original-publication-attempt-required');fs.unlinkSync(readyFile);
+  assert.throws(()=>d.writeImmutable(row,'native-receipt',readyFile,Buffer.alloc(limit.manifest+1)),e=>e.code==='native-host-spool-bound');assert(!fs.existsSync(readyFile));
+  assert.throws(()=>d.parse(Buffer.from('[]'),limit.manifest),e=>e.code==='native-host-json-object');
+  assert.throws(()=>d.reserve(row,'native-receipt',0,readyFile,Array(5).fill(path.join(root,'stage'))),e=>e.code==='native-host-spool-bound');
   fs.writeFileSync(target,tampered);assert.throws(()=>d.persistReceipt(row,pointer),e=>e.code==='native-host-json-invalid'||e.code==='native-host-receipt-binding');fs.writeFileSync(target,manifest);
   fs.writeFileSync(receiptFile,Buffer.from(receipt.toString().replace('failed','FAILED')));assert.throws(()=>d.persistReceipt(row,pointer),e=>e.code==='native-host-receipt-pointer-hash');
   assert(raw.includes("parse(read(current.resultFile+'.manifest.json',LIMIT.manifest),LIMIT.manifest)"),'replay uses the same explicit manifest read/parse budget');
-  console.log('PASS manifest spool DATA: metadata19940,8MiBboundary,otherroles,aggregate,reconcile,receipt,malformed/hash/tamper; not LIVE');
+  console.log('PASS owner manifest/receipt spool DATA: metadata,8MiBboundary,otherroles,aggregate,reconcile,receipt-read-parse,unbranded-ready-refused,malformed/hash/tamper; not LIVE');
  }finally{clear();fs.rmdirSync(root);}
 }
 
@@ -853,6 +864,7 @@ const originalLoad=Module._load;Module._load=function(request,parent,isMain){if(
 
 async function main({partialPublication=false,manifestOnly=false,osFailureOnly=false}={}){
  if(!osFailureOnly){
+  if(!partialPublication&&!manifestOnly)await assertManifestSpoolBounds();
   await assertOwnerLocatorHookPhases();
   await assertAgentMaterializationData();
   await assertSynchronousPreludeWiring();await assertPreAckBindingAndWindowData();
