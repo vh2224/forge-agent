@@ -124,6 +124,22 @@ function expandJobs(workflow) {
   return rows;
 }
 
+// Only these literal PR jobs are intentionally skipped by the trusted master CI.
+// This is not a general conditional-job policy, nor permission to skip FULL.
+function expectedJobConclusion(workflowKey, job, run, candidate, policy = POLICY) {
+  const prNames = { 'pr-critical-linux': 'PR critical (ubuntu-latest)',
+    'pr-critical-macos': 'PR critical (macos-latest)', 'pr-critical-windows': 'PR critical (windows-latest)' };
+  if (workflowKey !== 'ci' || !job || job.kind !== 'pr-only' ||
+      !Object.hasOwn(prNames, job.key) || job.name !== prNames[job.key]) return 'success';
+  try { requireCandidate(candidate); } catch { return 'success'; }
+  return policy.branch === 'master' && policy.ref === 'refs/heads/master' &&
+    policy.workflows.ci.path === '.github/workflows/ci.yml' && run && run.event === 'push' &&
+    run.head_branch === 'master' && run.head_sha === candidate.candidate_sha &&
+    sameRepository(run.repository, candidate.repository) && run.repository.fork === false &&
+    (run.head_repository === undefined || (sameRepository(run.head_repository, candidate.repository) && run.head_repository.fork === false))
+    ? 'skipped' : 'success';
+}
+
 function assertJobMapping(source, workflow) {
   const sections = source.split(/^jobs:[ \t]*\r?$/m);
   if (sections.length !== 2) fail('policy-job-source', 'Seção jobs não suportada.');
@@ -145,10 +161,17 @@ function assertJobMapping(source, workflow) {
       if ((match = /^    (name|runs-on|needs): (.+)$/.exec(raw))) {
         if (fields.has(match[1])) fail('policy-yaml-unsupported', 'Campo de job repetido.');
         fields.add(match[1]); inPermissions = false; inStrategy = false;
-        const value = scalar(match[2]);
-        if (match[1] === 'name') observed.name = value;
-        else if (match[1] === 'runs-on') observed.runner = value;
-        else observed.needs = [value];
+        if (match[1] === 'needs') {
+          const value = match[2];
+          // Closed flat ID grammar; expressions, quoting, aliases and nested YAML refuse.
+          if (!/^(?:[A-Za-z_][A-Za-z0-9_-]*|\[[A-Za-z_][A-Za-z0-9_-]*(?:, [A-Za-z_][A-Za-z0-9_-]*)*\])$/.test(value)) fail('policy-yaml-unsupported', 'Needs YAML não suportado.');
+          observed.needs = value.startsWith('[') ? value.slice(1, -1).split(', ') : [value];
+          if (new Set(observed.needs).size !== observed.needs.length) fail('policy-yaml-unsupported', 'Needs repetido.');
+        } else {
+          const value = scalar(match[2]);
+          if (match[1] === 'name') observed.name = value;
+          else observed.runner = value;
+        }
       } else if (/^    permissions:$/.test(raw)) {
         if (fields.has('permissions')) fail('policy-yaml-unsupported', 'Permissões repetidas.');
         fields.add('permissions'); inPermissions = true; inStrategy = false; observed.permissions = {};
@@ -259,7 +282,7 @@ function evaluateChecks(facts = {}, policy = POLICY) {
       if (seen.has(job.name) || executionIds.has(job.id)) block('job-duplicate', `${key}/${job.name}`);
       seen.add(job.name); executionIds.add(job.id);
       if (!positiveInteger(job.id) || job.run_id !== run.id || job.head_sha !== candidate.candidate_sha) block('job-identity', `${key}/${job.name}`);
-      if (job.status !== 'completed' || job.conclusion !== 'success') block('job-not-success', `${key}/${job.name}`);
+      if (job.status !== 'completed' || job.conclusion !== expectedJobConclusion(key, semantic, run, candidate, policy)) block('job-not-success', `${key}/${job.name}`);
       checks.push({ workflow: key, workflow_id: metadata.id, run_id: run.id, attempt: run.run_attempt,
         job_key: semantic.key, name: job.name, execution_id: job.id, kind: semantic.kind,
         status: job.status, conclusion: job.conclusion });
@@ -271,7 +294,7 @@ function evaluateChecks(facts = {}, policy = POLICY) {
 }
 
 module.exports = { POLICY, MAX_BYTES, TIMEOUT_MS, assertPolicySources, evaluateChecks, expandJobs,
-  assertJobMapping, gitBytes, policyDigest, requireCandidate, resolveApplicability, resolveCandidate, sameRepository, validSha };
+  assertJobMapping, expectedJobConclusion, gitBytes, policyDigest, requireCandidate, resolveApplicability, resolveCandidate, sameRepository, validSha };
 
 if (require.main === module) {
   process.stderr.write('forge-release-checks: biblioteca somente leitura; forneça fatos pelas APIs exportadas.\n');

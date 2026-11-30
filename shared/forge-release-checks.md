@@ -450,3 +450,39 @@ Each needs separate evidence:
 Operator decisions, not requested by this task: granting `id-token: write` or
 `attestations: write` to a PR-triggered issuer, or enabling merge queue.
 Until then the full CI fallback applies.
+
+## PR checks and complete master validation (2026-11-30)
+
+The nine required PR contexts retain real execution: Offline covers both hosts on
+Linux, macOS and Windows; Tests requires the critical PR catalogue and the existing
+Bridge manifest/spool scenario on each platform. This is explicitly a minimum
+catalogue, not a claim that all repository tests ran. The responsible reviewer still
+selects scoped regression tests for the actual delta. For security, authorization,
+shared-contract changes or another material risk, add the maintainer-controlled
+`ci:full` label before merge. Adding or removing that label triggers a current PR
+run. A full-requested failure, missing result or skipped matrix cannot pass an alias.
+The first rollout PR uses `ci:full` to exercise both the new PR path and FULL.
+
+Low-risk PRs may merge after their nine actual required checks pass, using the
+operator's existing authorization. Master always runs the complete test matrix
+with the unchanged cases, baselines and isolation. Release continues to require
+that complete CI and applicable App run from the exact master push SHA. PR or
+manual workflow evidence does not substitute for that push. No admin bypass,
+synthetic status, cancelled check or previous-commit result grants approval.
+
+CI has three literal PR-only jobs (`pr-critical-linux`, `pr-critical-macos`,
+`pr-critical-windows`). Their present, completed/skipped records are expected only
+inside the trusted CI push/master evidence for the exact candidate SHA. Every
+FULL shard, Offline execution, required alias and applicable App job still must
+complete successfully. Absence, duplicates, a different source/event/SHA and
+skipped FULL jobs remain refusals. The collector and evaluator use the same closed
+conclusion rule; the job API never supplies trusted `needs` metadata.
+
+FULL uses the versioned observations from successful post-525 run46341866680:
+60 worker profiles, 698 unique units per platform, Node22.23.5, cb520571. The old
+profiles and overlay remain historical. Both tool planning and execution select
+the new profile. Replaying those observed durations across the same 20 jobs and
+60 workers reduced simulated last completion from40m59s to34m45s, including the
+observed queue/setup/tail. That is a counterfactual, not a measured future runtime
+or a new duration cap. The next normal CI supplies the comparison; no benchmark
+series or case deletion is required.

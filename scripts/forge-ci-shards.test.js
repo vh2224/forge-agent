@@ -350,6 +350,20 @@ test('S04-T02 key_link:1 real-discovery-and-positional-oracle', () => {
   }
 });
 
+test('post525 observed profile is complete and never reads the legacy overlay', () => {
+  const observed=loadShardProfile(path.join(__dirname,'ci-profiles/post-525-cb520.json'));
+  assert.equal(observed.sha256,'c7856c066c699fbd6fdd7841434cf2b61aad0f57c0b9ada422b69fc7a4287dde');
+  assert.equal(observed.doc.sources.length,60);
+  assert(observed.doc.sources.every(row=>row.kind==='suite-profile'&&row.node_version==='v22.23.5'&&row.suites_failed===0));
+  let reads=0;const noRead={lstatSync(){reads++;throw Error('old overlay must not override new measurements');}};
+  for(const platform of PLATFORMS){
+    const row=observed.doc.platforms[platform],ids=Object.keys(row.weights_ms);
+    assert.equal(row.status,'observed');assert.equal(row.observations,698);assert.equal(ids.length,698);assert.deepEqual(row.excluded,[]);
+    assert.deepEqual(loadPlanningOverrides(observed,platform,ids,{io:noRead}),{});
+  }
+  assert.equal(reads,0,'the original exact-profile overlay guard stays in force');
+});
+
 test('planning overrides are separate, bound, complete and fail closed', () => {
   const baseFile = path.join(__dirname, 'ci-profiles/issue-461-d046.json'), before = fs.readFileSync(baseFile), published = loadShardProfile(baseFile);
   const overlayFile = path.join(__dirname, 'ci-profiles/issue-467-planning-r4.json'), doc = JSON.parse(fs.readFileSync(overlayFile)), suites = doc.suite_ids;

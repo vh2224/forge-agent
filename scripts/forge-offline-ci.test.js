@@ -116,7 +116,7 @@ const maxParallel=Number(/max-parallel: (\d+)/.exec(testBlock)[1]);assert.strict
 assert(maxParallel*Math.max(...testCells.map(cell=>cell.workers))<=64);
 const releaseChecks = require('./forge-release-checks.js');
 releaseChecks.assertJobMapping(workflow, releaseChecks.POLICY.workflows.ci);
-assert.strictEqual(releaseChecks.expandJobs(releaseChecks.POLICY.workflows.ci).length, 32);
+assert.strictEqual(releaseChecks.expandJobs(releaseChecks.POLICY.workflows.ci).length, 35);
 const compatibilityBlock = workflow.slice(workflow.indexOf('\n  required-offline-windows:'));
 assert.match(compatibilityBlock, /name: Offline \$\{\{ matrix\.host \}\} \/ \$\{\{ matrix\.platform \}\}/);
 assert.match(compatibilityBlock, /platform:\s*\r?\n\s+- linux\s*\r?\n\s+- darwin\s*\r?\n\s+- win32/);
@@ -125,15 +125,15 @@ assert.match(compatibilityBlock, /name: Tests \(windows-latest\)/);
 assert.match(compatibilityBlock, /name: Tests \(macos-latest\)/);
 assert.match(compatibilityBlock, /name: Tests \(ubuntu-latest\)/);
 assert.match(compatibilityBlock, /needs: operational-offline/);
-assert.match(compatibilityBlock, /needs: test/);
+for (const id of ['linux','macos','windows']) assert(compatibilityBlock.includes('needs: [test, pr-critical-' + id + ']'));
 assert.strictEqual((compatibilityBlock.match(/if: \$\{\{ always\(\) \}\}/g) || []).length, 4);
-assert.strictEqual((compatibilityBlock.match(/\.result \}\}" = success/g) || []).length, 4,
-  'required-check compatibility jobs must fail when their real dependency fails');
-const testsAlias = (key, label) => `  ${key}:\n    name: Tests (${label})\n    needs: test\n    if: \${{ always() }}\n`
-  + '    runs-on: ubuntu-latest\n    steps:\n      - name: Preserve required-check contract\n'
-  + '        run: test "${{ needs.test.result }}" = success\n';
-assert(workflow.replace(/\r\n/g, '\n').endsWith(`${testsAlias('required-tests-windows', 'windows-latest')}\n${testsAlias('required-tests-macos', 'macos-latest')}\n${testsAlias('required-tests-linux', 'ubuntu-latest')}`),
-  'all existing required names must retain enforcing aliases after matrix expansion');
+assert.strictEqual((compatibilityBlock.match(/\.result \}\}" = success/g) || []).length, 1, 'Offline aliases still require the actual operational gate');
+for (const [id,label] of [['linux','ubuntu-latest'],['macos','macos-latest'],['windows','windows-latest']]) {
+  assert.strictEqual(compatibilityBlock.split('name: Tests (' + label + ')').length, 2);
+  assert(compatibilityBlock.includes('PR_RESULT: ${{ needs.pr-critical-' + id + '.result }}'));
+}
+assert.strictEqual((compatibilityBlock.match(/test "\$FULL_RESULT" = success/g) || []).length, 3);
+assert.strictEqual((compatibilityBlock.match(/test "\$PR_RESULT" = success/g) || []).length, 3);
 // This assertion replaces `assert.match(workflow, /shell:\s*pwsh/)`, which is exactly the
 // kind of guard that proves the wrong property: it matched the TEXT of a workflow GitHub
 // refused to schedule, so it stayed green across two runs on PR #71 that died at the

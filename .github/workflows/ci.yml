@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  workflow_dispatch:
   push:
     branches:
       - master
@@ -50,6 +52,7 @@ jobs:
   test:
     name: Tests (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -283,6 +286,54 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  pr-critical-linux:
+    name: PR critical (ubuntu-latest)
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run critical PR contracts
+        run: node scripts/forge-pr-gates.js
+
+  pr-critical-macos:
+    name: PR critical (macos-latest)
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run critical PR contracts
+        run: node scripts/forge-pr-gates.js
+
+  pr-critical-windows:
+    name: PR critical (windows-latest)
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run critical PR contracts
+        run: node scripts/forge-pr-gates.js
+
   required-offline-windows:
     name: Offline ${{ matrix.host }} / ${{ matrix.platform }}
     needs: operational-offline
@@ -303,27 +354,69 @@ jobs:
 
   required-tests-windows:
     name: Tests (windows-latest)
-    needs: test
+    needs: [test, pr-critical-windows]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Preserve required-check contract
-        run: test "${{ needs.test.result }}" = success
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_REQUESTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          FULL_RESULT: ${{ needs.test.result }}
+          PR_RESULT: ${{ needs.pr-critical-windows.result }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test "$PR_RESULT" = success
+          fi
+          if [ "$FULL_REQUESTED" = true ]; then
+            test "$FULL_RESULT" = success
+          else
+            test "$EVENT_NAME" = pull_request
+            test "$FULL_RESULT" = skipped
+          fi
 
   required-tests-macos:
     name: Tests (macos-latest)
-    needs: test
+    needs: [test, pr-critical-macos]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Preserve required-check contract
-        run: test "${{ needs.test.result }}" = success
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_REQUESTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          FULL_RESULT: ${{ needs.test.result }}
+          PR_RESULT: ${{ needs.pr-critical-macos.result }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test "$PR_RESULT" = success
+          fi
+          if [ "$FULL_REQUESTED" = true ]; then
+            test "$FULL_RESULT" = success
+          else
+            test "$EVENT_NAME" = pull_request
+            test "$FULL_RESULT" = skipped
+          fi
 
   required-tests-linux:
     name: Tests (ubuntu-latest)
-    needs: test
+    needs: [test, pr-critical-linux]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Preserve required-check contract
-        run: test "${{ needs.test.result }}" = success
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_REQUESTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          FULL_RESULT: ${{ needs.test.result }}
+          PR_RESULT: ${{ needs.pr-critical-linux.result }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test "$PR_RESULT" = success
+          fi
+          if [ "$FULL_REQUESTED" = true ]; then
+            test "$FULL_RESULT" = success
+          else
+            test "$EVENT_NAME" = pull_request
+            test "$FULL_RESULT" = skipped
+          fi

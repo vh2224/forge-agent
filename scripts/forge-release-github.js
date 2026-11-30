@@ -227,10 +227,12 @@ function runFact(run) {
     ['repository', repository(run.repository)], ['head_repository', repository(run.head_repository)],
   ]));
 }
-function validateJob(job, run, source) {
+function validateJob(job, run, source, workflowKey, candidate, policy) {
   if (!integer(job.id) || job.run_id !== run.id || job.head_sha !== run.head_sha || typeof job.name !== 'string' ||
       !source.jobs.some(expected => expected.name === job.name)) fail('job-identity');
   state(job);
+  const semantic = source.jobs.find(expected => expected.name === job.name);
+  if (job.status === 'completed' && job.conclusion !== checks.expectedJobConclusion(workflowKey, semantic, run, candidate, policy)) fail('job-not-success');
   if ((job.run_attempt !== undefined && job.run_attempt !== run.run_attempt) ||
       (job.workflow_id !== undefined && job.workflow_id !== run.workflow_id) ||
       (job.started_at !== undefined && job.started_at !== null && !timestamp(job.started_at)) ||
@@ -277,7 +279,7 @@ async function collectChecks(options = {}) {
       const jobs = await listPages(reader, `${base}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs', session, false, authenticatedRepository);
       const names = new Set();
       for (const job of jobs.rows) {
-        validateJob(job, run, sources.workflows[key]);
+        validateJob(job, run, sources.workflows[key], key, candidate, policy);
         if (names.has(job.name) || jobIds.has(job.id)) fail('job-duplicate');
         names.add(job.name); jobIds.add(job.id);
       }
@@ -305,8 +307,9 @@ async function collectChecks(options = {}) {
     }
     reader.remaining(session);
     const facts = { candidate, sources, applicability, workflows }; const evaluation = checks.evaluateChecks(facts, policy);
-    const terminal = Object.values(workflows).some(workflow => (workflow.run.status === 'completed' && workflow.run.conclusion !== 'success') ||
-      workflow.jobs.some(job => job.status === 'completed' && job.conclusion !== 'success'));
+    const terminal = Object.entries(workflows).some(([key, workflow]) => (workflow.run.status === 'completed' && workflow.run.conclusion !== 'success') ||
+      workflow.jobs.some(job => job.status === 'completed' && job.conclusion !== checks.expectedJobConclusion(key,
+        sources.workflows[key].jobs.find(expected => expected.name === job.name), workflow.run, candidate, policy)));
     const pending = required.some(key => !workflows[key] || workflows[key].run.status !== 'completed' ||
       workflows[key].jobs.some(job => job.status !== 'completed'));
     return { allowed: evaluation.allowed, retryable: !evaluation.allowed && pending && !terminal,

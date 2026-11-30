@@ -139,6 +139,18 @@ assert.deepStrictEqual(concurrency.readConcurrency(texts.release), { present: tr
 marker('truth', 0, 'exact PR-only workflow forms; historical S04 release bytes and pin reconstructed');
 console.log('PASS S08-T04 release-reversal exact historical SHA256/blob OID and current release pins');
 
+// Reviewed PR needs lists do not change workflow/job concurrency interpretation.
+for (const id of ['linux','macos','windows']) {
+  const jobs = 'jobs:\n  required-tests-' + id + ':\n    needs: [test, pr-critical-' + id + ']\n';
+  assert.deepStrictEqual(concurrency.readConcurrency(jobs), {present:false});
+  assert.throws(() => concurrency.readConcurrency(jobs + '    concurrency: all\n'), /job-concurrency-unsupported/);
+}
+for (const value of ['[]','[test]','[test, foreign]','[test, pr-critical-linux, pr-critical-macos]',
+  '[test, pr-critical-linux,]','[test, pr-critical-linux] # comment','[test, {concurrency: all}]',
+  '[test, [pr-critical-linux]]','[test, *alias]','[test, "pr-critical-linux"]']) {
+  assert.throws(() => concurrency.readConcurrency('jobs:\n  test:\n    needs: ' + value + '\n'), /job-concurrency-unsupported/);
+}
+
 // Issue 218: unsupported YAML structure must not silently disappear.
 for (const text of [
   '"jobs":\n  test:\n    concurrency: all',
@@ -249,7 +261,7 @@ assert.strictEqual(command, 'node scripts/forge-ci-parallel.js --shard-index ${{
 assert.strictEqual(texts.ci.split('      - name: Run test suites\n').length, 2, 'no new test step');
 assert.strictEqual(texts.ci.split('node scripts/forge-ci-parallel.js --shard-index').length, 2, 'no second suite execution');
 const parallelSource = fs.readFileSync(path.join(__dirname, 'forge-ci-parallel.js'), 'utf8');
-for (const token of ["'--baseline', 'scripts/fixtures/ci-baseline/known-unit-failures.json'", "'--partition-suites'", "'--shard-profile', 'scripts/ci-profiles/issue-461-d046.json'", "'--profile-out'"]) assert(parallelSource.includes(token), token);
+for (const token of ["'--baseline', 'scripts/fixtures/ci-baseline/known-unit-failures.json'", "'--partition-suites'", "'--shard-profile', 'scripts/ci-profiles/post-525-cb520.json'", "'--profile-out'"]) assert(parallelSource.includes(token), token);
 assert(!/--(?:changed|match|fail-fast|inherit-home)\b/.test(parallelSource));
 assert(!/--(?:changed|match|fail-fast|inherit-home)\b/.test(command));
 assert(!/\b(?:paths|paths-ignore|branches-ignore):/.test(texts.ci.split('\npermissions:')[0]));
@@ -296,7 +308,8 @@ for(const platform of ['Linux','macOS','Windows'])for(const output of [undefined
   assert.strictEqual(verify,!(platform==='Windows'&&output==='false'),'missing or unknown setup metadata always keeps verification');
 }
 const rows = expandJobs(POLICY.workflows.ci);
-assert.strictEqual(rows.length, 32);
+assert.strictEqual(rows.length, 35);
+assert.strictEqual(rows.filter(row => row.kind === 'pr-only').length, 3);
 assert.strictEqual(rows.filter(row => row.kind === 'alias').length, 9);
 assert.deepStrictEqual(rows.filter(row => row.key === 'test').map(row => row.name),
   [['ubuntu-latest', 5], ['macos-latest', 5], ['windows-latest', 10]].flatMap(([os, count]) => Array.from({length:count}, (_, i) => `Tests (${os}, shard ${i+1}/${count})`)));
@@ -312,11 +325,11 @@ marker('key_link', 2, 'CI source test command triggers concurrency SVN ordering 
 
 const unitInventory = expandSuites(discoverTests([]));
 const suites = unitInventory.map(unit => unit.id);
-const profilePath = 'scripts/ci-profiles/issue-461-d046.json';
-assert.strictEqual(profilePath, 'scripts/ci-profiles/issue-461-d046.json');
+const profilePath = 'scripts/ci-profiles/post-525-cb520.json';
+assert.strictEqual(profilePath, 'scripts/ci-profiles/post-525-cb520.json');
 const profile = loadShardProfile(path.join(root, profilePath));
 assert.strictEqual(profile.state, 'loaded');
-assert.strictEqual(profile.sha256, 'c5438665a4bba363efdc617310a612125049a831c9ae079bcdf41712c01b4366', 'exact current measured default profile');
+assert.strictEqual(profile.sha256, 'c7856c066c699fbd6fdd7841434cf2b61aad0f57c0b9ada422b69fc7a4287dde', 'exact current measured default profile');
 const cells=new Map();for(const row of rows.filter(row=>row.key==='test')){const key=row.matrix.platform;if(!cells.has(key))cells.set(key,[]);cells.get(key).push(row.matrix);}
 let totalWorkers=0;
 for (const [platform,platformCells] of cells) {
@@ -355,7 +368,8 @@ for (const id of ['ci', 'app', 'release']) {
 const historicalJobs = JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(POLICY.workflows).map(([key, value]) => [key, value.jobs]))));
 assert.strictEqual(historicalJobs.ci.find(job => job.key === 'test').max_parallel, 20);
 delete historicalJobs.ci.find(job => job.key === 'test').max_parallel;
-historicalJobs.ci = historicalJobs.ci.filter(job => job.key !== 'required-tests-linux');
+historicalJobs.ci = historicalJobs.ci.filter(job => job.key !== 'required-tests-linux' && job.kind !== 'pr-only');
+for (const job of historicalJobs.ci) if (job.key.startsWith('required-tests-')) job.needs = ['test'];
 historicalJobs.ci.find(job => job.key === 'test').matrix.include = latencyLayer.matrix_before;
 assert.strictEqual(historicalJobs.ci.filter(job => job.key === 'required-tests-macos').length, 1);
 assert.deepStrictEqual(historicalJobs.ci[historicalJobs.ci.length - 1], { key: 'required-tests-macos', kind: 'alias', needs: ['test'],
@@ -370,6 +384,71 @@ testMatrix.include = testMatrix.include.filter(cell => cell.platform === 'linux'
     'shard-count': 2, label: `windows-latest, shard ${index + 1}/2` })));
 assert.strictEqual(hash(JSON.stringify(historicalJobs)),
   'b495392f2ed224612a17c5ad5a091043c0d7c8994ab845a3ecc22524eb5c4c16');
+// PR contexts have a real fixed catalogue; FULL remains mandatory on master and on ci:full PRs.
+const critical = require('./forge-pr-gates.js');
+assert.strictEqual(critical.CATALOG.length, 23);
+assert.strictEqual(new Set(critical.CATALOG).size, 23);
+assert.deepStrictEqual(critical.validateCatalog(discoverTests([])), critical.CATALOG);
+assert.throws(() => critical.validateCatalog(discoverTests([]).filter(name => name !== critical.CATALOG[0])), /catalog-incomplete/);
+assert.throws(() => critical.validateCatalog([...discoverTests([]), 'extra-' + critical.CATALOG[0]]), /catalog-incomplete/);
+const invoked = [];
+assert.strictEqual(critical.run((exe, args, options) => {
+  invoked.push({exe, args, options}); return {status:0, signal:null};
+}), 0);
+assert.strictEqual(invoked.length, 2);
+assert.strictEqual(invoked[0].exe, process.execPath);
+assert.deepStrictEqual(invoked[0].args, [path.join(__dirname, 'run-tests.js'),
+  ...critical.CATALOG.flatMap(name => ['--match', name]), '--verbose']);
+assert.deepStrictEqual(invoked[1].args, [path.join(__dirname, 'forge-native-host-bridge.test.js'), '--manifest-spool-only']);
+assert(invoked.every(row => row.options.shell === false && row.options.env.FORGE_KEYCHAIN_DISABLED === '1'));
+for (const failAt of [0, 1]) {
+  let calls = 0;
+  assert.strictEqual(critical.run(() => ({status: calls++ === failAt ? 17 : 0, signal:null})), 17);
+  assert.strictEqual(calls, failAt + 1, 'a failed real check cannot publish a passing context');
+}
+assert.strictEqual(critical.run(() => ({status:null, error:{code:'ENOENT'}})), 1);
+assert(texts.ci.includes('types: [opened, synchronize, reopened, labeled, unlabeled]'));
+assert(texts.ci.includes('  workflow_dispatch:\n'));
+assert(texts.ci.includes("    if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}"));
+const currentJob = key => {
+  const matched = new RegExp('\\n  ' + key + ':\\n([\\s\\S]*?)(?=\\n  [a-z][a-z0-9-]*:\\n|$)').exec(texts.ci);
+  assert(matched, key); return matched[0];
+};
+for (const [id, os] of [['linux','ubuntu-latest'],['macos','macos-latest'],['windows','windows-latest']]) {
+  const job = currentJob('pr-critical-' + id);
+  assert(job.includes('name: PR critical (' + os + ')'));
+  assert(job.includes("if: ${{ github.event_name == 'pull_request' }}"));
+  assert(job.includes('run: node scripts/forge-pr-gates.js'));
+  assert(!job.includes('continue-on-error') && !job.includes('--baseline') && !job.includes('--changed'));
+  const alias = currentJob('required-tests-' + id);
+  assert(alias.includes('needs: [test, pr-critical-' + id + ']'));
+  const run = /        run: \|\n([\s\S]+)$/.exec(alias);
+  assert(run);
+  const body = run[1].split('\n').map(line => line.startsWith('          ') ? line.slice(10) : line).join('\n');
+  // These aliases run on Ubuntu. Exercise their actual shell body where bash is native.
+  if (process.platform !== 'win32') for (const [event, full, fullResult, prResult, succeeds] of [
+    ['push','true','success','skipped',true],
+    ['workflow_dispatch','true','success','skipped',true],
+    ['push','true','skipped','skipped',false],
+    ['push','true','failure','skipped',false],
+    ['pull_request','false','skipped','success',true],
+    ['pull_request','false','failure','success',false],
+    ['pull_request','false','skipped','skipped',false],
+    ['pull_request','false','skipped','cancelled',false],
+    ['pull_request','true','success','success',true],
+    ['pull_request','true','failure','success',false],
+    ['pull_request','true','skipped','success',false],
+    ['pull_request','true','','success',false],
+    ['pull_request','true','success','failure',false],
+  ]) {
+    const env = {...process.env, EVENT_NAME:event, FULL_REQUESTED:full, FULL_RESULT:fullResult, PR_RESULT:prResult};
+    delete env.BASH_ENV;
+    const result = spawnSync('bash', ['-e', '-c', body], {encoding:'utf8',windowsHide:true,env});
+    assert(!result.error && !result.signal, 'actual alias shell must execute');
+    assert.strictEqual(result.status === 0, succeeds, [id,event,full,fullResult,prResult].join('/'));
+  }
+}
+
 const documentation = fs.readFileSync(path.join(root, 'shared', 'forge-release-checks.md'), 'utf8');
 for (const term of ['job-wide', 'same-UID', 'S04', 'S08', 'S09', 'UAT', 'external', 'pending',
   'release-pending-may-be-replaced', 'manual reruns', 'hosted validation', '--shard-profile']) assert(documentation.includes(term), term);

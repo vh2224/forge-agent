@@ -56,6 +56,16 @@ measuredProfile.doc.platforms.win32.weights_ms[nativeUnits[0].id]=7;
 measuredProfile.sha256=require('node:crypto').createHash('sha256').update(JSON.stringify(measuredProfile.doc)).digest('hex');
 const measured=planShards({suites:[nativeUnits[0].id],index:0,count:1,platform:'win32',profile:measuredProfile,estimatedWeights:unitWeights([nativeUnits[0]],nativeProfile,'win32')});
 assert.equal(measured.predicted_ms[0],7,'a measured current unit wins over a legacy estimate');
+// The new observed profile must cover the current inventory without changing memberships.
+const fullObserved=require('./forge-ci-shards').loadShardProfile(path.join(__dirname,'ci-profiles/post-525-cb520.json'));
+assert.equal(fullObserved.sha256,'c7856c066c699fbd6fdd7841434cf2b61aad0f57c0b9ada422b69fc7a4287dde');
+const fullIds=units.map(row=>row.id).sort();assert.equal(fullIds.length,698);
+for(const [platform,workers] of [['linux',15],['darwin',15],['win32',30]]){
+  assert.deepEqual(Object.keys(fullObserved.doc.platforms[platform].weights_ms).sort(),fullIds);
+  const plan=planShards({suites:fullIds,index:0,count:workers,platform,profile:fullObserved,estimatedWeights:unitWeights(units,fullObserved,platform)});
+  assert(verifyPartition(fullIds,plan.shards).ok);assert.deepEqual(plan.unprofiled,[]);assert.deepEqual(plan.stale,[]);
+  assert.deepEqual(plan.predicted_ms,plan.shards.map(shard=>shard.reduce((sum,id)=>sum+fullObserved.doc.platforms[platform].weights_ms[id],0)));
+}
 const smokeUnit = unitsForSuite('forge-ci-smoke.test.js');
 const smokeProfile = {state:'loaded',doc:{platforms:{darwin:{status:'observed',weights_ms:{}}}}};
 assert.equal(unitWeights(smokeUnit,smokeProfile,'darwin')['forge-ci-smoke.test.js'],180000);

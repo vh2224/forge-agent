@@ -68,13 +68,18 @@ function fixture(options = {}) {
   const state = { time: 1000000, monotonic: 0, head: A, tree: C, dirty: '', diff: Buffer.from('README.md\0'),
     generates: 0, builds: 0, mutations: [], calls: [], gitCalls: [], tag: null, release: null, runAttempt: 2,
     versionCalls: 0, skip: false, runs: {}, jobs: {}, hook: null, effectHook: null, reportHook: null, packageHook: null };
+  // Simulated trusted master origin for fake GitHub fixture conclusions only.
+  const simulatedOrigin = { authenticated: true, candidate_sha: A, event_name: 'push', ref: policy.ref,
+    workflow_sha: A, checkout_head: A, trusted_master_sha: A, repository: clone(REPO),
+    workflow_ref: `${REPO.full_name}/${policy.release_workflow}@${policy.ref}` };
   for (const [key, workflowId, runId] of [['ci', 11, 101], ['app', 22, 202]]) {
     state.runs[key] = [{ id: runId, workflow_id: workflowId, path: policy.workflows[key].path,
       head_sha: A, head_branch: 'master', event: 'push', repository: clone(REPO), head_repository: clone(REPO),
       run_attempt: 2, status: 'completed', conclusion: 'success', created_at: '2026-10-20T00:00:00Z',
       run_started_at: '2026-10-20T00:01:00Z', updated_at: '2026-10-20T00:02:00Z' }];
     state.jobs[key] = checks.expandJobs(policy.workflows[key]).map((job, index) => ({ id: workflowId * 1000 + index,
-      run_id: runId, head_sha: A, name: job.name, status: 'completed', conclusion: 'success' }));
+      run_id: runId, head_sha: A, name: job.name, status: 'completed',
+      conclusion: checks.expectedJobConclusion(key, job, state.runs[key][0], simulatedOrigin, policy) }));
   }
   const notFound = () => ({ statusCode: 404, data: { message: 'Not Found', documentation_url: 'https://docs.github.com/rest', status: '404' } });
   async function request(input) {
