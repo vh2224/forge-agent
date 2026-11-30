@@ -10,6 +10,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 # Superseded pull request runs are cancelled; every other event gets a
 # unique per-run group, so master validation is never cancelled or queued.
@@ -18,6 +20,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  validation-mode:
+    name: CI validation mode
+    runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.mode.outputs.full }}
+    steps:
+      - name: Check out exact candidate
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve verified full-suite reuse
+        id: mode
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/forge-ci-reuse.js --sha "$GITHUB_SHA" --output "$GITHUB_OUTPUT"
+
   operational-offline:
     name: Offline ${{ matrix.host }} / ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
@@ -40,6 +63,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -52,7 +76,8 @@ jobs:
   test:
     name: Tests (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+    needs: validation-mode
+    if: ${{ needs.validation-mode.outputs.full == 'true' }}
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -205,6 +230,7 @@ jobs:
         with:
           # Release-version validation needs tags and conventional commit history.
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -288,13 +314,13 @@ jobs:
 
   pr-critical-linux:
     name: PR critical (ubuntu-latest)
-    if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -304,13 +330,13 @@ jobs:
 
   pr-critical-macos:
     name: PR critical (macos-latest)
-    if: ${{ github.event_name == 'pull_request' }}
     runs-on: macos-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -320,13 +346,13 @@ jobs:
 
   pr-critical-windows:
     name: PR critical (windows-latest)
-    if: ${{ github.event_name == 'pull_request' }}
     runs-on: windows-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -354,69 +380,72 @@ jobs:
 
   required-tests-windows:
     name: Tests (windows-latest)
-    needs: [test, pr-critical-windows]
+    needs: [validation-mode, test, pr-critical-windows]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Preserve required-check contract
         env:
           EVENT_NAME: ${{ github.event_name }}
-          FULL_REQUESTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          FULL_REQUESTED: ${{ needs.validation-mode.outputs.full }}
+          MODE_RESULT: ${{ needs.validation-mode.result }}
           FULL_RESULT: ${{ needs.test.result }}
           PR_RESULT: ${{ needs.pr-critical-windows.result }}
         run: |
-          if [ "$EVENT_NAME" = pull_request ]; then
-            test "$PR_RESULT" = success
-          fi
+          test "$PR_RESULT" = success
+          test "$MODE_RESULT" = success
           if [ "$FULL_REQUESTED" = true ]; then
             test "$FULL_RESULT" = success
-          else
-            test "$EVENT_NAME" = pull_request
+          elif [ "$FULL_REQUESTED" = false ] && [ "$EVENT_NAME" = push ]; then
             test "$FULL_RESULT" = skipped
+          else
+            exit 1
           fi
 
   required-tests-macos:
     name: Tests (macos-latest)
-    needs: [test, pr-critical-macos]
+    needs: [validation-mode, test, pr-critical-macos]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Preserve required-check contract
         env:
           EVENT_NAME: ${{ github.event_name }}
-          FULL_REQUESTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          FULL_REQUESTED: ${{ needs.validation-mode.outputs.full }}
+          MODE_RESULT: ${{ needs.validation-mode.result }}
           FULL_RESULT: ${{ needs.test.result }}
           PR_RESULT: ${{ needs.pr-critical-macos.result }}
         run: |
-          if [ "$EVENT_NAME" = pull_request ]; then
-            test "$PR_RESULT" = success
-          fi
+          test "$PR_RESULT" = success
+          test "$MODE_RESULT" = success
           if [ "$FULL_REQUESTED" = true ]; then
             test "$FULL_RESULT" = success
-          else
-            test "$EVENT_NAME" = pull_request
+          elif [ "$FULL_REQUESTED" = false ] && [ "$EVENT_NAME" = push ]; then
             test "$FULL_RESULT" = skipped
+          else
+            exit 1
           fi
 
   required-tests-linux:
     name: Tests (ubuntu-latest)
-    needs: [test, pr-critical-linux]
+    needs: [validation-mode, test, pr-critical-linux]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Preserve required-check contract
         env:
           EVENT_NAME: ${{ github.event_name }}
-          FULL_REQUESTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          FULL_REQUESTED: ${{ needs.validation-mode.outputs.full }}
+          MODE_RESULT: ${{ needs.validation-mode.result }}
           FULL_RESULT: ${{ needs.test.result }}
           PR_RESULT: ${{ needs.pr-critical-linux.result }}
         run: |
-          if [ "$EVENT_NAME" = pull_request ]; then
-            test "$PR_RESULT" = success
-          fi
+          test "$PR_RESULT" = success
+          test "$MODE_RESULT" = success
           if [ "$FULL_REQUESTED" = true ]; then
             test "$FULL_RESULT" = success
-          else
-            test "$EVENT_NAME" = pull_request
+          elif [ "$FULL_REQUESTED" = false ] && [ "$EVENT_NAME" = push ]; then
             test "$FULL_RESULT" = skipped
+          else
+            exit 1
           fi

@@ -157,15 +157,15 @@ test('app-only-complete-empty-authenticated-diff-is-na', () => {
 
 test('policy-matrix-complete-ci-one-native-app-and-local-inventory', () => {
   const ci = checks.expandJobs(checks.POLICY.workflows.ci);
-  assert.strictEqual(ci.length, 35); assert.strictEqual(ci.filter(job => job.kind === 'native').length, 23);
+  assert.strictEqual(ci.length, 36); assert.strictEqual(ci.filter(job => job.kind === 'native').length, 27);
   assert.strictEqual(ci.filter(job => job.kind === 'alias').length, 9);
-  assert.strictEqual(new Set(ci.map(job => job.name)).size, 35);
+  assert.strictEqual(new Set(ci.map(job => job.name)).size, 36);
   assert.deepStrictEqual(ci.filter(job => job.key === 'test').map(job => job.name),
     [['ubuntu-latest',5],['macos-latest',5],['windows-latest',10]].flatMap(([os,count])=>Array.from({length:count},(_,index)=>`Tests (${os}, shard ${index+1}/${count})`)));
   assert.deepStrictEqual(ci.filter(job => job.key.startsWith('required-tests-')).map(job => [job.key, job.name, job.kind, job.needs]), [
-    ['required-tests-windows', 'Tests (windows-latest)', 'alias', ['test', 'pr-critical-windows']],
-    ['required-tests-macos', 'Tests (macos-latest)', 'alias', ['test', 'pr-critical-macos']],
-    ['required-tests-linux', 'Tests (ubuntu-latest)', 'alias', ['test', 'pr-critical-linux']],
+    ['required-tests-windows', 'Tests (windows-latest)', 'alias', ['validation-mode', 'test', 'pr-critical-windows']],
+    ['required-tests-macos', 'Tests (macos-latest)', 'alias', ['validation-mode', 'test', 'pr-critical-macos']],
+    ['required-tests-linux', 'Tests (ubuntu-latest)', 'alias', ['validation-mode', 'test', 'pr-critical-linux']],
   ]);
   assert.deepStrictEqual(ci.filter(job => job.key === 'required-offline-windows').map(job => job.needs), Array(6).fill(['operational-offline']));
   assert.deepStrictEqual(checks.expandJobs(checks.POLICY.workflows.app).map(job => [job.key, job.runner, job.kind]), [['app', 'macos-26', 'native']]);
@@ -198,7 +198,7 @@ test('policy-synthetic-candidate-bytes-mapping-and-checkout-eol-independent', ()
   };
   const source = checks.assertPolicySources(candidate(), synthetic);
   assert.strictEqual(source.verified, true);
-  assert.strictEqual(source.workflows.ci.jobs.length, 35);
+  assert.strictEqual(source.workflows.ci.jobs.length, 36);
   for (const [key, workflow] of Object.entries(policy.workflows)) {
     const bytes = blobs[workflow.path];
     assert.notStrictEqual(sha256(bytes), sha256(Buffer.from(bytes.toString().replace(/\n/g, '\r\n'))));
@@ -225,7 +225,7 @@ test(committedMatches ? 'policy-committed-head-source-matches' : 'policy-pending
   if (committedMatches) {
     const source = checks.assertPolicySources(committedCandidate, { cwd: ROOT });
     assert.strictEqual(source.verified, true);
-    assert.strictEqual(source.workflows.ci.jobs.length, 35);
+    assert.strictEqual(source.workflows.ci.jobs.length, 36);
   } else {
     assert.throws(() => checks.assertPolicySources(committedCandidate, { cwd: ROOT }), { code: 'policy-source-drift' });
   }
@@ -291,12 +291,12 @@ test('policy-flat-needs-list-is-exact-and-closed', () => {
   }
 });
 
-test('checks-only-three-pr-jobs-skip-on-trusted-master-same-sha', () => {
+test('checks-priority-jobs-always-need-real-success', () => {
   const f = facts(); assert(checks.evaluateChecks(f).allowed);
-  const prJobs = checks.expandJobs(checks.POLICY.workflows.ci).filter(job => job.kind === 'pr-only');
+  const prJobs = checks.expandJobs(checks.POLICY.workflows.ci).filter(job => job.key.startsWith('pr-critical-'));
   assert.deepStrictEqual(prJobs.map(job => job.key), ['pr-critical-linux', 'pr-critical-macos', 'pr-critical-windows']);
   for (const expected of prJobs) {
-    for (const conclusion of ['success', 'failure', 'cancelled', null]) {
+    for (const conclusion of ['skipped', 'failure', 'cancelled', null]) {
       const bad = facts(); bad.workflows.ci.jobs.find(job => job.name === expected.name).conclusion = conclusion; blocked(bad, 'job-not-success');
     }
     const missing = facts(); missing.workflows.ci.jobs = missing.workflows.ci.jobs.filter(job => job.name !== expected.name); blocked(missing, 'job-missing');
@@ -316,7 +316,7 @@ test('checks-only-three-pr-jobs-skip-on-trusted-master-same-sha', () => {
 
 test('checks-complete-current-attempt-source-key-name-execution-id', () => {
   const f = facts(); const result = checks.evaluateChecks(f);
-  assert.strictEqual(result.allowed, true); assert.strictEqual(result.checks.length, 36);
+  assert.strictEqual(result.allowed, true); assert.strictEqual(result.checks.length, 37);
   const job = result.checks.find(item => item.name === 'Tests (windows-latest, shard 1/10)');
   assert.strictEqual(job.job_key, 'test'); assert.strictEqual(job.kind, 'native');
   assert.strictEqual(job.execution_id, f.workflows.ci.jobs.find(item => item.name === job.name).id);

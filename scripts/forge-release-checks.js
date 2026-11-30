@@ -124,20 +124,16 @@ function expandJobs(workflow) {
   return rows;
 }
 
-// Only these literal PR jobs are intentionally skipped by the trusted master CI.
-// This is not a general conditional-job policy, nor permission to skip FULL.
-function expectedJobConclusion(workflowKey, job, run, candidate, policy = POLICY) {
-  const prNames = { 'pr-critical-linux': 'PR critical (ubuntu-latest)',
-    'pr-critical-macos': 'PR critical (macos-latest)', 'pr-critical-windows': 'PR critical (windows-latest)' };
-  if (workflowKey !== 'ci' || !job || job.kind !== 'pr-only' ||
-      !Object.hasOwn(prNames, job.key) || job.name !== prNames[job.key]) return 'success';
-  try { requireCandidate(candidate); } catch { return 'success'; }
-  return policy.branch === 'master' && policy.ref === 'refs/heads/master' &&
-    policy.workflows.ci.path === '.github/workflows/ci.yml' && run && run.event === 'push' &&
-    run.head_branch === 'master' && run.head_sha === candidate.candidate_sha &&
-    sameRepository(run.repository, candidate.repository) && run.repository.fork === false &&
-    (run.head_repository === undefined || (sameRepository(run.head_repository, candidate.repository) && run.head_repository.fork === false))
-    ? 'skipped' : 'success';
+// Only a freshly authenticated, branded PR proof permits this literal skip.
+function expectedJobs(workflowKey, workflow, candidate, policy = POLICY, reuseProof = null) {
+  const full = expandJobs(workflow);
+  if (workflowKey !== 'ci' || !require('./forge-ci-reuse.js').isVerifiedProof(reuseProof, candidate, policy)) return full;
+  return [...full.filter(job => job.key !== 'test'), { key: 'test', kind: 'reused-full-placeholder',
+    name: 'Tests (${{ matrix.label }})', runner: '${{ matrix.os }}', needs: ['validation-mode'], matrix: {} }];
+}
+function expectedJobConclusion(workflowKey, job, run, candidate, policy = POLICY, reuseProof = null) {
+  return workflowKey === 'ci' && job && job.key === 'test' && job.name === 'Tests (${{ matrix.label }})' &&
+    require('./forge-ci-reuse.js').isVerifiedProof(reuseProof, candidate, policy) ? 'skipped' : 'success';
 }
 
 function assertJobMapping(source, workflow) {
@@ -172,11 +168,15 @@ function assertJobMapping(source, workflow) {
           if (match[1] === 'name') observed.name = value;
           else observed.runner = value;
         }
+      } else if (job.key === 'validation-mode' && raw === '    outputs:' && !fields.has('outputs')) {
+        fields.add('outputs');
+      } else if (job.key === 'validation-mode' && raw === '      full: ${{ steps.mode.outputs.full }}' && fields.has('outputs') && !fields.has('full-output')) {
+        fields.add('full-output');
       } else if (/^    permissions:$/.test(raw)) {
         if (fields.has('permissions')) fail('policy-yaml-unsupported', 'Permissões repetidas.');
         fields.add('permissions'); inPermissions = true; inStrategy = false; observed.permissions = {};
-      } else if (inPermissions && (match = /^      (contents|actions): (read|write)$/.exec(raw))) {
-        if (Object.hasOwn(observed.permissions, match[1]) || (match[1] === 'actions' && match[2] !== 'read')) fail('policy-yaml-unsupported', 'Permissão repetida ou não suportada.');
+      } else if (inPermissions && (match = /^      (contents|actions|pull-requests): (read|write)$/.exec(raw))) {
+        if (Object.hasOwn(observed.permissions, match[1]) || (['actions', 'pull-requests'].includes(match[1]) && match[2] !== 'read')) fail('policy-yaml-unsupported', 'Permissão repetida ou não suportada.');
         observed.permissions[match[1]] = match[2];
       } else if (/^    strategy:$/.test(raw)) {
         if (fields.has('strategy')) fail('policy-yaml-unsupported', 'Repeated strategy.');
@@ -208,10 +208,11 @@ function assertJobMapping(source, workflow) {
     }
     if (observed.permissions) {
       if (!Object.hasOwn(observed.permissions, 'contents') || !Object.hasOwn(observed.permissions, 'actions')) fail('policy-yaml-unsupported', 'Permissões de contents/actions incompletas.');
-      observed.permissions = { contents: observed.permissions.contents, actions: observed.permissions.actions };
+      observed.permissions = { contents: observed.permissions.contents, actions: observed.permissions.actions, ...(observed.permissions['pull-requests'] ? { 'pull-requests': observed.permissions['pull-requests'] } : {}) };
     }
     const expected = { name: job.name, runner: job.runner, needs: job.needs, matrix: job.matrix };
-    if (job.permissions) expected.permissions = { contents: job.permissions.contents, actions: job.permissions.actions };
+    if (job.permissions) expected.permissions = { contents: job.permissions.contents, actions: job.permissions.actions, ...(job.permissions['pull-requests'] ? { 'pull-requests': job.permissions['pull-requests'] } : {}) };
+    if (job.key === 'validation-mode' && (!fields.has('outputs') || !fields.has('full-output'))) fail('policy-job-mapping', 'Missing validation-mode output.');
     if (maxParallel !== undefined) observed.max_parallel = maxParallel;
     if (Object.hasOwn(job, 'max_parallel')) {
       if (!positiveInteger(job.max_parallel) || job.max_parallel > 64) fail('policy-job-mapping', 'Invalid max-parallel policy.');
@@ -272,7 +273,7 @@ function evaluateChecks(facts = {}, policy = POLICY) {
         (run.head_repository !== undefined && !sameRepository(run.head_repository, candidate.repository))) block('workflow-identity', key);
     if (!positiveInteger(run.run_attempt) || workflow.current_attempt !== run.run_attempt || workflow.jobs_complete !== true) block('attempt-incomplete', key);
     if (run.status !== 'completed' || run.conclusion !== 'success') block('workflow-not-success', key);
-    const expectedJobs = expandJobs(expected); const byName = new Map(expectedJobs.map(job => [job.name, job]));
+    const mappedJobs = expectedJobs(key, expected, candidate, policy, workflow.reuse_proof); const byName = new Map(mappedJobs.map(job => [job.name, job]));
     const seen = new Set();
     if (!Array.isArray(workflow.jobs)) { block('jobs-missing', key); continue; }
     for (const job of workflow.jobs) {
@@ -282,19 +283,19 @@ function evaluateChecks(facts = {}, policy = POLICY) {
       if (seen.has(job.name) || executionIds.has(job.id)) block('job-duplicate', `${key}/${job.name}`);
       seen.add(job.name); executionIds.add(job.id);
       if (!positiveInteger(job.id) || job.run_id !== run.id || job.head_sha !== candidate.candidate_sha) block('job-identity', `${key}/${job.name}`);
-      if (job.status !== 'completed' || job.conclusion !== expectedJobConclusion(key, semantic, run, candidate, policy)) block('job-not-success', `${key}/${job.name}`);
+      if (job.status !== 'completed' || job.conclusion !== expectedJobConclusion(key, semantic, run, candidate, policy, workflow.reuse_proof)) block('job-not-success', `${key}/${job.name}`);
       checks.push({ workflow: key, workflow_id: metadata.id, run_id: run.id, attempt: run.run_attempt,
         job_key: semantic.key, name: job.name, execution_id: job.id, kind: semantic.kind,
         status: job.status, conclusion: job.conclusion });
     }
-    for (const job of expectedJobs) if (!seen.has(job.name)) block('job-missing', `${key}/${job.name}`);
+    for (const job of mappedJobs) if (!seen.has(job.name)) block('job-missing', `${key}/${job.name}`);
   }
   return { allowed: reasons.length === 0, candidate_sha: candidate.candidate_sha,
     policy_sha256: policyDigest(policy), app_required: required.includes('app'), reasons, checks };
 }
 
 module.exports = { POLICY, MAX_BYTES, TIMEOUT_MS, assertPolicySources, evaluateChecks, expandJobs,
-  assertJobMapping, expectedJobConclusion, gitBytes, policyDigest, requireCandidate, resolveApplicability, resolveCandidate, sameRepository, validSha };
+  assertJobMapping, expectedJobs, expectedJobConclusion, gitBytes, policyDigest, requireCandidate, resolveApplicability, resolveCandidate, sameRepository, validSha };
 
 if (require.main === module) {
   process.stderr.write('forge-release-checks: biblioteca somente leitura; forneça fatos pelas APIs exportadas.\n');

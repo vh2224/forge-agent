@@ -110,7 +110,7 @@ function createGitHubReader(options = {}) {
     return byteLimitError({ budget, stage, request: session.requests, response_bytes: responseBytes,
       session_bytes: session.bytes, max_response_bytes: limits.responseBytes, max_session_bytes: limits.maxBytes });
   }
-  async function get(value, session, { allow404 = false } = {}) {
+  async function get(value, session, { allow404 = false, allowArray = false } = {}) {
     const url = safeUrl(value).href;
     if (url.includes(token) || url.includes(encodeURIComponent(token))) fail('unsafe-url');
     let retries = 0;
@@ -151,7 +151,7 @@ function createGitHubReader(options = {}) {
         await pause(session, delay); continue;
       }
       let data; try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch (_) { fail('response-json'); }
-      if (!data || typeof data !== 'object' || Array.isArray(data)) fail('response-schema');
+      if (!data || typeof data !== 'object' || Array.isArray(data) && !allowArray) fail('response-schema');
       const type = headers['content-type'];
       if (typeof type !== 'string' || !/^application\/(?:vnd\.github\+)?json(?:;|$)/i.test(type)) fail('response-content-type');
       if (response.statusCode === 404 && allow404) {
@@ -253,12 +253,12 @@ function runFact(run) {
     ['repository', repository(run.repository)], ['head_repository', repository(run.head_repository)],
   ]));
 }
-function validateJob(job, run, source, workflowKey, candidate, policy) {
+function validateJob(job, run, source, workflowKey, candidate, policy, reuseProof = null) {
   if (!integer(job.id) || job.run_id !== run.id || job.head_sha !== run.head_sha || typeof job.name !== 'string' ||
       !source.jobs.some(expected => expected.name === job.name)) fail('job-identity');
   state(job);
   const semantic = source.jobs.find(expected => expected.name === job.name);
-  if (job.status === 'completed' && job.conclusion !== checks.expectedJobConclusion(workflowKey, semantic, run, candidate, policy)) fail('job-not-success');
+  if (job.status === 'completed' && job.conclusion !== checks.expectedJobConclusion(workflowKey, semantic, run, candidate, policy, reuseProof)) fail('job-not-success');
   if ((job.run_attempt !== undefined && job.run_attempt !== run.run_attempt) ||
       (job.workflow_id !== undefined && job.workflow_id !== run.workflow_id) ||
       (job.started_at !== undefined && job.started_at !== null && !timestamp(job.started_at)) ||
@@ -306,20 +306,28 @@ async function collectChecks(options = {}) {
       const current = (await reader.get(`${base}/actions/runs/${run.id}`, session)).data;
       validateRun(current, metadata, candidate); if (runSignature(current) !== runSignature(run)) fail('snapshot-changed');
       const jobs = await listPages(reader, `${base}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs', session, false, authenticatedRepository);
+      let reuseProof = null;
+      if (key === 'ci' && jobs.rows.some(job => job.name === 'Tests (${{ matrix.label }})')) {
+        const reuse = await require('./forge-ci-reuse.js').verifyReuse({ reader, session, repository: authenticatedRepository,
+          candidate_sha: candidate.candidate_sha, policy, gitOptions: options.gitOptions });
+        if (!reuse.reusable) fail('pr-reuse-unverified');
+        reuseProof = reuse.proof;
+      }
+      const mappedSource = { ...sources.workflows[key], jobs: checks.expectedJobs(key, policy.workflows[key], candidate, policy, reuseProof) };
       const names = new Set();
       for (const job of jobs.rows) {
-        validateJob(job, run, sources.workflows[key], key, candidate, policy);
+        validateJob(job, run, mappedSource, key, candidate, policy, reuseProof);
         if (names.has(job.name) || jobIds.has(job.id)) fail('job-duplicate');
         names.add(job.name); jobIds.add(job.id);
       }
-      if (run.status === 'completed' && jobs.rows.length !== sources.workflows[key].jobs.length) fail('current-attempt-coverage-incomplete');
-      workflows[key] = { metadata: { id: metadata.id, path: metadata.path, state: metadata.state }, run,
+      if (run.status === 'completed' && jobs.rows.length !== mappedSource.jobs.length) fail('current-attempt-coverage-incomplete');
+      workflows[key] = { reuse_proof: reuseProof, metadata: { id: metadata.id, path: metadata.path, state: metadata.state }, run,
         current_attempt: run.run_attempt, jobs_complete: true,
         jobs: jobs.rows.map(job => ({ id: job.id, run_id: job.run_id, head_sha: job.head_sha,
           name: job.name, status: job.status, conclusion: job.conclusion })),
         collection: { runs: listed.evidence, jobs: jobs.evidence },
         semantic_jobs: jobs.rows.map(job => ({ id: job.id, name: job.name,
-          key: sources.workflows[key].jobs.find(expectedJob => expectedJob.name === job.name).key })) };
+          key: mappedSource.jobs.find(expectedJob => expectedJob.name === job.name).key })) };
     }
     // Re-read every selected run and every full index after all jobs, not merely
     // before the next workflow. Another workflow's latency cannot hide a rerun.
@@ -338,7 +346,7 @@ async function collectChecks(options = {}) {
     const facts = { candidate, sources, applicability, workflows }; const evaluation = checks.evaluateChecks(facts, policy);
     const terminal = Object.entries(workflows).some(([key, workflow]) => (workflow.run.status === 'completed' && workflow.run.conclusion !== 'success') ||
       workflow.jobs.some(job => job.status === 'completed' && job.conclusion !== checks.expectedJobConclusion(key,
-        sources.workflows[key].jobs.find(expected => expected.name === job.name), workflow.run, candidate, policy)));
+        checks.expectedJobs(key, policy.workflows[key], candidate, policy, workflow.reuse_proof).find(expected => expected.name === job.name), workflow.run, candidate, policy, workflow.reuse_proof)));
     const pending = required.some(key => !workflows[key] || workflows[key].run.status !== 'completed' ||
       workflows[key].jobs.some(job => job.status !== 'completed'));
     return { allowed: evaluation.allowed, retryable: !evaluation.allowed && pending && !terminal,
