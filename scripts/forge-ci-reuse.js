@@ -38,7 +38,9 @@ async function verifyReuse({ reader, session, repository, candidate_sha, policy 
     const associated = associatedResponse.data;
     if (!Array.isArray(associated) || associated.length !== 1 || associatedResponse.headers.link || !positive(associated[0].number)) fail('reuse-pr-association');
     const number = associated[0].number;
-    const pr = await get(base + '/pulls/' + number);
+    // API 2026-03-10 removed merge_commit_sha. Keep both identity reads on the supported PR schema.
+    const getPr = async () => (await reader.get(base + '/pulls/' + number, session, { apiVersion: '2022-11-28' })).data;
+    const pr = await getPr();
     const prIdentity = value => JSON.stringify([value.number, value.state, value.merged, value.merge_commit_sha,
       value.head && [value.head.sha, value.head.ref, value.head.repo && value.head.repo.id, value.head.repo && value.head.repo.full_name, value.head.repo && value.head.repo.fork],
       value.base && [value.base.ref, value.base.repo && value.base.repo.id, value.base.repo && value.base.repo.full_name, value.base.repo && value.base.repo.fork]]);
@@ -94,7 +96,7 @@ async function verifyReuse({ reader, session, repository, candidate_sha, policy 
     const after = await get(base + '/actions/runs/' + run.id), latest = await get(endpoint);
     if (signature(after) !== signature(run) || !Array.isArray(latest.workflow_runs) || latest.total_count !== list.total_count ||
         JSON.stringify(latest.workflow_runs.map(signature).sort()) !== JSON.stringify(runs.map(signature).sort()) ||
-        prIdentity(await get(base + '/pulls/' + number)) !== prIdentity(pr)) fail('reuse-snapshot-changed');
+        prIdentity(await getPr()) !== prIdentity(pr)) fail('reuse-snapshot-changed');
     const proof = Object.freeze({ candidate_sha, pr: number, head_sha: pr.head.sha, tree: merge.tree.sha,
       workflow_id: metadata.id, run_id: run.id, attempt: run.run_attempt, full_jobs: expected.length });
     proofs.set(proof, { sha: candidate_sha, repository: JSON.stringify([repository.id, repository.full_name]), policy: sha(JSON.stringify(policy)) });

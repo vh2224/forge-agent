@@ -43,6 +43,14 @@ const { evaluateDispatchGuard } = require('./forge-dispatch-guard.js');
 const modelPolicy = require('./forge-model-policy.js');
 const { digest } = require('./forge-code-roots');
 
+// Bind relative resolver inputs once to the declared owner, never to a later caller's CWD.
+function absoluteResolutionOptions(options) {
+  const cwd = path.resolve(options.cwd || process.cwd());
+  return { ...options, cwd,
+    planPath: options.planPath ? path.resolve(cwd, options.planPath) : options.planPath,
+    roadmapPath: options.roadmapPath ? path.resolve(cwd, options.roadmapPath) : options.roadmapPath };
+}
+
 // Observations, not authority. A recovery host must authenticate an independently
 // retained historical observation before comparing these bytes with the present.
 function resolutionInputs(options, identity = options) {
@@ -57,7 +65,7 @@ function resolutionInputs(options, identity = options) {
     for (const file of [...layer.jsoncCandidates, ...layer.mdFiles, ...layer.legacyMdFiles, layer.legacyJsoncPath].filter(Boolean)) files.add(path.resolve(file));
   }
   for (const file of [options.planPath, options.roadmapPath, identity.planPath, identity.roadmapPath,
-    defaultRoadmapPath(identity.milestoneId, cwd)].filter(Boolean)) files.add(path.resolve(file));
+    defaultRoadmapPath(identity.milestoneId, cwd)].filter(Boolean)) files.add(path.resolve(cwd, file));
   return [...files].sort().map(file => {
     try {
       const stat = fs.lstatSync(file);
@@ -67,12 +75,14 @@ function resolutionInputs(options, identity = options) {
   });
 }
 function resolutionContext(options) {
+  options = absoluteResolutionOptions(options);
   return { unit_type: options.unitType || null, milestone_id: options.milestoneId || null,
     unit_id: options.unitId || null, owner: path.resolve(options.cwd || process.cwd()),
     plan: options.planPath ? path.resolve(options.planPath) : null,
     roadmap: options.roadmapPath ? path.resolve(options.roadmapPath) : defaultRoadmapPath(options.milestoneId, options.cwd || process.cwd()) };
 }
 function resolutionOptions(options) {
+  options = absoluteResolutionOptions(options);
   // Persist only inputs consumed by this resolver. Platform is deliberately
   // irrelevant to routing; unknown caller fields may contain private data.
   const keys = ['unitType', 'cwd', 'planPath', 'roadmapPath', 'milestoneId', 'unitId', 'domain', 'effortMap',
@@ -425,7 +435,7 @@ function composeRuntimePosture(runtime, unitType, delivery = {}) {
 }
 
 function resolveDispatch(opts, environment) {
-  const o = opts || {};
+  const o = absoluteResolutionOptions(opts || {});
   const unitType = text(o.unitType);
   const cwd = o.cwd || process.cwd();
   const plan = unitType === 'execute-task' ? readPlanFrontmatter(o.planPath) : readPlanFrontmatter(null);
