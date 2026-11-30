@@ -270,7 +270,44 @@ function planReviewShards(entries, opts) {
   }
   // A shard can end up empty when files < count is impossible by construction,
   // but stay defensive: never hand the caller a dispatch with no files.
-  return shards.filter((shard) => shard.files.length > 0).map(boundedShard);
+  const balanced = shards.filter((shard) => shard.files.length > 0).map(boundedShard);
+  // #537: balancing an over-capacity diff spreads the overflow over every bin,
+  // so each shard crosses the challenger bound and nothing is dispatchable, even
+  // when most files fit. Only a combined oversized bin triggers the capacity
+  // packing; a single oversized file keeps the #485 shape above.
+  if (!balanced.some((shard) => shard.oversized && shard.files.length > 1)) return balanced;
+  // The overflow shard counts toward the cap, so when anything overflows the
+  // dispatchable bins get one slot less and the total never exceeds maxShards.
+  const packed = packWithinBound(list, maxShards);
+  const fits = packed.every((shard) => shard.lines <= REVIEW_DIFF_MAX_LINES);
+  return (fits ? packed : packWithinBound(list, Math.max(1, maxShards - 1))).map(boundedShard);
+}
+
+// Fill up to maxShards bins without crossing REVIEW_DIFF_MAX_LINES. Files go in
+// ascending size so the most files get reviewed; each lands in the lightest bin
+// that still fits, and a new bin opens only when none does. Whatever does not
+// fit (including any single file above the bound) is returned as one explicit
+// non-dispatchable shard, so coverage is reported, never silently dropped.
+function packWithinBound(list, maxShards) {
+  const bins = [], overflow = [];
+  const ordered = list.slice().sort((a, b) => a.lines - b.lines || a.file.localeCompare(b.file));
+  for (const entry of ordered) {
+    let target = null;
+    for (const bin of bins) {
+      if (bin.lines + entry.lines > REVIEW_DIFF_MAX_LINES) continue;
+      if (!target || bin.lines < target.lines) target = bin;
+    }
+    if (!target && entry.lines <= REVIEW_DIFF_MAX_LINES && bins.length < maxShards) {
+      target = { files: [], lines: 0 };
+      bins.push(target);
+    }
+    if (target) { target.files.push(entry.file); target.lines += entry.lines; }
+    else overflow.push(entry);
+  }
+  if (overflow.length) {
+    bins.push({ files: overflow.map((entry) => entry.file), lines: overflow.reduce((sum, entry) => sum + entry.lines, 0) });
+  }
+  return bins;
 }
 
 function decideReview(input) {

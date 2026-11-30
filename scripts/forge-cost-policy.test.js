@@ -259,11 +259,36 @@ test('oversized whole-file and combined shards retain coverage but are explicitl
   assert.strictEqual(single.oversized, true); assert.strictEqual(single.dispatchable, false);
   assert.strictEqual(single.max_diff_lines, 4000); assert.strictEqual(single.line_count_kind, 'estimate');
   const combined = planReviewShards(many(30, 1000));
-  assert(combined.length <= 6 && combined.every(row => row.files.length > 1 && row.oversized && !row.dispatchable));
+  const dispatchable = combined.filter(row => row.dispatchable);
+  assert.strictEqual(combined.length, 6, 'the overflow shard counts toward the cap');
+  assert.strictEqual(dispatchable.length, 5, '#537: capacity is used up to the cap');
+  assert(dispatchable.every(row => row.lines <= 4000 && !row.oversized));
+  const overflow = combined.filter(row => !row.dispatchable);
+  assert.strictEqual(overflow.length, 1); assert(overflow[0].oversized && overflow[0].files.length === 10);
   assert.strictEqual(new Set(combined.flatMap(row => row.files)).size, 30);
   assert.strictEqual(combined.flatMap(row => row.files).length, 30);
   const binary = planReviewShards([{ file: 'a.png', binary: true }])[0];
   assert.strictEqual(binary.dispatchable, true); assert.strictEqual(binary.line_count_kind, 'estimate');
+});
+
+test('#537: an over-capacity diff keeps small files dispatchable and blocks only the overflow', () => {
+  const entries = [];
+  for (let i = 0; i < 17; i++) entries.push(file(`fixtures/f${String(i).padStart(2, '0')}.json`, 3900));
+  for (let i = 0; i < 35; i++) entries.push(file(`src/m${String(i).padStart(2, '0')}.ts`, 180));
+  const shards = planReviewShards(entries);
+  const ok = shards.filter(row => row.dispatchable);
+  assert(ok.length >= 1 && ok.length <= 6, `dispatchable ${ok.length}`);
+  assert(ok.every(row => row.lines <= 4000));
+  const covered = new Set(ok.flatMap(row => row.files));
+  for (let i = 0; i < 35; i++) assert(covered.has(`src/m${String(i).padStart(2, '0')}.ts`), 'every small source file is reviewable');
+  const blocked = shards.filter(row => !row.dispatchable);
+  assert.strictEqual(blocked.length, 1, 'overflow is one explicit blocked shard');
+  const all = shards.flatMap(row => row.files);
+  assert.strictEqual(all.length, 52); assert.strictEqual(new Set(all).size, 52);
+  assert.deepStrictEqual(planReviewShards(entries), shards, 'deterministic for resumed reviews');
+  const mixed = planReviewShards([file('data/huge.json', 9000), ...many(30, 1000)]);
+  assert(mixed.filter(row => !row.dispatchable).flatMap(row => row.files).includes('data/huge.json'));
+  assert.strictEqual(mixed.flatMap(row => row.files).length, 31);
 });
 
 test('review procedure applies engine-specific size eligibility and preserves original coverage', () => {
