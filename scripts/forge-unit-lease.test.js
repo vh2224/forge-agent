@@ -165,6 +165,70 @@ function testUnicodePathsHaveOneLogicalLeaseFile() {
   });
 }
 
+function testWindowsPublicationContention() {
+  const Module = require('module'), mutex = require('./forge-lock.js');
+  const filename = require.resolve('./forge-unit-lease.js');
+  const source = fs.readFileSync(filename, 'utf8').replace(/^#![^\n]*\n/, '');
+  function load(platform) {
+    const copy = new Module(filename + '#publication-' + platform, module);
+    copy.filename = filename; copy.paths = Module._nodeModulePaths(path.dirname(filename));
+    copy._compile('const process = Object.create(global.process); Object.defineProperty(process,"platform",{value:' + JSON.stringify(platform) + '});\n' + source, filename);
+    return copy.exports;
+  }
+  for (const scenario of ['EPERM-once', 'EACCES-once', 'EBUSY-twice', 'exhausted', 'non-Windows', 'other-io', 'lookalike', 'guard-lost', 'cleanup-failed', 'acquire', 'protected']) sandbox(cwd => {
+    const api = load(scenario === 'non-Windows' ? 'linux' : 'win32'), unit = 'execute-task/publication';
+    const held = scenario === 'acquire' ? null : api.acquire(cwd, unit, fixtureOptions(1, 'codex', { ownerToken: 'private-owner' }));
+    const file = api.leaseFile(cwd, unit), before = held ? fs.readFileSync(file) : null;
+    fs.mkdirSync(api.leasesDir(cwd), { recursive: true });
+    const foreign = path.join(api.leasesDir(cwd), 'foreign.tmp'); fs.writeFileSync(foreign, 'foreign');
+    const native = { rename: fs.renameSync, unlink: fs.unlinkSync, owned: mutex.assertOwned, wait: Atomics.wait };
+    const injected = Object.assign(new Error('PRIVATE-IO-SECRET'), { code: scenario === 'lookalike' ? 'lease-publish-contended' : scenario === 'other-io' ? 'EIO' : scenario.startsWith('EACCES') ? 'EACCES' : scenario.startsWith('EBUSY') ? 'EBUSY' : 'EPERM' });
+    let renames = 0, owned = 0, waited = false, temporary; const waits = [], renameChecks = [];
+    let output;
+    try {
+      mutex.assertOwned = function (handle) { owned++; return !(scenario === 'guard-lost' && waited) && native.owned(handle); };
+      Atomics.wait = function (array, index, expected, ms) { assert(array instanceof Int32Array); assert.equal(index, 0); assert.equal(expected, 0); waits.push(ms); waited = true; return 'timed-out'; };
+      fs.renameSync = function (from, to) {
+        if (to !== file) return native.rename.apply(this, arguments);
+        assert(!temporary || from === temporary, 'retry uses the same temporary'); temporary = from; renames++; renameChecks.push(owned);
+        const failures = scenario.endsWith('-once') ? 1 : scenario === 'EBUSY-twice' ? 2 : Infinity;
+        if (renames <= failures) throw injected;
+        return native.rename.apply(this, arguments);
+      };
+      fs.unlinkSync = function (target) { if (scenario === 'cleanup-failed' && target === temporary) throw Object.assign(new Error('PRIVATE-CLEANUP'), { code: 'EPERM' }); return native.unlink.apply(this, arguments); };
+      const operation = () => scenario === 'acquire'
+        ? api.acquire(cwd, unit, fixtureOptions(50, 'codex', { ownerToken: 'private-owner' }))
+        : scenario === 'protected' ? api.openProtectedWindow(cwd, unit, 'private-owner', held.generation, { now: () => 50, durationMs: 1000 })
+        : api.heartbeat(cwd, unit, 'private-owner', held.generation, fixtureOptions(50, 'codex'));
+      if (['non-Windows', 'other-io', 'lookalike'].includes(scenario)) assert.throws(operation, error => error === injected);
+      else if (scenario === 'guard-lost') assert.throws(operation, error => error.code === 'GUARD_LOST');
+      else output = operation();
+    } finally {
+      fs.renameSync = native.rename; fs.unlinkSync = native.unlink; mutex.assertOwned = native.owned; Atomics.wait = native.wait;
+    }
+    assert.equal(fs.readFileSync(foreign, 'utf8'), 'foreign', 'cleanup preserves unrelated temporary');
+    const success = ['EPERM-once', 'EACCES-once', 'EBUSY-twice'].includes(scenario);
+    assert.deepEqual(waits, scenario.endsWith('-once') ? [50] : scenario === 'guard-lost' ? [50] : ['non-Windows', 'other-io', 'lookalike'].includes(scenario) ? [] : [50, 100]);
+    assert.equal(renames, scenario.endsWith('-once') ? 2 : scenario === 'guard-lost' || ['non-Windows', 'other-io', 'lookalike'].includes(scenario) ? 1 : 3);
+    assert(renameChecks.every((count, index) => count >= index + 2), 'live guard checked before each rename, including after waits');
+    if (success) {
+      assert.equal(output.reason, 'renewed'); assert.equal(output.generation, held.generation);
+      const current = disk(cwd, unit); assert.equal(current.owner_token, 'private-owner'); assert.equal(current.generation, held.generation);
+      assert.equal(current.acquired_at, 1); assert.equal(current.heartbeat_at, 50); assert.equal(current.expires_at, 150); assert.equal(current.grace_ms, 25);
+    } else {
+      if (output) { assert.deepEqual(output, { ok: false, reason: 'lease-publish-contended' }); assertNoSecret(output); assert(!JSON.stringify(output).includes('PRIVATE')); }
+      if (before) assert(fs.readFileSync(file).equals(before), 'refused renewal retains the exact canonical bytes and expiry');
+      else assert(!fs.existsSync(file), 'failed acquire publishes no lease');
+    }
+    assert.equal(fs.existsSync(temporary), scenario === 'cleanup-failed', 'own temporary cleaned unless cleanup itself refuses');
+    const probe = mutex.acquireProcessSync(cwd, api.mutexName(unit), { retries: 1 }); assert(probe.release().ok, 'publication always releases its mutex');
+    if (held) assert.equal(api.heartbeat(cwd, unit, 'private-owner', held.generation, fixtureOptions(60, 'codex')).reason, 'renewed', 'a later heartbeat can retry normally');
+    else assert.equal(api.acquire(cwd, unit, fixtureOptions(60, 'codex', { ownerToken: 'private-owner' })).reason, 'acquired');
+    const renewed = api.observe(cwd, unit, { now: () => 60 }); assert.equal(renewed.reason, 'lease-active');
+    assert.equal(api.acquire(cwd, unit, fixtureOptions(60, 'codex', { ownerToken: 'private-owner' })).reason, 'already-acquired');
+  });
+}
+
 function testFailpointsLeaveAtMostOneCanonicalRecord() {
   sandbox(cwd => {
     const unit = 'execute-task/failpoints';
@@ -438,6 +502,7 @@ async function main() {
   await test('grace boundary and recovery are clock controlled', testGraceBoundaryAndRecoveryAreClockControlled);
   await test('heartbeat does not survive a recovered generation', testHeartbeatWinsOnlyWhileItStillOwnsGeneration);
   await test('Unicode unit keys map to one cross-platform lease path', testUnicodePathsHaveOneLogicalLeaseFile);
+  await test('Windows publication contention is bounded, private and ownership fenced', testWindowsPublicationContention);
   await test('failpoints preserve a single canonical record', testFailpointsLeaveAtMostOneCanonicalRecord);
   await test('invalid and interrupted records are recoverable', testInvalidOrInterruptedRecordRecoversWithoutPromotingTemp);
   await test('Claude and Codex directions obey the same lease rule', testRuntimeDirectionsAreSymmetric);
