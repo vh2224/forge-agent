@@ -819,5 +819,130 @@ test('delivery summary counts statuses, names up to three pending IDs and keeps 
   process.stdout.write('PASS delivery summary content: status counts, at most three pending IDs, six separate facts and the independence sentence, escaped\n');
 });
 
+test('issue 533: sidecar empty_function_body advisory republishes a provable delivery, fail closed', () => {
+  // Issue 533: a published sidecar delivery whose only unproven criterion is an
+  // empty_function_body false positive gets the narrow #284 disposition.
+  const assert = require('assert'), fs = require('fs'), path = require('path'), crypto = require('crypto');
+  const roots = require('./forge-code-roots'), delivery = require('./forge-delivery'), advisory = require('./forge-sidecar-artifact-advisory');
+  const lab = require('./forge-code-roots.test');
+  const hash = b => crypto.createHash('sha256').update(b).digest('hex');
+  const M = 'M001', S = 'S01', T = 'T01', unit = { type: 'task', id: T, slice: S, milestone: M };
+  const base = `.gsd/milestones/${M}/slices/${S}/tasks/${T}`;
+  const LINE = ' ✓ test/lib.test.js (3 tests) 12ms';
+
+  function fixture(label, { flags, extraUnproven = false, line = LINE, testSource } = {}) {
+    const l = lab.laboratory('i533-' + label), owner = path.join(l.dir, 'owner'); fs.mkdirSync(owner);
+    const code = lab.checkout(path.join(l.dir, 'code', 'same'));
+    const contract = roots.validateContract({ schema_version: 2, owner, primary_root_id: 'alpha', code_roots: [{ id: 'alpha', path: code }] });
+    fs.mkdirSync(path.join(code, 'src')); fs.mkdirSync(path.join(code, 'test'));
+    fs.writeFileSync(path.join(code, 'src', 'prelude.js'), "module.exports = String.raw`\nfunction clearTimeout() {}\nfunction setTimeout() { return 0; }\n`;\n");
+    fs.writeFileSync(path.join(code, 'src', 'oracle.js'), "const PRELUDE = require('./prelude.js');\nmodule.exports = () => PRELUDE.length;\n");
+    fs.writeFileSync(path.join(code, 'test', 'lib.test.js'), testSource || "const run = require('../src/oracle.js');\nrequire('assert').ok(run() > 0);\n");
+    const root = contract.code_roots[0];
+    const planText = `---\nid: ${T}\ntier: standard\neffort: medium\ndepends: []\nroots_schema: 2\nprimary_root_id: alpha\ncode_roots:\n  - id: alpha\n    path: '${root.path.replace(/\\/g, '/')}'\n    vcs: ${root.vcs}\n`
+      + `writes:\n  - 'alpha::src/prelude.js'\n  - 'alpha::src/oracle.js'\n  - 'alpha::test/lib.test.js'\nexpected_output:\n  - 'alpha::src/prelude.js'\n`
+      + `must_haves:\n  truths:\n    - 'The oracle evaluates the prelude.'\n  artifacts:\n    - path: 'alpha::src/prelude.js'\n      provides: 'Prelude source'\n      min_lines: 1\n`
+      + (extraUnproven ? `    - path: 'alpha::src/oracle.js'\n      provides: 'Oracle'\n      min_lines: 1\n` : '')
+      + `  key_links: []\n---\n## Description\nPrelude.\n## Steps\n1. Apply.\n## Must-Haves\nAll.\n## Standards\nExisting.\n## Files to Change\nsrc.\n`;
+    const dir = path.join(owner, ...base.split('/')); fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${T}-PLAN.md`), planText);
+    const fingerprint = delivery.sha256(planText), common = { schema_version: 1, unit, plan_fingerprint: fingerprint, root_id: 'alpha',
+      root_identity_sha256: root.identity_sha256, execution_contract_sha256: roots.digest(contract), code_dir: root.path, revision: 'r1',
+      workspace: { dirty: false }, environment: 'fixture', captured_at: new Date().toISOString() };
+    const verificationRef = `${base}/${T}-VERIFICATION-alpha-ENVELOPE.json`, artifactRef = `${base}/${T}-ARTIFACT-alpha-ENVELOPE.json`;
+    fs.writeFileSync(path.join(owner, ...verificationRef.split('/')), JSON.stringify({ ...common, kind: 'verification',
+      result: { passed: true, checks: [{ command: 'npm test', exitCode: 0, stdout: `\n RUN\n${line}\n Test Files  1 passed (1)\n` }] } }));
+    const flag = flags || [{ level: 'substantive', regex_name: 'empty_function_body', line_number: 2, matched_text: 'function clearTimeout() {}', path: 'src/prelude.js' }];
+    const rows = [{ path: 'alpha::src/prelude.js', exists: true, substantive: false, wired: true, flags: flag }];
+    if (extraUnproven) rows.push({ path: 'alpha::src/oracle.js', exists: true, substantive: false, wired: true, flags: [{ level: 'substantive', reason: 'below_min_lines' }] });
+    fs.writeFileSync(path.join(owner, ...artifactRef.split('/')), JSON.stringify({ ...common, kind: 'artifact', result: { rows } }));
+    const input = { schema_version: 2, unit, plan: `${base}/${T}-PLAN.md`, plan_fingerprint: fingerprint, execution_contract: contract,
+      bindings: [{ criterion: { kind: 'truth', index: 0 }, coverage: 'behavioral', source: { kind: 'verification', check_index: 0, path: verificationRef } },
+        ...rows.map((_, index) => ({ criterion: { kind: 'artifact', index }, coverage: 'structural', source: { kind: 'artifact', row_index: index, property: 'substantive', path: artifactRef } }))],
+      expected_children: [] };
+    const output = delivery.buildDelivery(input, { ownerRoot: owner, codeDir: root.path });
+    fs.writeFileSync(path.join(dir, `${T}-DELIVERY-INPUT.json`), `${JSON.stringify(input, null, 2)}\n`);
+    fs.writeFileSync(path.join(dir, `${T}-DELIVERY.json`), `${JSON.stringify(output, null, 2)}\n`);
+    fs.writeFileSync(path.join(dir, `${T}-SUMMARY.md`), `---\nstatus: done\n---\n\n# ${T} Summary\n\nDone.\n\n`
+      + delivery.renderDeliveryMarkdown(output, { detailReference: `./${T}-DELIVERY.json`, summary: false }));
+    const live = { cwd: owner, milestone: M, slice: S, task: T, assertAuthority() {}, attestStoppedWriter: () => true, readPendingQuestions: () => [] };
+    return { ...l, owner, code, dir, output, live, file: name => path.join(dir, `${T}-${name}`) };
+  }
+  const review = (challenge, patch = {}) => ({ reference: 'review:fixture-533', reviewer: 'reviewer', producer: 'worker', pending_questions: [],
+    input_sha256: challenge.input_sha256, delivery_sha256: challenge.delivery_sha256, summary_sha256: challenge.summary_sha256,
+    criteria: challenge.criteria.map(c => ({ criterion_id: c.criterion_id, artifact_sha256: c.artifact_sha256, flags_sha256: c.flags_sha256,
+      rationale: 'Inert timer inside the String.raw prelude source required by the security checklist.',
+      evidence: [{ check_index: 0, stdout_line: LINE, test_path: 'alpha::test/lib.test.js' }] })), ...patch });
+  const snapshot = f => ['DELIVERY-INPUT.json', 'DELIVERY.json', 'SUMMARY.md'].map(n => hash(fs.readFileSync(f.file(n))));
+
+  function main() {
+    let f = fixture('main');
+    try {
+      assert.equal(f.output.criteria.find(c => c.origin === 'artifact').status, 'não verificado');
+      const before = snapshot(f);
+      for (const missing of ['assertAuthority', 'attestStoppedWriter', 'readPendingQuestions'])
+        assert.throws(() => advisory.inspect({ ...f.live, [missing]: undefined }), /live-authority-required/);
+      assert.throws(() => advisory.inspect({ ...f.live, attestStoppedWriter: () => 'true' }), /writer-not-stopped/);
+      assert.throws(() => advisory.inspect({ ...f.live, readPendingQuestions: () => [{ id: 'q' }] }), /pending-questions/);
+      const challenge = advisory.inspect(f.live);
+      assert.equal(challenge.criteria.length, 1); assert.deepEqual(challenge.criteria[0].checks, [{ check_index: 0, command: 'npm test' }]);
+      assert.throws(() => advisory.apply(f.live), /independent-review-required/);
+      const refuse = (patch, pattern) => assert.throws(() => advisory.apply({ ...f.live, attestReview: c => patch(review(c)) }), pattern);
+      refuse(r => ({ ...r, reviewer: 'worker' }), /independent-review-required/);
+      refuse(r => ({ ...r, pending_questions: ['open'] }), /independent-review-required/);
+      refuse(r => ({ ...r, delivery_sha256: '0'.repeat(64) }), /independent-review-required/);
+      refuse(r => { r.criteria[0].flags_sha256 = 'x'; return r; }, /review-binding/);
+      refuse(r => { r.criteria[0].evidence[0].stdout_line = ' ✓ test/lib.test.js invented'; return r; }, /evidence-unobserved/);
+      refuse(r => { r.criteria[0].evidence[0].stdout_line = ' Test Files  1 passed (1)'; return r; }, /test-unnamed/);
+      refuse(r => { r.criteria[0].evidence[0].check_index = 1; return r; }, /evidence-unobserved/);
+      refuse(r => { r.criteria[0].evidence[0].test_path = 'alpha::src/oracle.js'; return r; }, /test-unnamed/);
+      assert.deepEqual(snapshot(f), before, 'refusals never write');
+      console.log('PASS sidecar advisory requires live authority, independent bound review and observed named sealed lines');
+      const applied = advisory.apply({ ...f.live, attestReview: c => review(c) });
+      assert.equal(applied.status, 'applied');
+      const input = JSON.parse(fs.readFileSync(f.file('DELIVERY-INPUT.json'))), stored = JSON.parse(fs.readFileSync(f.file('DELIVERY.json')));
+      assert(stored.criteria.every(c => c.status === 'verificado' && !c.pending.length));
+      const rebuilt = delivery.buildDelivery(input, { ownerRoot: f.owner, codeDir: f.code });
+      assert.equal(rebuilt.delivery_fingerprint, stored.delivery_fingerprint, 'the completion gate rebuild matches');
+      const bindings = input.bindings.filter(b => b.criterion?.kind === 'artifact');
+      assert.deepEqual(bindings.map(b => [b.coverage, b.source.kind, b.source.property || b.source.check_index]), [['structural', 'artifact', 'exists'], ['behavioral', 'verification', 0]]);
+      assert(bindings.every(b => b.advisory_disposition.flags[0].regex_name === 'empty_function_body' && b.advisory_disposition.review_reference === 'review:fixture-533'));
+      assert.equal(input.artifact_advisory.original_delivery_sha256, before[1]);
+      const artifact = JSON.parse(fs.readFileSync(path.join(f.owner, ...`${base}/${T}-ARTIFACT-alpha-ENVELOPE.json`.split('/'))));
+      assert.equal(artifact.result.rows[0].substantive, false, 'original flags and capture stay unchanged');
+      assert(fs.readFileSync(f.file('SUMMARY.md'), 'utf8').startsWith(`---\nstatus: done\n---\n\n# ${T} Summary\n\nDone.\n\n`));
+      assert(fs.readFileSync(f.file('SUMMARY.md'), 'utf8').endsWith(delivery.renderDeliveryMarkdown(stored, { detailReference: `./${T}-DELIVERY.json`, summary: false })));
+      assert.equal(advisory.apply({ ...f.live, attestReview: () => { throw new Error('no second review'); } }).status, 'already-applied');
+      assert.throws(() => advisory.inspect(f.live), /already-applied/);
+      console.log('PASS applied disposition republishes a delivery the completion gate rebuilds as verified, retaining the original flags');
+    } finally { f.cleanup(); }
+    f = fixture('resume');
+    try {
+      const original = fs.readFileSync(f.file('DELIVERY.json'));
+      advisory.apply({ ...f.live, attestReview: c => review(c) });
+      const summary = fs.readFileSync(f.file('SUMMARY.md')), final = fs.readFileSync(f.file('DELIVERY.json'));
+      fs.writeFileSync(f.file('DELIVERY.json'), original);
+      const resumed = advisory.apply({ ...f.live, attestReview: () => { throw new Error('no review on resume'); } });
+      assert.equal(resumed.resumed, true); assert(fs.readFileSync(f.file('DELIVERY.json')).equals(final)); assert(fs.readFileSync(f.file('SUMMARY.md')).equals(summary));
+      fs.writeFileSync(f.file('DELIVERY.json'), '{"forged":true}\n');
+      assert.throws(() => advisory.apply({ ...f.live, attestReview: () => null }), /resume-drift|json-invalid|delivery/);
+      console.log('PASS interrupted publication resumes only from the original or final projection');
+    } finally { f.cleanup(); }
+    for (const [label, options, pattern] of [
+      ['other-flag', { flags: [{ level: 'substantive', regex_name: 'todo_comment', line_number: 2 }] }, /ineligible/],
+      ['reason-flag', { flags: [{ level: 'substantive', regex_name: 'empty_function_body', line_number: 2, reason: 'x' }] }, /ineligible/],
+      ['other-unproven', { extraUnproven: true }, /ineligible/],
+      ['stale-line', { flags: [{ level: 'substantive', regex_name: 'empty_function_body', line_number: 1, matched_text: 'function clearTimeout() {}' }] }, /source-changed/],
+    ]) {
+      f = fixture(label, options);
+      try { assert.throws(() => advisory.inspect(f.live), pattern, label); } finally { f.cleanup(); }
+    }
+    f = fixture('unrelated-test', { testSource: "require('assert').ok(true);\n" });
+    try { assert.throws(() => advisory.apply({ ...f.live, attestReview: c => review(c) }), /test-unrelated/); } finally { f.cleanup(); }
+    console.log('PASS closed regex list, other unproven criteria, stale lines and unrelated tests refuse');
+  }
+    main();
+});
+
 for (const root of roots) { try { fs.rmSync(root, { recursive: true, force: true }); } catch (_) {} }
 process.stdout.write(`\n${passed} passed, ${skipped} skipped\n`);

@@ -527,3 +527,53 @@ Regras (recusas nomeadas `verification-successor-*`):
 O receipt falho, o resultado e `returned.json` ficam intactos; o novo registro
 `executed` mora no receipt do sucessor e guarda `verification_successor.scratch_reconciliation`.
 O selo de verificação não muda.
+
+### Falso positivo `empty_function_body` em entrega de sidecar (#533)
+
+Quando a execute-task de milestone foi publicada pelo sidecar (inclusive reentrada
+vinculada com `linked_begin_key` e execução terminada por
+`forge-sidecar-verification-successor`), mas o `complete` do adaptador recusa com
+`execution-delivery-required` / `delivery-criteria-unproven` só porque a propriedade
+`substantive` de um artefato falhou pela heurística `empty_function_body`, use a
+mesma disposição restrita da #284 sobre a entrega já publicada, sem nova inferência:
+
+```js
+const advisory = require(FORGE_SCRIPTS_DIR + '/forge-sidecar-artifact-advisory.js');
+const live = { cwd: owner, milestone, slice, task, assertAuthority, attestStoppedWriter, readPendingQuestions };
+const challenge = advisory.inspect(live);              // somente leitura
+const applied = advisory.apply({ ...live, attestReview }); // republica a entrega
+// depois: o `complete` do adaptador no MESMO begin_key, sem novo begin.
+```
+
+- Elegível só se **todo** critério não verificado for artefato da própria task, com um
+  único binding `artifact`/`substantive` estrutural, evidência negativa única
+  `artifact_substantive_failed` (sem outra limitação), linha `exists: true` e flags
+  `substantive` todas com `regex_name` na lista fechada (`empty_function_body`), sem
+  `reason` e com `line_number` cuja linha atual ainda contém `matched_text`. Flags
+  `wired` podem coexistir; qualquer outro critério não provado recusa
+  (`sidecar-artifact-advisory-other-criteria-unproven` / `-ineligible`).
+- A entrega, a entrada e a seção do SUMMARY precisam reconstruir byte a byte a
+  projeção publicada (`-delivery-changed`, `-summary-drift`); envelopes de
+  verificação e artefato da raiz precisam ter a mesma revisão e workspace.
+- `assertAuthority()`, `attestStoppedWriter()` (só `true`) e `readPendingQuestions()`
+  (array vazio) são adaptadores vivos do owner, chamados antes da leitura e de novo
+  antes da escrita; JSON importado ou flags aprovadas não servem.
+- `attestReview(challenge)` é a revisão independente viva. O challenge traz os hashes de
+  entrada, entrega e SUMMARY, os hashes de todos os arquivos lidos e, por critério,
+  `criterion_id`, `artifact_path`, `artifact_sha256`, `flags`, `flags_sha256` e os checks
+  selados aprovados (`check_index`, `command`) já usados por outros bindings da mesma
+  raiz. A resposta precisa de `reference`, `reviewer` ≠ `producer`, `pending_questions: []`,
+  os três hashes e, por critério, `artifact_sha256`, `flags_sha256`, `rationale` e
+  `evidence: [{check_index, stdout_line, test_path}]` (1 a 8).
+- Cada linha precisa ter sido realmente observada no stdout daquele check (exit 0, sem
+  skip), não pode ser resumo global, precisa citar o nome do arquivo de teste e esse
+  teste precisa alcançar o artefato por imports relativos literais (até 4 níveis, 32
+  arquivos) na mesma raiz (`-evidence-unobserved`, `-test-unnamed`, `-test-unrelated`).
+- O binding `substantive` é trocado por `exists` (estrutural) mais um binding
+  comportamental por linha revisada, ambos com `advisory_disposition`; a entrada ganha
+  `artifact_advisory` com os hashes originais e a revisão. A nova entrega precisa sair
+  toda `verificado`, senão nada é escrito (`-still-unproven`).
+- Os envelopes, as flags originais, o plano e o código não mudam; nenhum provedor roda
+  e nenhum receipt é criado. Uma escrita interrompida é retomada por `apply` a partir da
+  entrada já gravada, aceitando só a projeção original ou a final (`-resume-drift`); com
+  tudo aplicado devolve `already-applied`.
