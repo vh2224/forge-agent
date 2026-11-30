@@ -392,14 +392,33 @@ test('R8: native hooks retain exact ordinary matchers, foreign siblings and idem
   const file = seed(mktmp(), { hooks: { PreToolUse: [{ matcher: '*', timeout: 73, hooks: [foreign] }, customScope] }, custom: { keep: true } });
   const env = { CLAUDE_CONFIG_DIR: runtimeHome };
   const first = run(file, [], env); assertEqual(first.status, 0);
+  const foreignPost = { type: 'command', command: 'echo operator-post', timeout: 37 };
+  const short = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const legacyWrite = short.hooks.PreToolUse.find(row => row.matcher === 'Write');
+  const legacyWriteIndex = legacyWrite.hooks.findIndex(h => h.args?.length === 2 && h.args[1] === 'pre'); assert(legacyWriteIndex >= 0);
+  legacyWrite.hooks[legacyWriteIndex] = { type: 'command', command: 'node ~/.claude/forge-hook.js pre' };
+  const nativePost = short.hooks.PostToolUse.find(row => row.matcher === '*' && row.hooks.some(h => h.args?.[1] === 'native-live' && h.args[2] === 'post'));
+  nativePost.hooks.find(h => h.args?.[1] === 'native-live' && h.args[2] === 'post').timeout = 600;
+  nativePost.hooks.unshift(foreignPost); fs.writeFileSync(file, JSON.stringify(short, null, 2) + '\n');
+  const repaired = run(file, [], env); assertEqual(repaired.status, 0);
+  const repairedPost = repaired.settings.hooks.PostToolUse.find(row => row.matcher === '*');
+  const repairedWrite = repaired.settings.hooks.PreToolUse.find(row => row.matcher === 'Write').hooks.filter(h => h.args?.length === 2 && h.args[1] === 'pre');
+  assertEqual(JSON.stringify(repairedWrite), JSON.stringify([{ type: 'command', command: fs.realpathSync.native(process.execPath), args: [path.join(runtimeHome, 'forge-hook.js'), 'pre'], onFailure: 'block' }]), 'legacy managed ordinary Write becomes exact direct exec');
+  assertEqual(repairedPost.hooks.find(h => h.args?.[1] === 'native-live' && h.args[2] === 'post').timeout, 1800, 'existing managed short Post is repaired');
+  assertEqual(JSON.stringify(repairedPost.hooks.filter(h => h.command === foreignPost.command)), JSON.stringify([foreignPost]), 'operator Post hook is preserved');
   const once = fs.readFileSync(file, 'utf8'); assertEqual(run(file, [], env).status, 0);
   assertEqual(fs.readFileSync(file, 'utf8'), once, 'repeat is byte-identical');
   for (const [event, matchers] of [['PreToolUse', ['Agent', 'Write']], ['PostToolUse', ['Agent', 'Bash', 'Write', 'Edit']]]) {
     for (const matcher of matchers) {
       const rows = first.settings.hooks[event].filter(row => row.matcher === matcher);
-      assertEqual(rows.flatMap(row => row.hooks).filter(h => h.command === 'node ~/.claude/forge-hook.js ' + (event === 'PreToolUse' ? 'pre' : 'post')).length, 1, event + '/' + matcher);
+      if (event === 'PreToolUse' && matcher === 'Write') {
+        const ordinary = rows.flatMap(row => row.hooks).filter(h => h.args?.length === 2 && h.args[1] === 'pre');
+        assertEqual(JSON.stringify(ordinary), JSON.stringify([{ type: 'command', command: fs.realpathSync.native(process.execPath), args: [path.join(runtimeHome, 'forge-hook.js'), 'pre'], onFailure: 'block' }]), 'fresh ordinary Write exact exec');
+      } else assertEqual(rows.flatMap(row => row.hooks).filter(h => h.command === 'node ~/.claude/forge-hook.js ' + (event === 'PreToolUse' ? 'pre' : 'post')).length, 1, event + '/' + matcher);
     }
   }
+  const directExec = Object.values(first.settings.hooks).flatMap(groups => groups.flatMap(row => row.hooks)).filter(h => Array.isArray(h.args));
+  assertEqual(directExec.length, 13, '12 Native bootstrap/live plus one ordinary Write direct exec');
   const events = [
     ['PreToolUse','pre','*'], ['PostToolUse','post','*'], ['PostToolUseFailure','post-failure','*'], ['PermissionDenied','permission-denied','*'],
     ['SubagentStart','subagent-start'], ['SubagentStop','subagent-stop'], ['Stop','stop'], ['SessionEnd','session-end'],
@@ -411,13 +430,14 @@ test('R8: native hooks retain exact ordinary matchers, foreign siblings and idem
     assertEqual(hooks[0].command, fs.realpathSync.native(process.execPath));
     assertEqual(JSON.stringify(hooks[0].args), JSON.stringify([path.join(runtimeHome, 'forge-hook.js'), 'native-live', phase]));
     assertEqual(hooks[0].onFailure, 'block'); assert(!Object.hasOwn(hooks[0], 'async'));
+    assertEqual(hooks[0].timeout, phase === 'post' ? 1800 : undefined, event + ' only Native Post receives the canonical outer wait');
   }
   assert(!first.settings.hooks.PermissionRequest, 'permission request is not a permission denial');
   const bootstrap = first.settings.hooks.SessionStart.flatMap(row => row.hooks).filter(h => h.args?.[1] === 'session-start');
   assertEqual(bootstrap.length, 1); assertEqual(bootstrap[0].command, fs.realpathSync.native(process.execPath));
   assertEqual(JSON.stringify(bootstrap[0].args), JSON.stringify([path.join(runtimeHome, 'forge-hook.js'), 'session-start']));
   const removed = run(file, ['--remove'], env); assertEqual(removed.status, 0);
-  assertEqual(JSON.stringify(removed.settings.hooks), JSON.stringify({ PreToolUse: [{ matcher: '*', timeout: 73, hooks: [foreign] }, customScope] }));
+  assertEqual(JSON.stringify(removed.settings.hooks), JSON.stringify({ PreToolUse: [{ matcher: '*', timeout: 73, hooks: [foreign] }, customScope], PostToolUse: [{ matcher: '*', hooks: [foreignPost] }] }));
   assertEqual(JSON.stringify(removed.settings.custom), JSON.stringify({ keep: true }));
 });
 
