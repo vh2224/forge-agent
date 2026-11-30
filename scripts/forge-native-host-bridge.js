@@ -189,7 +189,7 @@ function spoolBytes(row) {
   return total;
 }
 // The owner-produced manifest embeds protected metadata; it is not a worker body.
-function spoolBound(role) { return role==='native-manifest'?LIMIT.manifest:['candidate','return'].includes(role)?LIMIT.body:role==='checkpoint'?LIMIT.terminal:LIMIT.input; }
+function spoolBound(role) { return ['native-manifest','native-receipt'].includes(role)?LIMIT.manifest:['candidate','return'].includes(role)?LIMIT.body:role==='checkpoint'?LIMIT.terminal:LIMIT.input; }
 function reserve(row,role,bytes,target,stagingTargets=[]) {
   currentChannel(row); ownedTarget(row,target);
   const bound = spoolBound(role);
@@ -433,8 +433,8 @@ function readback(row,record) {
   return {locations_sha256:nativeDigest(files),receipt_sha256:nativeDigest(record)};
 }
 function persistReceipt(row,pointer) {
-  closed(pointer,['file','sha256'],'native-host-receipt-pointer');ownedTarget(row,pointer.file);const bytes=read(pointer.file,LIMIT.body);
-  if(hash(bytes)!==pointer.sha256)fail('native-host-receipt-pointer-hash');const record=parse(bytes,LIMIT.body);
+  closed(pointer,['file','sha256'],'native-host-receipt-pointer');ownedTarget(row,pointer.file);const bytes=read(pointer.file,LIMIT.manifest);
+  if(hash(bytes)!==pointer.sha256)fail('native-host-receipt-pointer-hash');const record=parse(bytes,LIMIT.manifest);
   const request=api('native-host-request').assertExecutionRequest(row.requestHandle),manifestBytes=read(request.resultFile+'.manifest.json',LIMIT.manifest),manifest=parse(manifestBytes,LIMIT.manifest);
   const recovery=api('attempt-recovery');
   if(pointer.file!==request.resultFile+'.receipt.json.'+pointer.sha256+'.json'||record.dispatch_id!==row.dispatch
