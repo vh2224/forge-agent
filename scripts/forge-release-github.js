@@ -27,6 +27,12 @@ const MESSAGES = Object.freeze({ 'request-timeout': 'Consulta excedeu o prazo.',
   'snapshot-changed': 'Run ou tentativa mudou durante a coleta.',
   'current-attempt-coverage-incomplete': 'Tentativa atual incompleta; faça rerun completo.' });
 function fail(code) { const error = new Error(MESSAGES[code] || 'Evidência GitHub inválida ou incompleta.'); error.code = code; throw error; }
+// Only locally constructed errors can carry byte diagnostics to public output.
+const BYTE_LIMIT_DIAGNOSTICS = new WeakMap();
+function byteLimitError(diagnostic) {
+  const error = new Error('Evidência GitHub inválida ou incompleta.');
+  error.code = 'response-limit'; BYTE_LIMIT_DIAGNOSTICS.set(error, Object.freeze(diagnostic)); return error;
+}
 function integer(value) { return Number.isSafeInteger(value) && value > 0; }
 function segment(value) {
   if (typeof value !== 'string' || !value || value.length > 256 || /[\\\x00-\x20\x7f%?#]/.test(value) || value.split('/').some(p => !p || p === '.' || p === '..')) fail('invalid-segment');
@@ -49,7 +55,11 @@ function requestHttps({ url, headers, timeoutMs, maxBytes, signal }) {
     const request = https.request(url, { method: 'GET', headers, signal }, response => {
       const chunks = []; let bytes = 0;
       response.on('data', chunk => { bytes += chunk.length;
-        if (bytes > maxBytes) { const error = new Error(); error.code = 'response-limit'; request.destroy(error); }
+        if (bytes > maxBytes) {
+          const error = byteLimitError({ response_bytes: bytes });
+          // Settle first: an aborted response must not replace the measured limit.
+          reject(error); request.destroy(error);
+        }
         else chunks.push(chunk);
       });
       response.on('aborted', () => reject(new Error()));
@@ -90,13 +100,23 @@ function createGitHubReader(options = {}) {
     if (!Number.isFinite(milliseconds) || milliseconds < 0 || milliseconds >= left) fail('deadline-exhausted');
     await sleep(milliseconds); remaining(session);
   };
+  function limitError(session, stage, responseBytes = null) {
+    const remainingBytes = limits.maxBytes - session.bytes;
+    const responseExceeded = responseBytes !== null && responseBytes > limits.responseBytes;
+    const cumulativeExceeded = stage === 'before-request' || responseBytes !== null && responseBytes > remainingBytes;
+    const budget = responseBytes === null
+      ? 'unknown'
+      : responseExceeded && cumulativeExceeded ? 'both' : responseExceeded ? 'per-response' : cumulativeExceeded ? 'cumulative' : 'unknown';
+    return byteLimitError({ budget, stage, request: session.requests, response_bytes: responseBytes,
+      session_bytes: session.bytes, max_response_bytes: limits.responseBytes, max_session_bytes: limits.maxBytes });
+  }
   async function get(value, session, { allow404 = false } = {}) {
     const url = safeUrl(value).href;
     if (url.includes(token) || url.includes(encodeURIComponent(token))) fail('unsafe-url');
     let retries = 0;
     while (true) {
       const timeoutMs = Math.min(limits.requestMs, remaining(session));
-      if (session.bytes >= limits.maxBytes) fail('response-limit');
+      if (session.bytes >= limits.maxBytes) throw limitError(session, 'before-request', 0);
       if (++session.requests > limits.maxRequests) fail('request-limit');
       const controller = new AbortController(); let timer; let response;
       try {
@@ -107,14 +127,20 @@ function createGitHubReader(options = {}) {
           new Promise((_, reject) => { timer = setTimeout(() => { const error = new Error(); error.code = 'request-timeout'; reject(error); controller.abort(); }, timeoutMs); }),
         ]);
       } catch (error) {
-        fail(error && ['request-timeout', 'response-limit'].includes(error.code) ? error.code : 'transport-error');
+        if (error && error.code === 'response-limit') {
+          const observed = BYTE_LIMIT_DIAGNOSTICS.get(error)?.response_bytes;
+          throw limitError(session, 'transport', Number.isSafeInteger(observed) && observed >= 0 ? observed : null);
+        }
+        fail(error && error.code === 'request-timeout' ? error.code : 'transport-error');
       } finally { clearTimeout(timer); }
       remaining(session);
       if (!response || !Number.isInteger(response.statusCode) || !response.headers || !['string', 'object'].includes(typeof response.body) ||
           !(typeof response.body === 'string' || Buffer.isBuffer(response.body))) fail('response-schema');
       const bytes = Buffer.isBuffer(response.body) ? response.body : Buffer.from(response.body);
+      const overflow = bytes.length > limits.responseBytes || session.bytes + bytes.length > limits.maxBytes;
+      const limit = overflow ? limitError(session, 'buffered-response', bytes.length) : null;
       session.bytes += bytes.length;
-      if (bytes.length > limits.responseBytes || session.bytes > limits.maxBytes) fail('response-limit');
+      if (limit) throw limit;
       const headers = Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key.toLowerCase(), value]));
       if (response.statusCode >= 300 && response.statusCode < 400) fail('redirect-refused');
       if (response.statusCode === 401 || response.statusCode === 403) fail('authentication-failed');
@@ -247,7 +273,10 @@ function validateJob(job, run, source, workflowKey, candidate, policy) {
 function diagnostic(error) {
   // Never copy response bodies, transport messages, URLs, headers or token values.
   const code = error && typeof error.code === 'string' && /^[a-z][a-z0-9-]{0,80}$/.test(error.code) ? error.code : 'collector-error';
-  return { allowed: false, retryable: code === 'snapshot-changed', reasons: [{ code, detail: MESSAGES[code] || 'Evidência GitHub inválida ou incompleta.' }] };
+  const reason = { code, detail: MESSAGES[code] || 'Evidência GitHub inválida ou incompleta.' };
+  const bytes = code === 'response-limit' && BYTE_LIMIT_DIAGNOSTICS.get(error);
+  if (bytes) reason.response_limit = bytes;
+  return { allowed: false, retryable: code === 'snapshot-changed', reasons: [reason] };
 }
 
 async function collectChecks(options = {}) {
