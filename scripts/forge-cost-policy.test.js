@@ -271,6 +271,58 @@ test('oversized whole-file and combined shards retain coverage but are explicitl
   assert.strictEqual(binary.dispatchable, true); assert.strictEqual(binary.line_count_kind, 'estimate');
 });
 
+test('#540: a shardable git diff is measured as the serialized review diff, not numstat', () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-cost-policy-measure-'));
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=Forge Test', '-c', 'user.email=forge@example.invalid',
+    '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8' });
+  try {
+    assert.strictEqual(git('init', '-q').status, 0);
+    const body = (mark) => Array.from({ length: 300 }, (_, i) => (i % 4 === 0 ? `${mark} ${i}` : `line ${i}`)).join('\n') + '\n';
+    for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(cwd, `f${i}.txt`), body('old'));
+    assert.strictEqual(git('add', '.').status, 0);
+    assert.strictEqual(git('commit', '-q', '-m', 'base').status, 0);
+    for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(cwd, `f${i}.txt`), body('new'));
+    fs.writeFileSync(path.join(cwd, 'fresh.txt'), 'a\nb\nc\n');
+    const result = collectDiff(cwd, 'HEAD');
+    assert.strictEqual(result.ok, true);
+    const tracked = result.entries.filter((entry) => entry.file !== 'fresh.txt');
+    assert.strictEqual(tracked.length, 10);
+    for (const entry of tracked) {
+      const serialized = git('--no-pager', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', 'HEAD', '--', entry.file)
+        .stdout.split('\n').filter((line, index, all) => index < all.length - 1 || line !== '').length;
+      assert.strictEqual(entry.review_lines, serialized + 2, `${entry.file}: Index framing plus the git diff`);
+      assert(entry.review_lines > entry.added + entry.deleted, 'context and headers are counted');
+    }
+    const fresh = result.entries.find((entry) => entry.file === 'fresh.txt');
+    assert(fresh && fresh.review_lines >= fresh.added + 5, 'untracked framing is charged');
+    const measured = Object.fromEntries(result.entries.map((entry) => [entry.file, entry.review_lines]));
+    for (const shard of planReviewShards(result.entries).filter((row) => row.dispatchable)) {
+      const real = shard.files.reduce((sum, file) => sum + measured[file], 0);
+      assert(real <= 4000, 'a dispatchable shard fits the challenger guard');
+      assert.strictEqual(shard.lines, real, 'the planner uses the measured size');
+    }
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('#540: a small git diff keeps the cheap numstat estimate', () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-cost-policy-small-'));
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=Forge Test', '-c', 'user.email=forge@example.invalid', ...args], { cwd });
+  try {
+    assert.strictEqual(git('init', '-q').status, 0);
+    fs.writeFileSync(path.join(cwd, 'a.txt'), 'one\n');
+    assert.strictEqual(git('add', '.').status, 0);
+    assert.strictEqual(git('commit', '-q', '-m', 'base').status, 0);
+    fs.writeFileSync(path.join(cwd, 'a.txt'), 'two\n');
+    const result = collectDiff(cwd, 'HEAD');
+    assert.strictEqual(result.entries.length, 1);
+    assert.strictEqual(result.entries[0].review_lines, undefined);
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test('#537: an over-capacity diff keeps small files dispatchable and blocks only the overflow', () => {
   const entries = [];
   for (let i = 0; i < 17; i++) entries.push(file(`fixtures/f${String(i).padStart(2, '0')}.json`, 3900));

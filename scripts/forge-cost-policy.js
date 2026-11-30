@@ -78,6 +78,34 @@ function canonicalRoot(cwd) {
   }
 }
 
+// #540: numstat counts only added/removed lines, but the external challenger
+// guard counts the serialized review diff (file headers, hunk headers and
+// context). Once a diff is large enough to be sharded, measure each file the way
+// forge-review-diff serializes it so a shard marked dispatchable really fits.
+// Small diffs keep the cheap numstat path: they never approach the bound.
+const REVIEW_INDEX_FRAMING_LINES = 2; // "Index: <file>" + separator line
+const REVIEW_UNTRACKED_FRAMING_LINES = 6; // Index, separator, ---, +++, @@, no-newline marker
+
+function measureGitReviewLines(root, base, entries) {
+  const estimate = entries.reduce((sum, entry) => sum + (entry.added + entry.deleted || 1), 0);
+  if (estimate < SHARD_MIN_LINES) return;
+  for (const entry of entries) {
+    if (entry.binary) continue;
+    if (entry.untracked) {
+      entry.review_lines = entry.added + REVIEW_UNTRACKED_FRAMING_LINES;
+      continue;
+    }
+    const measured = run(root, 'git', ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff',
+      '--no-textconv', '--no-renames', base, '--', entry.file]);
+    // A failed or empty measurement (renamed pair, vanished file) keeps the
+    // estimate; a measurement never lowers a file below its numstat size.
+    if (!measured.ok || !measured.stdout) continue;
+    const lines = measured.stdout.split('\n');
+    if (lines[lines.length - 1] === '') lines.pop();
+    entry.review_lines = Math.max(lines.length + REVIEW_INDEX_FRAMING_LINES, entry.added + entry.deleted);
+  }
+}
+
 function collectDiff(cwd, base, scopeFile) {
   // Every containment comparison below must use the same canonical namespace as
   // `realpathSync` on untracked files. On macOS `/tmp` and `/var` commonly
@@ -93,9 +121,11 @@ function collectDiff(cwd, base, scopeFile) {
       : 'HEAD';
     let diff = run(root, 'git', ['diff', '--numstat', safeBase, '--']);
     let warning = null;
+    let measuredBase = safeBase;
     if (!diff.ok && safeBase !== 'HEAD') {
       warning = diff.stderr.trim() || `git-diff-failed:${safeBase}`;
       diff = run(root, 'git', ['diff', '--numstat', 'HEAD', '--']);
+      measuredBase = 'HEAD';
     }
 
     const entries = diff.ok ? parseNumstat(diff.stdout) : [];
@@ -136,7 +166,7 @@ function collectDiff(cwd, base, scopeFile) {
           const data = fs.readFileSync(absolute);
           const binary = data.includes(0);
           const added = binary ? 0 : (data.length === 0 ? 0 : data.toString('utf8').split(/\r?\n/).length);
-          entries.push({ file: relative, added, deleted: 0, binary });
+          entries.push({ file: relative, added, deleted: 0, binary, untracked: true });
           seen.add(relative);
         } catch {
           warning = warning || `untracked-stat-failed:${relative}`;
@@ -145,6 +175,7 @@ function collectDiff(cwd, base, scopeFile) {
     } else {
       warning = warning || untracked.stderr.trim() || 'git-untracked-scan-failed';
     }
+    if (diff.ok) measureGitReviewLines(root, measuredBase, entries);
     const usable = diff.ok || (untracked.ok && entries.length > 0);
     return {
       vcs: 'git',
