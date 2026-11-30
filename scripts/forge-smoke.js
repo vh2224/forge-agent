@@ -2905,7 +2905,9 @@ function smokeChallengerWiring() {
     'spec forbids a partially-failed sharded review from rendering as clean', 'partial-coverage rule not stated');
   {
     const policy = require(path.join(ROOT, 'scripts', 'forge-cost-policy.js'));
-    const many = (n, lines) => Array.from({ length: n }, (_, i) => ({ file: `src/f${i}.ts`, added: lines, deleted: 0 }));
+    // Synthetic planner inputs declare known fake bounds; real serializer measurement is tested separately.
+    const many = (n, lines) => Array.from({ length: n }, (_, i) => ({ file: `src/f${i}.ts`, added: lines, deleted: 0,
+      review_lines: lines, measurement_complete: true, review_line_count_kind: 'serialized-diff-upper-bound' }));
     const small = policy.planReviewShards(many(4, 50));
     const large = policy.planReviewShards(many(30, 500));
     assert(small.length === 1, `(shard) a small diff still dispatches once (got ${small.length})`);
