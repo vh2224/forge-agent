@@ -848,7 +848,7 @@ function liveSources(facts,bootstrap){
  if(!/^---\r?\n[\s\S]+?\r?\n---\r?\n/.test(text)||!/^name:\s*forge-native-files\s*$/m.test(text)||!/^tools:\s*Read,\s*Write\s*$/m.test(text)||!/^background:\s*false\s*$/m.test(text)||!/^maxTurns:\s*100\s*$/m.test(text))fail('native-host-files-profile-definition');
  const settings=[path.join(bootstrap.config,'settings.json'),path.join(bootstrap.config,'settings.local.json'),...[facts.owner,...facts.execution_contract.code_roots.map(r=>r.path)].flatMap(p=>[path.join(p,'.claude','settings.json'),path.join(p,'.claude','settings.local.json')])];
  const files=[bootstrap.hook,__filename,agent,...[...new Set(settings)].filter(p=>fs.existsSync(p))];
- assertNativePreSettings([...new Set(settings)],bootstrap);
+ assertNativePreSettings([...new Set(settings)],bootstrap);assertNativePostSettings([...new Set(settings)],bootstrap);
  return{agent,agent_sha256:hash(raw),pins:files.map(file=>({file:physical(file),sha256:hash(read(file))}))};
 }
 function enrollLiveHost(context){const facts=contextFacts(context);if(facts.actor.hostRuntime!=='claude')fail('native-host-live-actor');const bootstrap=liveBootstrap(facts),sources=liveSources(facts,bootstrap),witness=own({}),capability=own({});
@@ -1242,6 +1242,14 @@ function assertOriginalPreparePost(witness,context,post){
  assertInitialPrepareTimeout(post?.tool_input?.timeout,proof.prepare_timeout_ms);
  const toolUseId=validateInitialPreparePost(post,row.originalPreparedBytes,row.originalPreparedSHA);proof.consumed=true;proof.tool_use_id=toolUseId;return Object.freeze({kind:'original-prepare-handoff',tool_use_id:toolUseId,prepared_stdout_sha256:row.originalPreparedSHA,input_sha256:proof.input_sha256,source_sha256:proof.source_sha256});
 }
+function assertNativePostSettings(settings,bootstrap){
+ let found=0;for(const file of settings.filter(p=>fs.existsSync(p))){const config=parse(read(file));if(config.hooks?.PostToolUse===undefined)continue;if(!Array.isArray(config.hooks.PostToolUse))fail('native-host-native-hook-config');for(const group of config.hooks.PostToolUse){if(!plain(group)||!Array.isArray(group.hooks))fail('native-host-native-hook-config');for(const hook of group.hooks){if(!plain(hook))fail('native-host-native-hook-config');if(hook.type!=='command'||!Array.isArray(hook.args)||hook.args.length!==3||hook.args[1]!=='native-live'||hook.args[2]!=='post')continue;
+  if(group.matcher!=='*'||hook.onFailure!=='block'||hook.async===true||typeof hook.command!=='string'||!path.isAbsolute(hook.command)||initialPathKey(hook.command)!==initialPathKey(process.execPath)||typeof hook.args[0]!=='string'||!path.isAbsolute(hook.args[0])||initialPathKey(hook.args[0])!==initialPathKey(bootstrap.hook)||Object.keys(hook).some(k=>!['type','command','args','onFailure','timeout'].includes(k)))fail('native-host-native-hook-config');
+  if(!Number.isFinite(hook.timeout)||hook.timeout<1800)fail('native-host-native-posthook-timeout-1800-required');physical(hook.command);physical(hook.args[0]);found++;
+ }}}
+ if(found!==1)fail('native-host-native-posthook-required');
+}
+
 function assertNativePreSettings(settings,bootstrap){
  const definitions=[];for(const file of settings.filter(p=>fs.existsSync(p))){const config=parse(read(file));if(Object.hasOwn(config,'disableAllHooks')&&typeof config.disableAllHooks!=='boolean')fail('native-host-native-hook-config');if(config.disableAllHooks===true)fail('native-host-native-hook-disabled');if(config.hooks?.PreToolUse!==undefined){if(!Array.isArray(config.hooks.PreToolUse))fail('native-host-native-hook-config');definitions.push({file,groups:config.hooks.PreToolUse});}}
  if(definitions.length!==1)fail('native-host-native-hook-settings-ambiguous');let found=0;for(const group of definitions[0].groups){if(!plain(group)||!Array.isArray(group.hooks))fail('native-host-native-hook-config');for(const hook of group.hooks){if(!plain(hook))fail('native-host-native-hook-config');if(hook.type!=='command'||!Array.isArray(hook.args)||hook.args.length!==3||hook.args[1]!=='native-live'||hook.args[2]!=='pre')continue;

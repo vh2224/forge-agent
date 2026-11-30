@@ -86,7 +86,7 @@ const FORGE_MATCHERS = {
 // the Bridge validates live process/source custody and authenticates each body.
 const LIVE_HOOKS = [
   { event: 'PreToolUse', phase: 'pre', matcher: '*' },
-  { event: 'PostToolUse', phase: 'post', matcher: '*' },
+  { event: 'PostToolUse', phase: 'post', matcher: '*', timeout: 1800 },
   { event: 'PostToolUseFailure', phase: 'post-failure', matcher: '*' },
   { event: 'PermissionDenied', phase: 'permission-denied', matcher: '*' },
   { event: 'SubagentStart', phase: 'subagent-start' },
@@ -438,7 +438,9 @@ if (!settings.hooks) settings.hooks = {};
 
 // Replace managed elements in place, without replacing their mixed group.
 function mergeToolHook(eventHooks, phase, matcher) {
-  mergeManaged(eventHooks, phase, matcher, { type: 'command', command: 'node ~/.claude/forge-hook.js ' + phase });
+  const hook = phase === 'pre' && matcher === 'Write' ? hookExec([phase])
+    : { type: 'command', command: 'node ~/.claude/forge-hook.js ' + phase };
+  mergeManaged(eventHooks, phase, matcher, hook);
 }
 function mergeLifecycleHook(eventHooks, phase) {
   const hook = phase === 'session-start' ? hookExec([phase])
@@ -459,9 +461,9 @@ for (const { event, phase } of LIFECYCLE_HOOKS) {
   mergeLifecycleHook(settings.hooks[event], phase);
 }
 
-for (const { event, phase, matcher } of LIVE_HOOKS) {
+for (const { event, phase, matcher, timeout } of LIVE_HOOKS) {
   if (!Array.isArray(settings.hooks[event])) settings.hooks[event] = [];
-  mergeManaged(settings.hooks[event], 'native-live:' + phase, matcher, hookExec(['native-live', phase]));
+  mergeManaged(settings.hooks[event], 'native-live:' + phase, matcher, { ...hookExec(['native-live', phase]), ...(timeout === undefined ? {} : { timeout }) });
 }
 
 fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
