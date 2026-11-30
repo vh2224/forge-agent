@@ -116,7 +116,7 @@ const maxParallel=Number(/max-parallel: (\d+)/.exec(testBlock)[1]);assert.strict
 assert(maxParallel*Math.max(...testCells.map(cell=>cell.workers))<=64);
 const releaseChecks = require('./forge-release-checks.js');
 releaseChecks.assertJobMapping(workflow, releaseChecks.POLICY.workflows.ci);
-assert.strictEqual(releaseChecks.expandJobs(releaseChecks.POLICY.workflows.ci).length, 35);
+assert.strictEqual(releaseChecks.expandJobs(releaseChecks.POLICY.workflows.ci).length, 36);
 const compatibilityBlock = workflow.slice(workflow.indexOf('\n  required-offline-windows:'));
 assert.match(compatibilityBlock, /name: Offline \$\{\{ matrix\.host \}\} \/ \$\{\{ matrix\.platform \}\}/);
 assert.match(compatibilityBlock, /platform:\s*\r?\n\s+- linux\s*\r?\n\s+- darwin\s*\r?\n\s+- win32/);
@@ -125,7 +125,7 @@ assert.match(compatibilityBlock, /name: Tests \(windows-latest\)/);
 assert.match(compatibilityBlock, /name: Tests \(macos-latest\)/);
 assert.match(compatibilityBlock, /name: Tests \(ubuntu-latest\)/);
 assert.match(compatibilityBlock, /needs: operational-offline/);
-for (const id of ['linux','macos','windows']) assert(compatibilityBlock.includes('needs: [test, pr-critical-' + id + ']'));
+for (const id of ['linux','macos','windows']) assert(compatibilityBlock.includes('needs: [validation-mode, test, pr-critical-' + id + ']'));
 assert.strictEqual((compatibilityBlock.match(/if: \$\{\{ always\(\) \}\}/g) || []).length, 4);
 assert.strictEqual((compatibilityBlock.match(/\.result \}\}" = success/g) || []).length, 1, 'Offline aliases still require the actual operational gate');
 for (const [id,label] of [['linux','ubuntu-latest'],['macos','macos-latest'],['windows','windows-latest']]) {

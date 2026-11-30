@@ -486,3 +486,12 @@ the new profile. Replaying those observed durations across the same 20 jobs and
 observed queue/setup/tail. That is a counterfactual, not a measured future runtime
 or a new duration cap. The next normal CI supplies the comparison; no benchmark
 series or case deletion is required.
+
+
+## Full PR validation and verified post-merge reuse (2026-11-30)
+
+PRs now run the complete twenty-shard suite by default. All jobs executing Source explicitly check out the PR HEAD. Manual validation always runs FULL. Priority contracts and operational Offline checks execute on every event. The existing ci:full label is no longer needed to obtain full PR coverage.
+
+A master push may reuse the full PR result only with authenticated same-repository merged-PR association, exact merge/parent/HEAD identities, local ancestry, identical content trees, matching reviewed CI bytes, and the latest unambiguous successful run/current attempt covering every full job without skips. Forks, missing history, API errors, stale attempts and incomplete evidence fall back to FULL. Job output selects scheduling only and grants no release authority.
+
+The release reader independently revalidates this evidence. It accepts the observed FULL layout (36 actual successful jobs), or the observed verified-reuse layout (17 present jobs:16 actual successes and one literal Tests (${{ matrix.label }}) skipped record). It never treats that skipped placeholder as twenty passed jobs. Every other expected job, App validation and publication gate remains enforced. A completed FULL result remains valid when a reuse proof appears later. Stored artifacts or JSON copies cannot manufacture the in-memory verified proof.

@@ -45,7 +45,7 @@ function readConcurrency(text) {
     // Only the three reviewed flat needs ID lists are safe flow values here.
     // They cannot hide a concurrency key, expression, nested object or YAML alias.
     if ((inJobs || /^jobs\s*:/.test(line)) && /^\s*(?:-\s+)?[\w-]+:\s*[{[]/.test(line)
-        && !/^    needs: \[test, pr-critical-(?:linux|macos|windows)\]$/.test(line)) fail('job-concurrency-unsupported');
+        && !/^    needs: \[validation-mode, test, pr-critical-(?:linux|macos|windows)\]$/.test(line)) fail('job-concurrency-unsupported');
     if (/^\s*(?:-\s+)?[\w-]+:\s*[|>][+-]?\s*(?:#.*)?$/.test(line)) scalarIndent = indent;
 
     if (/^\S/.test(line)) {

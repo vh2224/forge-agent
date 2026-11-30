@@ -103,13 +103,13 @@ function manyRuns(f, total) {
 }
 
 (async () => {
-  await test('github-pr-only-master-skips-are-present-exact-and-nonterminal', async () => {
+  await test('github-priority-master-checks-are-present-successful-and-nonterminal', async () => {
     const f = fixture(); const result = await f.collect(); assert(result.allowed);
-    const names = checks.expandJobs(checks.POLICY.workflows.ci).filter(job => job.kind === 'pr-only').map(job => job.name);
+    const names = checks.expandJobs(checks.POLICY.workflows.ci).filter(job => job.key.startsWith('pr-critical-')).map(job => job.name);
     assert.strictEqual(names.length, 3);
     for (const name of names) {
-      assert.strictEqual(result.facts.workflows.ci.jobs.find(job => job.name === name).conclusion, 'skipped');
-      for (const conclusion of ['success', 'failure', 'cancelled']) {
+      assert.strictEqual(result.facts.workflows.ci.jobs.find(job => job.name === name).conclusion, 'success');
+      for (const conclusion of ['skipped', 'failure', 'cancelled']) {
         const bad = fixture(); bad.state.jobs.ci.find(job => job.name === name).conclusion = conclusion;
         const refused = await bad.collect(); code(refused, 'job-not-success'); assert.strictEqual(refused.retryable, false);
       }
@@ -121,11 +121,93 @@ function manyRuns(f, total) {
     const full = fixture(); full.state.jobs.ci.find(job => job.name.includes('shard 1/5')).conclusion = 'skipped';
     code(await full.collect(), 'job-not-success');
   });
+  await test('github-ci-mode-defaults-full-for-pr-manual-and-unavailable-proof', async () => {
+    const reuse = require('./forge-ci-reuse.js'); const os = require('os');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-ci-mode-'));
+    try {
+      for (const event of ['pull_request', 'workflow_dispatch', 'push']) {
+        const output = path.join(dir, event + '.txt');
+        const env = { GITHUB_EVENT_NAME: event, GITHUB_REF: 'refs/heads/master', GITHUB_SHA: A,
+          GITHUB_WORKFLOW_SHA: A, GITHUB_REPOSITORY: REPO.full_name, GITHUB_REPOSITORY_ID: String(REPO.id),
+          GITHUB_WORKFLOW_REF: REPO.full_name + '/.github/workflows/ci.yml@refs/heads/master' };
+        const result = await reuse.main(['--sha', A, '--output', output], env);
+        assert.strictEqual(result.reusable, false); assert.strictEqual(fs.readFileSync(output, 'utf8'), 'full=true\n');
+      }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  await test('github-full-pr-reuse-binds-merge-tree-workflow-ancestry-and-exact-attempt-coverage', async () => {
+    const reuse = require('./forge-ci-reuse.js');
+    function proofFixture(mutate = () => {}) {
+      const ci = checks.POLICY.workflows.ci, source = fs.readFileSync(path.join(__dirname, '..', ci.path));
+      const pr = { number: 17, state: 'closed', merged: true, merge_commit_sha: A,
+        base: { ref: 'master', repo: clone(REPO) }, head: { sha: B, ref: 'feature', repo: clone(REPO) } };
+      const run = { id: 701, workflow_id: 11, path: ci.path, event: 'pull_request', head_sha: B, head_branch: 'feature',
+        repository: clone(REPO), head_repository: clone(REPO), run_attempt: 2, status: 'completed', conclusion: 'success',
+        created_at: '2026-11-30T01:00:00Z', updated_at: '2026-11-30T02:00:00Z', pull_requests: [] };
+      const state = { pr, run, runs: [run], merge: { sha: A, tree: { sha: C }, parents: [{ sha: C }, { sha: B }] },
+        head: { sha: B, tree: { sha: C } }, source: { type: 'file', path: ci.path, sha: ci.blob_oid, encoding: 'base64', content: source.toString('base64') },
+        jobs: checks.expandJobs(ci).map((job, index) => ({ id: 7000 + index, run_id: 701, head_sha: B, name: job.name,
+          status: 'completed', conclusion: 'success', run_attempt: 2, workflow_id: 11 })), ancestry: true, calls: [] };
+      mutate(state);
+      const reader = { authenticate: async () => clone(REPO), get: async (value, _session, options = {}) => {
+        state.calls.push(value); const url = new URL(value, 'https://api.github.com'); let data;
+        if (url.pathname === BASE + '/git/commits/' + A) data = state.merge;
+        else if (url.pathname === BASE + '/git/commits/' + B) data = state.head;
+        else if (url.pathname === BASE + '/commits/' + A + '/pulls') { assert(options.allowArray); data = [{ number: 17 }]; }
+        else if (url.pathname === BASE + '/pulls/17') data = state.pr;
+        else if (url.pathname === BASE + '/contents/.github/workflows/ci.yml') data = state.source;
+        else if (url.pathname === BASE + '/actions/workflows/ci.yml') data = { id: 11, path: ci.path, state: 'active' };
+        else if (url.pathname === BASE + '/actions/workflows/11/runs' && url.searchParams.get('event') === 'pull_request') data = { total_count: state.runs.length, workflow_runs: state.runs };
+        else if (url.pathname === BASE + '/actions/runs/701') data = state.run;
+        else if (url.pathname === BASE + '/actions/runs/701/attempts/2/jobs') data = { total_count: state.jobs.length, jobs: state.jobs };
+        else throw new Error('unexpected reuse fixture URL');
+        return { data: clone(data), headers: {} };
+      } };
+      const gitOptions = { spawnSync: (binary, args, options) => { assert.strictEqual(binary, 'git'); assert.strictEqual(options.shell, false);
+        assert.deepStrictEqual(args.slice(-4), ['merge-base', '--is-ancestor', C, B]); return { status: state.ancestry ? 0 : 1, stdout: Buffer.alloc(0) }; } };
+      return { state, reader, gitOptions, session: {}, repository: REPO, candidate_sha: A };
+    }
+    const valid = proofFixture(), verified = await reuse.verifyReuse(valid); assert(verified.reusable, JSON.stringify(verified));
+    const candidate = fixture().candidate;
+    assert(reuse.isVerifiedProof(verified.proof, candidate)); assert(!reuse.isVerifiedProof(clone(verified.proof), candidate));
+    assert.strictEqual(checks.expectedJobs('ci', checks.POLICY.workflows.ci, candidate, checks.POLICY).length, 36);
+    const mapped = checks.expectedJobs('ci', checks.POLICY.workflows.ci, candidate, checks.POLICY, verified.proof);
+    assert.strictEqual(mapped.length, 17); assert.strictEqual(mapped.filter(job => job.key === 'test').length, 1);
+    assert.strictEqual(checks.expectedJobConclusion('ci', mapped.find(job => job.key === 'test'), {}, candidate, checks.POLICY, verified.proof), 'skipped');
+    assert.strictEqual(checks.expectedJobs('ci', checks.POLICY.workflows.ci, { ...candidate, candidate_sha: C }, checks.POLICY, verified.proof).length, 36);
+    for (const mutate of [s => { s.pr.merged = false; }, s => { s.pr.head.repo.fork = true; }, s => { s.pr.base.ref = 'other'; },
+      s => { s.pr.merge_commit_sha = C; }, s => { s.merge.parents[1].sha = C; }, s => { s.head.tree.sha = A; },
+      s => { s.source.sha = C; }, s => { s.run.run_attempt = 3; }, s => { s.jobs[0].conclusion = 'skipped'; },
+      s => { s.jobs.pop(); }, s => { s.jobs[1].name = s.jobs[0].name; }, s => { s.ancestry = false; },
+      s => { s.runs.push({ ...s.run, id: 702, created_at: '2026-11-30T03:00:00Z', conclusion: 'failure' }); },
+      s => { s.runs.push({ ...s.run, id: 702, created_at: '2026-11-30T00:00:00Z', run_started_at: '2026-11-30T03:00:00Z',
+        updated_at: '2026-11-30T03:01:00Z', status: 'in_progress', conclusion: null }); },
+      s => { s.runs.push({ ...s.run, id: 702, created_at: '2026-11-30T00:00:00Z', run_started_at: '2026-11-30T03:00:00Z',
+        updated_at: '2026-11-30T03:01:00Z', conclusion: 'failure' }); }]) {
+      const failed = await reuse.verifyReuse(proofFixture(mutate)); assert.strictEqual(failed.reusable, false, JSON.stringify(failed));
+    }
+    // Exercise the real collector's observed FAST layout, including one literal matrix placeholder.
+    const f = fixture(), p = proofFixture();
+    const original = f.reader.get;
+    const wrapper = { ...f.reader, get: (value, session, options) => {
+      const url = new URL(value, 'https://api.github.com');
+      const isProof = /\/(?:git\/commits|commits|pulls|contents)\//.test(url.pathname) || url.pathname.includes('/runs/701') || url.searchParams.get('event') === 'pull_request';
+      return isProof ? p.reader.get(value, session, options) : original(value, session, options);
+    } };
+    f.state.jobs.ci = f.state.jobs.ci.filter(job => !job.name.startsWith('Tests (') || !job.name.includes('shard '));
+    f.state.jobs.ci.push({ id: 9900, run_id: 101, head_sha: A, name: 'Tests (${{ matrix.label }})', status: 'completed', conclusion: 'skipped' });
+    const result = await github.collectChecks({ ...f, reader: wrapper, gitOptions: p.gitOptions }); assert(result.allowed, JSON.stringify(result));
+    assert.strictEqual(result.facts.workflows.ci.jobs.length, 17);
+    const untrusted = clone(result.facts); assert.strictEqual(checks.evaluateChecks(untrusted).allowed, false);
+    const badProof = proofFixture(s => { s.pr.merged = false; });
+    const missing = { ...wrapper, get: (value, session, options) => value.includes('/pulls/17') ? badProof.reader.get(value, session, options) : wrapper.get(value, session, options) };
+    code(await github.collectChecks({ ...f, reader: missing, gitOptions: p.gitOptions }), 'pr-reuse-unverified');
+  });
   await test('github-complete-exact-sha-current-attempt-public-apis-and-get-only', async () => {
     const f = fixture(); const result = await f.collect(); assert(result.allowed, JSON.stringify(result));
-    assert.strictEqual(result.evaluation.checks.length, 36); assert.strictEqual(result.snapshot.api_version, github.API_VERSION);
+    assert.strictEqual(result.evaluation.checks.length, 37); assert.strictEqual(result.snapshot.api_version, github.API_VERSION);
     assert.strictEqual(result.snapshot.policy_sha256, checks.policyDigest()); assert(/^[a-f0-9]{64}$/.test(result.snapshot.sources_sha256));
-    assert.strictEqual(result.snapshot.workflows.ci.semantic_jobs[0].key, 'operational-offline');
+    assert.strictEqual(result.snapshot.workflows.ci.semantic_jobs[0].key, 'validation-mode');
     assert(!Object.hasOwn(result.facts.workflows.ci.jobs[0], 'run_attempt')); assert(!Object.hasOwn(result.facts.workflows.ci.jobs[0], 'job_key'));
     assert(f.state.calls.every(call => call.method === 'GET')); assert(!JSON.stringify(result).includes(TOKEN));
   });
