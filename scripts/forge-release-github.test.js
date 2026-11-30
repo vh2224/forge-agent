@@ -295,6 +295,53 @@ function manyRuns(f, total) {
     code(await noRenew.collect(), 'deadline-exhausted'); assert.deepStrictEqual(noRenew.state.sleeps, [2000]);
     const invalid = fixture({ hook: () => ({ statusCode: 503, headers: { 'retry-after': TOKEN }, data: {} }) }); code(await invalid.collect(), 'retry-after-invalid');
   });
+  await test('github-byte-limit-diagnostics-distinguish-buffered-response-and-cumulative-budgets', async () => {
+    for (const [limits, budget] of [[{ responseBytes: 5 }, 'per-response'], [{ maxBytes: 5 }, 'cumulative'],
+      [{ responseBytes: 5, maxBytes: 5 }, 'both']]) {
+      const f = fixture({ limits }); const result = await f.collect(); code(result, 'response-limit');
+      const detail = result.reasons[0].response_limit;
+      assert.strictEqual(detail.budget, budget); assert.strictEqual(detail.stage, 'buffered-response');
+      assert.strictEqual(detail.request, 1); assert.strictEqual(detail.session_bytes, 0);
+      assert(detail.response_bytes > 5); assert.strictEqual(detail.max_response_bytes, f.reader.limits.responseBytes);
+      assert.strictEqual(detail.max_session_bytes, f.reader.limits.maxBytes);
+      assert(!JSON.stringify(result).includes(TOKEN)); assert.strictEqual(result.retryable, false);
+    }
+    const f = fixture(); const session = f.reader.startSession(); session.bytes = f.reader.limits.maxBytes;
+    const result = await github.collectChecks({ ...f, session }); code(result, 'response-limit');
+    assert.deepStrictEqual(result.reasons[0].response_limit, { budget: 'cumulative', stage: 'before-request',
+      request: 0, response_bytes: 0, session_bytes: f.reader.limits.maxBytes,
+      max_response_bytes: f.reader.limits.responseBytes, max_session_bytes: f.reader.limits.maxBytes });
+    assert.strictEqual(f.state.calls.length, 0);
+  });
+  await test('github-streaming-byte-limit-retains-measurement-through-abort-with-no-raw-data', async () => {
+    const https = require('https'); const { EventEmitter } = require('events'); const request = https.request;
+    try {
+      for (const [limits, budget] of [[{ responseBytes: 5 }, 'per-response'], [{ maxBytes: 5 }, 'cumulative'],
+        [{ responseBytes: 5, maxBytes: 5 }, 'both']]) {
+        let destroyed = false;
+        https.request = (_url, _options, accept) => {
+          const outgoing = new EventEmitter(); const incoming = new EventEmitter();
+          outgoing.setTimeout = () => {};
+          outgoing.destroy = error => { destroyed = true; incoming.emit('aborted'); outgoing.emit('error', error); };
+          outgoing.end = () => queueMicrotask(() => { accept(incoming); incoming.emit('data', Buffer.from(TOKEN)); });
+          return outgoing;
+        };
+        const f = fixture(); const reader = github.createGitHubReader({ token: TOKEN, limits });
+        const result = await github.collectChecks({ ...f, reader }); code(result, 'response-limit');
+        assert(destroyed); const detail = result.reasons[0].response_limit;
+        assert.strictEqual(detail.budget, budget); assert.strictEqual(detail.stage, 'transport');
+        assert.strictEqual(detail.response_bytes, Buffer.byteLength(TOKEN)); assert.strictEqual(detail.session_bytes, 0);
+        assert.strictEqual(detail.request, 1); assert(!JSON.stringify(result).includes(TOKEN));
+      }
+    } finally { https.request = request; }
+    const f = fixture({ hook: () => { const error = new Error(TOKEN); error.code = 'response-limit';
+      error.response_limit = { budget: TOKEN, response_bytes: TOKEN }; throw error; } });
+    const result = await f.collect(); code(result, 'response-limit');
+    assert.strictEqual(result.reasons[0].response_limit.response_bytes, null);
+    assert.strictEqual(result.reasons[0].response_limit.budget, 'unknown');
+    assert.strictEqual(result.reasons[0].response_limit.stage, 'transport');
+    assert(!JSON.stringify(result).includes(TOKEN));
+  });
   await test('github-timeout-transport-auth-json-bytes-redirects-sanitized', async () => {
     const cases = [
       ['request-timeout', { limits: { requestMs: 5 }, hook: async () => new Promise(() => {}) }],
