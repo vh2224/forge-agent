@@ -42,7 +42,10 @@ function readConcurrency(text) {
     // Noncanonical jobs spacing must not bypass the job-level rejection.
     if (/^jobs[ \t]+:/.test(line)) fail('concurrency-form-unsupported');
     if (inJobs && /^\s+(?:-\s+)?['"][^'"]+['"]\s*:/.test(line)) fail('job-concurrency-unsupported');
-    if ((inJobs || /^jobs\s*:/.test(line)) && /^\s*(?:-\s+)?[\w-]+:\s*[{[]/.test(line)) fail('job-concurrency-unsupported');
+    // Only the three reviewed flat needs ID lists are safe flow values here.
+    // They cannot hide a concurrency key, expression, nested object or YAML alias.
+    if ((inJobs || /^jobs\s*:/.test(line)) && /^\s*(?:-\s+)?[\w-]+:\s*[{[]/.test(line)
+        && !/^    needs: \[test, pr-critical-(?:linux|macos|windows)\]$/.test(line)) fail('job-concurrency-unsupported');
     if (/^\s*(?:-\s+)?[\w-]+:\s*[|>][+-]?\s*(?:#.*)?$/.test(line)) scalarIndent = indent;
 
     if (/^\S/.test(line)) {

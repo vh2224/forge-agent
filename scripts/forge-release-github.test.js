@@ -26,14 +26,14 @@ function fixture(options = {}) {
       blob_sha256: value.blob_sha256, jobs: checks.expandJobs(value),
     }])) };
   const applicability = { candidate_sha: A, app_required: true, diff: { available: false, complete: false, paths: null } };
-  const state = { time: 0, calls: [], sleeps: [], runs: {}, jobs: {}, tags: {}, tagRef: null, release: null };
+  const state = { candidate, time: 0, calls: [], sleeps: [], runs: {}, jobs: {}, tags: {}, tagRef: null, release: null };
   for (const [key, workflowId, runId] of [['ci', 11, 101], ['app', 22, 202]]) {
     state.runs[key] = [{ id: runId, workflow_id: workflowId, path: policy.workflows[key].path,
       head_sha: A, head_branch: 'master', event: 'push', repository: clone(REPO), head_repository: clone(REPO),
       run_attempt: 2, status: 'completed', conclusion: 'success', created_at: '2026-10-20T00:00:00Z',
       run_started_at: '2026-10-20T00:01:00Z', updated_at: '2026-10-20T00:02:00Z' }];
     state.jobs[key] = sources.workflows[key].jobs.map((job, index) => ({ id: workflowId * 1000 + index,
-      run_id: runId, head_sha: A, name: job.name, status: 'completed', conclusion: 'success' }));
+      run_id: runId, head_sha: A, name: job.name, status: 'completed', conclusion: checks.expectedJobConclusion(key, job, state.runs[key][0], candidate, policy) }));
   }
   function page(url, rows, field) {
     const current = Number(url.searchParams.get('page')); const pages = Math.max(1, Math.ceil(rows.length / 100));
@@ -85,7 +85,10 @@ function fixture(options = {}) {
 function code(result, expected) { assert.strictEqual(result.allowed, false); assert(result.reasons.some(reason => reason.code === expected), JSON.stringify(result)); }
 function complete(state) {
   for (const runs of Object.values(state.runs)) for (const run of runs) { run.status = 'completed'; run.conclusion = 'success'; }
-  for (const jobs of Object.values(state.jobs)) for (const job of jobs) { job.status = 'completed'; job.conclusion = 'success'; }
+  for (const [key, jobs] of Object.entries(state.jobs)) for (const job of jobs) {
+    job.status = 'completed'; const semantic = checks.expandJobs(checks.POLICY.workflows[key]).find(expected => expected.name === job.name);
+    job.conclusion = checks.expectedJobConclusion(key, semantic, state.runs[key][0], state.candidate);
+  }
 }
 function pending(state) {
   state.runs.ci[0].status = 'in_progress'; state.runs.ci[0].conclusion = null;
@@ -100,9 +103,27 @@ function manyRuns(f, total) {
 }
 
 (async () => {
+  await test('github-pr-only-master-skips-are-present-exact-and-nonterminal', async () => {
+    const f = fixture(); const result = await f.collect(); assert(result.allowed);
+    const names = checks.expandJobs(checks.POLICY.workflows.ci).filter(job => job.kind === 'pr-only').map(job => job.name);
+    assert.strictEqual(names.length, 3);
+    for (const name of names) {
+      assert.strictEqual(result.facts.workflows.ci.jobs.find(job => job.name === name).conclusion, 'skipped');
+      for (const conclusion of ['success', 'failure', 'cancelled']) {
+        const bad = fixture(); bad.state.jobs.ci.find(job => job.name === name).conclusion = conclusion;
+        const refused = await bad.collect(); code(refused, 'job-not-success'); assert.strictEqual(refused.retryable, false);
+      }
+      const missing = fixture(); missing.state.jobs.ci = missing.state.jobs.ci.filter(job => job.name !== name);
+      code(await missing.collect(), 'current-attempt-coverage-incomplete');
+    }
+    const waiting = fixture(); pending(waiting.state); const current = await waiting.collect();
+    assert.strictEqual(current.allowed, false); assert.strictEqual(current.retryable, true);
+    const full = fixture(); full.state.jobs.ci.find(job => job.name.includes('shard 1/5')).conclusion = 'skipped';
+    code(await full.collect(), 'job-not-success');
+  });
   await test('github-complete-exact-sha-current-attempt-public-apis-and-get-only', async () => {
     const f = fixture(); const result = await f.collect(); assert(result.allowed, JSON.stringify(result));
-    assert.strictEqual(result.evaluation.checks.length, 33); assert.strictEqual(result.snapshot.api_version, github.API_VERSION);
+    assert.strictEqual(result.evaluation.checks.length, 36); assert.strictEqual(result.snapshot.api_version, github.API_VERSION);
     assert.strictEqual(result.snapshot.policy_sha256, checks.policyDigest()); assert(/^[a-f0-9]{64}$/.test(result.snapshot.sources_sha256));
     assert.strictEqual(result.snapshot.workflows.ci.semantic_jobs[0].key, 'operational-offline');
     assert(!Object.hasOwn(result.facts.workflows.ci.jobs[0], 'run_attempt')); assert(!Object.hasOwn(result.facts.workflows.ci.jobs[0], 'job_key'));
