@@ -325,6 +325,27 @@ async function assertNativeFileLockInteropData(){
  function leasesForCleanup(){const lease=require('./forge-unit-lease');lease.release(path.join(lab,'owner'),'execute-task/T01',leaseHeld.owner_token,leaseHeld.generation);}
 }
 
+async function assertLiveControlSenderReferenceData(){
+ // Original client/emitter/receiver with real HMAC and explicit OS/socket DATA.
+ // The separate own-Windows-Node probe establishes Node's native argv[0..1].
+ const vm=require('node:vm'),{EventEmitter}=require('node:events'),file=path.join(__dirname,'forge-native-host-bridge.js'),raw=fs.readFileSync(file,'utf8'),sourceHash=hash(raw),auth=readonlyBridgeData(),nativeDigest=require('./forge-code-roots').digest,win=path.win32;
+ const body=(a,b)=>{const start=raw.indexOf(a);assert(start>=0&&raw.indexOf(a,start+1)<0);const end=raw.indexOf(b,start);assert(end>start);return raw.slice(start,end);},helper=n=>{const rows=raw.split('\n').filter(l=>l.startsWith('function '+n+'('));assert.equal(rows.length,1);return rows[0];};
+ const node='C:\\fixture\\node.exe',bridge='C:\\fixture\\forge-native-host-bridge.js',reference='C:\\fixture\\channel\\attempt.json',session='DATA-control-session',keyBytes=Buffer.alloc(32,7),binary=Buffer.from('DATA-binary'),sid='DATA-only-SID',host={pid:7,started:'host-start',exe:node,sid},self={pid:8,ppid:7,started:'control-start',exe:node,sid};
+ const base={Buffer,path:win,__filename:bridge,process:{execPath:node},fail:code=>{throw Object.assign(Error(code),{code});}};
+ const emit=vm.runInNewContext(helper('liveShellAtom')+'\n'+helper('liveControlCommands')+'\nliveControlCommands',base),command=emit({referenceFile:reference}).accept;
+ const parseArgv=vm.runInNewContext('('+helper('liveArgv')+')',base),osArgs=Array.from(parseArgv(command.replaceAll("'",'"'))),argv=[node,bridge,...osArgs.slice(2)];assert.equal(argv[4],reference.replaceAll('\\','/'));
+ const socket=new EventEmitter(),writes=[];let copiedKey;
+ Object.assign(socket,{setTimeout(ms){assert.equal(ms,20000);return socket;},write(bytes){writes.push(JSON.parse(Buffer.from(bytes).toString('utf8')));return true;},end(){socket.emit('close');},destroy(error){if(error)socket.emit('error',error);socket.emit('close');}});
+ const moduleData={},context={...base,module:moduleData,require:{main:moduleData},process:{execPath:node,argv,execArgv:[],pid:self.pid,env:{FORGE_CLAUDE_OWNER_SESSION_ID:session}},liveProcess:()=>self,liveKeyDirectory:()=>win.dirname(reference),livePair:()=>[{},{}],read:p=>p.endsWith('ingress.key')?Buffer.from(keyBytes):binary,copyBuffer:b=>(copiedKey=Buffer.from(b)),net:{connect:()=>socket},LIMIT:{header:4096},json:v=>Buffer.from(JSON.stringify(v)+'\n'),parse:b=>JSON.parse(b.toString('utf8')),hash,nativeDigest,LIVE_DOMAIN:'DATA-control-domain',unverifiedPrechallengeRefusal:auth.unverifiedPrechallengeRefusal,checkLiveMac:auth.checkLiveMac,macLive:auth.macLive,receiveReadyFrame:()=>assert.fail('No ready frame in DATA test')};
+ const client=vm.runInNewContext('('+body('function liveControlClient(','\n\n\nfunction liveRuntimeHome(')+')',context),ref={attempt_id:'a',dispatch_id:'d',request_sha256:'r',host_session_sha256:nativeDigest(session),endpoint:'DATA-pipe'},pending=client(ref,'accept');socket.emit('connect');
+ const challenge={protocol_version:1,kind:'native-host-live-control-challenge',command:'accept',binding:{attempt_id:'a',dispatch_id:'d',request_sha256:'r',session_sha256:ref.host_session_sha256},nonce:'DATA-nonce',sequence:1,tool_use_id:'DATA-tool'};socket.emit('data',Buffer.from(JSON.stringify({...challenge,server_mac:auth.macLive(keyBytes,{domain:'DATA-control-domain/challenge',...challenge}).toString('hex')})+'\n'));
+ assert.equal(writes.length,2);const packet=writes[1];auth.checkLiveMac(keyBytes,packet.authentication,packet.mac);const sender=packet.authentication.sender,expected=[node,bridge,'accept','--attempt',reference];assert.equal(sender.argv_sha256,nativeDigest(expected),'Actual original client normalizes only the emitted reference path');
+ const receiver=vm.runInNewContext('('+body('function verifyControlSender(','\nfunction serveLiveControl(')+')',{...base,closed:auth.nativeFileLockData.closed,liveArgv:parseArgv,liveProcess:pid=>pid===self.pid?{...self,command_line:command.replaceAll("'",'"')}:host,read:()=>binary,hash,nativeDigest,binaryPin:(file,digest)=>{assert.equal(file,node);assert.equal(digest,hash(binary));}}),row={referenceFile:reference,enrollment:{observation:{host_session:session},bootstrap:{pid:host.pid,started:host.started,exe_sha256:hash(binary),sid_sha256:hash(sid)}}};
+ receiver(row,sender,'accept');const foreign=[...expected];foreign[4]=win.join(win.dirname(reference),'foreign.json');assert.throws(()=>receiver(row,{...sender,argv_sha256:nativeDigest(foreign)},'accept'),e=>e.code==='native-host-live-control-source');
+ const response={protocol_version:1,ack:'live-control-retained',phase:'DATA-retained',ready:false};socket.emit('data',Buffer.from(JSON.stringify({...response,server_mac:auth.macLive(keyBytes,{domain:'DATA-control-domain/ack',nonce:challenge.nonce,sequence:1,response}).toString('hex')})+'\n'));assert.equal((await pending).ack,'live-control-retained');assert(copiedKey.every(n=>n===0));assert.equal(hash(fs.readFileSync(file)),sourceHash);
+ console.log('PASS native live control canonical Windows reference and foreign-reference refusal DATA TEST');
+}
+
 async function assertLiveIPCTimeoutDiagnostics(){
  // ORIGINAL client/server bodies with a closed DATA socket/clock, real HMAC,
  // and explicit owner/OS callbacks. No Native producer/admission is fabricated.
@@ -812,6 +833,7 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
   await assertOwnerLocatorHookPhases();
   await assertAgentMaterializationData();
   await assertSynchronousPreludeWiring();await assertPreAckBindingAndWindowData();
+  await assertLiveControlSenderReferenceData();
   await assertLiveIPCTimeoutDiagnostics();
   assertBridgeCohortSelectors();
   await assertChannelACLAndPrimaryFailure();
