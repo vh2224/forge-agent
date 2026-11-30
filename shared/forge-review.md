@@ -605,8 +605,8 @@ likely to hide a defect. The policy object from Step 1.5 already carries the spl
 ```bash
 REVIEW_SHARDS=$(node -e "process.stdout.write(String((JSON.parse(process.argv[1]).shards||[]).length))" "$REVIEW_POLICY")
 shard_files() { node -e "process.stdout.write(((JSON.parse(process.argv[1]).shards||[])[Number(process.argv[2])]||{files:[]}).files.join(' '))" "$REVIEW_POLICY" "$1"; }
-shard_dispatchable() { node -e "const shard=(JSON.parse(process.argv[1]).shards||[])[Number(process.argv[2])];process.stdout.write(String(!!shard && (process.argv[3] === 'claude' || shard.dispatchable !== false)))" "$REVIEW_POLICY" "$1" "$2"; }
-shard_blocked_count() { node -e "const native=process.argv[2] === 'claude';process.stdout.write(String((JSON.parse(process.argv[1]).shards||[]).filter(shard => !shard || (!native && shard.dispatchable === false)).length))" "$REVIEW_POLICY" "$1"; }
+shard_dispatchable() { node -e "const shard=(JSON.parse(process.argv[1]).shards||[])[Number(process.argv[2])];const native=process.argv[3] === 'claude';process.stdout.write(String(!!shard && (native ? shard.measurement_complete === true || !Object.hasOwn(shard, 'measurement_complete') : shard.measurement_complete === true && shard.dispatchable !== false)))" "$REVIEW_POLICY" "$1" "$2"; }
+shard_blocked_count() { node -e "const native=process.argv[2] === 'claude';process.stdout.write(String((JSON.parse(process.argv[1]).shards||[]).filter(shard => !shard || (native ? shard.measurement_complete !== true && Object.hasOwn(shard, 'measurement_complete') : shard.measurement_complete !== true || shard.dispatchable === false)).length))" "$REVIEW_POLICY" "$1"; }
 REVIEW_BLOCKED_SHARDS=$(shard_blocked_count "$CHALLENGER")
 ```
 
@@ -623,9 +623,15 @@ engine's size-blocked count with `shard_blocked_count "$CHALLENGER"`.
 A missing shard or unavailable review is still incomplete coverage on any engine.
 Never filter the roster and then recompute `REVIEW_SHARDS` from the survivors.
 
-The line estimate comes from numstat/review lines; it does not prove that an
-unflagged serialized diff fits. The external challengers' actual 4000-line input
-guard remains authoritative, including framing and binary/untracked uncertainty.
+Sharding now uses complete standalone serialized-diff line measurements from the
+same Git/SVN serializers as DIFF_CMD, including headers, context, untracked framing
+and the final split('\n') empty line. Their sum is a conservative upper bound for a
+joined shard, not an exact concatenated count; added/deleted remain statistics.
+External dispatch requires this complete measurement and a bound at most4000.
+Legacy estimated policy rows must be recollected before any external challenger.
+Missing or failed measurement marks coverage unavailable and blocks every engine
+before the Native size exception; legacy rows without an explicit false flag keep
+the existing Native contract. The actual4000-line challenger guard remains authoritative.
 Native Claude keeps its existing agent/model/context contract; this change adds
 no `max_lines` override, timeout, alias or provider retry.
 There is no supported hunk-range split in this procedure: keep the file whole

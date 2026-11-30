@@ -125,7 +125,8 @@ function gitState(cwd, base = 'HEAD') {
     if (isGsdPath(rel)) { gsdExcluded++; return false; }
     safeGitPath(cwd, rel, { missing: true }); return true;
   }).sort();
-  return { ok: true, versioned: keep(tracked), untracked: keep(fresh), gsdExcluded, revision };
+  try { return { ok: true, versioned: keep(tracked), untracked: keep(fresh), gsdExcluded, revision }; }
+  catch (error) { error.review_paths = [...new Set([...tracked, ...fresh])].filter(rel => !isGsdPath(rel)).sort(); throw error; }
 }
 function gitDiff(cwd, scope, revision) {
   let out = '';
@@ -172,7 +173,7 @@ function svn(cwd, args) {
     env: { ...process.env, LC_ALL: 'C' },
   });
   return {
-    ok: result.status === 0,
+    ok: result.status === 0 && !result.error && !result.signal,
     status: result.status,
     stdout: result.stdout || '',
     stderr: result.stderr || '',
@@ -421,7 +422,7 @@ function batched(paths) {
   return batches;
 }
 
-function versionedDiff(cwd, paths) {
+function versionedDiff(cwd, paths, measurement = {}) {
   let out = '';
   for (const batch of batched(paths)) {
     // Targets are literal — see the peg-revision note in the file header. `--`
@@ -431,9 +432,11 @@ function versionedDiff(cwd, paths) {
     // A failed batch is reported inline rather than dropped: a path missing from
     // a review must never be missing silently (that is the peg-revision failure
     // mode this program exists to prevent).
-    if (!result.ok && result.stderr.trim()) {
-      out += `\n### forge-review-diff: svn diff failed for ${batch.length} path(s): ${result.stderr.trim().split('\n')[0]}\n`;
+    if (!result.ok) {
+      measurement.complete = false;
+      out += `\n### forge-review-diff: svn diff failed for ${batch.length} path(s)\n`;
     }
+    if (result.stdout.split(/\r?\n/).includes(BINARY_NOTICE)) measurement.complete = false;
   }
   return out;
 }
@@ -444,18 +447,24 @@ const BINARY_NOTICE = 'Cannot display: file marked as a binary type.';
  * `svn diff` cannot show an unversioned file, so the added-file hunk is
  * reconstructed here in the same shape SVN emits for an add.
  */
-function untrackedDiff(cwd, paths) {
+function untrackedDiff(cwd, paths, measurement = {}) {
   let out = '';
   for (const rel of paths) {
     const abs = path.resolve(cwd, rel);
     let data;
-    try { data = fs.readFileSync(abs); } catch { continue; }
+    try { data = fs.readFileSync(abs); } catch {
+      measurement.complete = false;
+      out += `Index: ${rel}\n### forge-review-diff: new file unavailable\n`;
+      continue;
+    }
     const header = `Index: ${rel}\n${'='.repeat(67)}\n`;
     if (data.includes(0)) {
+      measurement.complete = false;
       out += `${header}${BINARY_NOTICE}\n\n`;
       continue;
     }
     if (data.length > MAX_UNTRACKED_BYTES) {
+      measurement.complete = false;
       out += `${header}### forge-review-diff: new file omitted, ${data.length} bytes exceeds the ${MAX_UNTRACKED_BYTES}-byte cap\n\n`;
       continue;
     }
@@ -493,31 +502,62 @@ function parseArgs(argv) {
   return args;
 }
 
-// Cost and sharding use the same reconstructed SVN diff as the reviewer.
-function collectDiffEntries(cwd, scopeFile) {
-  const state = changedEntries(cwd);
-  if (!state.ok) return { ok: false, entries: [], warning: state.error };
-  let scope;
-  try { scope = computeScope({ versioned: state.versioned, untracked: expandUntracked(cwd, state.untracked),
-    manifest: new Set(scopeFile ? readPathsFile(scopeFile) : []), only: [] }); }
-  catch (error) { return { ok: false, entries: [], warning: error.message }; }
-  const text = versionedDiff(cwd, scope.versioned) + untrackedDiff(cwd, scope.untracked);
-  const entries = new Map();
-  let current = null;
-  for (const line of text.split(/\r?\n/)) {
-    if (line.startsWith('Index: ')) {
-      const file = normalize(line.slice(7));
-      current = entries.get(file) || { file, added: 0, deleted: 0, binary: false, review_lines: 0 };
-      entries.set(file, current);
-    }
-    if (!current) continue;
-    current.review_lines++;
-    if (line.startsWith('+') && !line.startsWith('+++')) current.added++;
-    if (line.startsWith('-') && !line.startsWith('---')) current.deleted++;
-    if (line === BINARY_NOTICE || line.includes('new file omitted,')) current.binary = true;
+// The CLI and planner share inventory, scope and exact diff serialization.
+function collectReviewDiff(cwd, args = {}) {
+  const vcs = detectVcs(cwd);
+  if (!['git', 'svn'].includes(vcs)) throw new Error('review-vcs-unavailable');
+  const state = vcs === 'git' ? gitState(cwd, typeof args.base === 'string' ? args.base : 'HEAD') : changedEntries(cwd);
+  if (!state.ok) throw new Error('review-state-unavailable');
+  const manifest = new Set();
+  if (typeof args['paths-file'] === 'string') for (const p of readPathsFile(args['paths-file'])) manifest.add(p);
+  if (typeof args['unit-dir'] === 'string') for (const p of collectUnitDeclaredPaths(path.resolve(args['unit-dir']), cwd)) manifest.add(p);
+  try {
+    const untracked = vcs === 'git' ? state.untracked : expandUntracked(cwd, state.untracked);
+    const scope = computeScope({ versioned: state.versioned, untracked, manifest, only: args.only || [] });
+    return { vcs, state, manifest, scope };
+  } catch (error) { error.review_paths = [...new Set([...state.versioned, ...state.untracked])].sort(); throw error; }
+}
+
+function serializeReviewDiff(cwd, collection, scope = collection.scope) {
+  const measurement = { complete: true };
+  const text = collection.vcs === 'git' ? gitDiff(cwd, scope, collection.state.revision)
+    : versionedDiff(cwd, scope.versioned, measurement) + untrackedDiff(cwd, scope.untracked, measurement);
+  return { text, complete: measurement.complete };
+}
+
+function collectDiffEntries(cwd, scopeFile, base = 'HEAD') {
+  let collection;
+  try { collection = collectReviewDiff(cwd, { base, 'paths-file': scopeFile }); }
+  catch (error) {
+    const files = Array.isArray(error.review_paths) ? error.review_paths : [];
+    return { ok: false, entries: files.map(file => ({ file, added: 0, deleted: 0, binary: true,
+      review_lines: null, measurement_complete: false })), ...(files.length ? { scope_files: files } : {}),
+      warning: 'review-diff-measurement-unavailable' };
   }
-  const warning = text.includes('### forge-review-diff:') ? 'svn-review-diff-incomplete' : null;
-  return { ok: warning === null, entries: [...entries.values()], warning };
+  const files = [...collection.scope.versioned, ...collection.scope.untracked].sort(), entries = [];
+  let complete = true;
+  for (const file of files) {
+    const entry = { file, added: 0, deleted: 0, binary: false,
+      review_lines: null, measurement_complete: false };
+    const scope = { versioned: collection.scope.versioned.includes(file) ? [file] : [],
+      untracked: collection.scope.untracked.includes(file) ? [file] : [] };
+    try {
+      const rendered = serializeReviewDiff(cwd, collection, scope);
+      for (const line of rendered.text.split(/\r?\n/)) {
+        if (line.startsWith('+') && !line.startsWith('+++')) entry.added++;
+        if (line.startsWith('-') && !line.startsWith('---')) entry.deleted++;
+      }
+      entry.measurement_complete = rendered.complete;
+      // Summing standalone split counts is an upper bound, not an exact joined count.
+      if (rendered.complete) entry.review_lines = rendered.text.split('\n').length;
+      entry.binary = !rendered.complete;
+    } catch { entry.binary = true; }
+    entry.review_line_count_kind = entry.measurement_complete ? 'serialized-diff-upper-bound' : 'unavailable';
+    complete = complete && entry.measurement_complete;
+    entries.push(entry);
+  }
+  return { ok: complete, entries, scope_files: files,
+    warning: complete ? null : 'review-diff-measurement-unavailable' };
 }
 
 function main(argv) {
@@ -548,23 +588,7 @@ Diffs against BASE; the SVN baseline marker is intentionally inert (see header).
     return 2;
   }
 
-  const state = vcs === 'git' ? gitState(cwd, typeof args.base === 'string' ? args.base : 'HEAD') : changedEntries(cwd);
-  if (!state.ok) {
-    process.stderr.write(`forge-review-diff: ${state.error}\n`);
-    return 2;
-  }
-
-  const manifest = new Set();
-  if (typeof args['paths-file'] === 'string') for (const p of readPathsFile(args['paths-file'])) manifest.add(p);
-  if (typeof args['unit-dir'] === 'string') for (const p of collectUnitDeclaredPaths(path.resolve(args['unit-dir']), cwd)) manifest.add(p);
-
-  const untrackedFiles = vcs === 'git' ? state.untracked : expandUntracked(cwd, state.untracked);
-  const scope = computeScope({
-    versioned: state.versioned,
-    untracked: untrackedFiles,
-    manifest,
-    only: args.only,
-  });
+  const { state, manifest, scope } = collectReviewDiff(cwd, args);
 
   if (args['scope-report']) {
     process.stdout.write(JSON.stringify({
@@ -586,8 +610,10 @@ Diffs against BASE; the SVN baseline marker is intentionally inert (see header).
     return 0;
   }
 
-  process.stdout.write(vcs === 'git' ? gitDiff(cwd, scope, state.revision) : versionedDiff(cwd, scope.versioned) + untrackedDiff(cwd, scope.untracked));
-  return 0;
+  const rendered = serializeReviewDiff(cwd, { vcs, state, scope });
+  process.stdout.write(rendered.text);
+  if (!rendered.complete) process.stderr.write('forge-review-diff: review-diff-measurement-unavailable\n');
+  return rendered.complete ? 0 : 2;
 }
 
 module.exports = {

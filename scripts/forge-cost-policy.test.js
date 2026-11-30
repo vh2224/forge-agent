@@ -23,7 +23,9 @@ function test(name, fn) {
   process.stdout.write(`  ✓ ${name}\n`);
 }
 
-const file = (name, added = 10, deleted = 0) => ({ file: name, added, deleted, binary: false });
+// Pure planner fixtures declare synthetic complete line bounds; collection tests measure real diff bytes.
+const file = (name, added = 10, deleted = 0) => ({ file: name, added, deleted, binary: false,
+  review_lines: added + deleted || 1, measurement_complete: true, review_line_count_kind: 'serialized-diff-upper-bound' });
 
 test('parseNumstat handles text and binary rows', () => {
   assert.deepStrictEqual(parseNumstat('12\t3\tsrc/a.js\n-\t-\tassets/a.png\n'), [
@@ -257,7 +259,7 @@ test('oversized whole-file and combined shards retain coverage but are explicitl
   const single = planReviewShards([file('data/big.json', 23000)])[0];
   assert.deepStrictEqual(single.files, ['data/big.json']);
   assert.strictEqual(single.oversized, true); assert.strictEqual(single.dispatchable, false);
-  assert.strictEqual(single.max_diff_lines, 4000); assert.strictEqual(single.line_count_kind, 'estimate');
+  assert.strictEqual(single.max_diff_lines, 4000); assert.strictEqual(single.line_count_kind, 'serialized-diff-upper-bound');
   const combined = planReviewShards(many(30, 1000));
   const dispatchable = combined.filter(row => row.dispatchable);
   assert.strictEqual(combined.length, 6, 'the overflow shard counts toward the cap');
@@ -268,7 +270,8 @@ test('oversized whole-file and combined shards retain coverage but are explicitl
   assert.strictEqual(new Set(combined.flatMap(row => row.files)).size, 30);
   assert.strictEqual(combined.flatMap(row => row.files).length, 30);
   const binary = planReviewShards([{ file: 'a.png', binary: true }])[0];
-  assert.strictEqual(binary.dispatchable, true); assert.strictEqual(binary.line_count_kind, 'estimate');
+  assert.strictEqual(binary.dispatchable, false); assert.strictEqual(binary.measurement_complete, false);
+  assert.strictEqual(binary.line_count_kind, 'estimate');
 });
 
 test('#537: an over-capacity diff keeps small files dispatchable and blocks only the overflow', () => {
@@ -346,6 +349,21 @@ test('review procedure applies engine-specific size eligibility and preserves or
     assert.strictEqual(project(large, 9, engine), 'false', 'missing original row is never covered');
     assert.strictEqual(blockedCount([null], engine), 1);
   }
+  for (const engine of ['claude', 'codex', 'gemini']) {
+    const unavailable = [{ ...large[0], measurement_complete: false }];
+    assert.strictEqual(project(unavailable, 0, engine), 'false');
+    assert.strictEqual(blockedCount(unavailable, engine), 1);
+  }
+  const legacyNative = [{ ...large[0] }]; delete legacyNative[0].measurement_complete;
+  assert.strictEqual(project(legacyNative, 0, 'claude'), 'true');
+  assert.strictEqual(blockedCount(legacyNative, 'claude'), 0);
+  for (const engine of ['codex', 'gemini']) {
+    assert.strictEqual(project(legacyNative, 0, engine), 'false', 'legacy estimates need recollection for external review');
+    assert.strictEqual(blockedCount(legacyNative, engine), 1);
+    const legacySmall = [{ ...small[0] }]; delete legacySmall[0].measurement_complete;
+    assert.strictEqual(project(legacySmall, 0, engine), 'false');
+    assert.strictEqual(blockedCount(legacySmall, engine), 1);
+  }
   const rows = planReviewShards([file('data/big.json', 23000), file('src/small.js', 900)]);
   assert.strictEqual(rows.length, 2); assert.deepStrictEqual(rows[1].files, ['src/small.js']);
   assert.strictEqual(project(rows, 0, 'codex'), 'false'); assert.strictEqual(project(rows, 1, 'codex'), 'true');
@@ -370,6 +388,18 @@ test('review procedure applies engine-specific size eligibility and preserves or
   assert(source.includes('Do not clear global missing coverage merely because one'));
 });
 
+test('#540 missing measurements retain whole-file coverage without poisoning valid measured bins', () => {
+  const inputs = [file('src/measured.js', 40), { file: 'src/missing.js', added: 5 },
+    { ...file('src/failed.js', 20), measurement_complete: false }];
+  const shards = planReviewShards(inputs);
+  assert(shards.length <= 6);
+  assert(shards.some(row => row.dispatchable && row.files.includes('src/measured.js')));
+  const unavailable = shards.filter(row => !row.measurement_complete);
+  assert(unavailable.length && unavailable.every(row => !row.dispatchable));
+  assert.deepStrictEqual(shards.flatMap(row => row.files).sort(), inputs.map(row => row.file).sort());
+  assert.deepStrictEqual(planReviewShards(inputs), shards);
+});
+
 test('planning estimates never replace the actual unchanged challenger 4000-line guard', () => {
   const source = fs.readFileSync(path.join(__dirname, 'forge-xllm.js'), 'utf8');
   const limit = source.match(/const MAX_DIFF_LINES = (\d+);/); assert(limit);
@@ -380,8 +410,9 @@ test('planning estimates never replace the actual unchanged challenger 4000-line
   const context = { MAX_DIFF_LINES: Number(limit[1]), MAX_BUFFER: 16 * 1024 * 1024,
     execSync() { return output; } };
   require('vm').runInNewContext(source.slice(start, end) + '\nthis.acquire = acquireDiff;', context);
-  const estimated = planReviewShards([file('src/framed.js', 3900)])[0];
-  assert.strictEqual(estimated.dispatchable, true); assert.strictEqual(estimated.line_count_kind, 'estimate');
+  const estimated = planReviewShards([{ file: 'src/framed.js', added: 3900 }])[0];
+  assert.strictEqual(estimated.dispatchable, false); assert.strictEqual(estimated.measurement_complete, false);
+  assert.strictEqual(estimated.line_count_kind, 'estimate');
   assert.throws(() => context.acquire('fixture', 'private-fixture'), error =>
     error.code === 'review-diff-too-large' && error.provider_called === false);
   output = Array.from({ length: 4000 }, () => '+line').join('\n');

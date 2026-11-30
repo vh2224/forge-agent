@@ -249,12 +249,12 @@ function appServerInputCodes() {
 // Only adapter vocabulary and re-sanitized diagnostic fields cross the CLI.
 // A local process/elapsed duration does not establish a remote provider call.
 function reviewFailureDiagnostic(error = {}) {
-  const safeDiagnostic = diagnostic(error.code === 'review-diff-too-large' ? error.code : error.diagnostic?.reason, error.diagnostic);
+  const safeDiagnostic = diagnostic(['review-diff-too-large', 'review-diff-command-failed'].includes(error.code) ? error.code : error.diagnostic?.reason, error.diagnostic);
   const timeRefusalCodes = require('./forge-milestone-time-admission').TRANSPORT_REFUSAL_CODES;
   const knownCodes = [...Object.values(CLAUDE_SIDECAR_REASON_CODES),
     'procedure-manifest-missing', 'procedure-manifest-invalid', 'procedure-file-unreadable',
     'procedure-module-pending', 'procedure-integrity-mismatch', 'procedure-phase-unmapped',
-    'review-prefs-invalid', 'review-effort-invalid', 'review-diff-too-large', 'effort-transport-unsupported',
+    'review-prefs-invalid', 'review-effort-invalid', 'review-diff-too-large', 'review-diff-command-failed', 'effort-transport-unsupported',
     'effort-unsupported-by-model', 'native-effort-binding-missing', 'invalid-native-invocation-input',
     'native-capabilities-missing', 'native-tool-unavailable', 'native-capabilities-invalid',
     'native-host-unsupported', 'native-model-unsupported', 'native-effort-unsupported',
@@ -483,11 +483,17 @@ function parseArgs(argv) {
 function acquireDiff(diffCmd, cwd) {
   let out = '';
   try {
-    out = execSync(diffCmd, { cwd, shell: true, encoding: 'utf8', maxBuffer: MAX_BUFFER });
+    out = execSync(diffCmd, { cwd, shell: true, encoding: 'utf8', maxBuffer: MAX_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
-    // Command may exit non-zero on some diff tools (e.g. git diff --exit-code) —
-    // treat stdout captured so far as best-effort; empty diff is a valid outcome.
-    out = (e && e.stdout) ? String(e.stdout) : '';
+    // Preserve the git diff --exit-code convention only when input was actually
+    // captured. Any stderr on a nonzero exit is conservatively a failure.
+    const stdout = (e && e.stdout) ? String(e.stdout) : '';
+    const stderr = (e && e.stderr) ? String(e.stderr) : '';
+    if (!e || e.status !== 1 || e.code || e.signal || !stdout.trim() || stderr.length) {
+      throw Object.assign(new Error('Review diff command failed.'),
+        { code: 'review-diff-command-failed', provider_called: false });
+    }
+    out = stdout;
   }
   const lines = out.split('\n');
   if (lines.length > MAX_DIFF_LINES) {
