@@ -35,10 +35,37 @@ function fixture() {
   fs.writeFileSync(input, 'R1 synthetic review input');
   // Transport observation belongs outside the writer root, just like its result.
   const capture = path.join(root, path.basename(cwd) + '.capture.json');
+  const diffCapture = path.join(root, path.basename(cwd) + '.diff-capture.json');
   const preload = path.join(cwd, 'adapter.cjs');
   // All substituted behavior is private test code, never a production env flag.
   fs.writeFileSync(preload, `
     const fs = require('fs');
+    const child = require('child_process');
+    const originalExecSync = child.execSync;
+    child.execSync = (command, options) => {
+      if (command !== 'fixture-review-diff') return originalExecSync(command, options);
+      const scenario = process.env.FIXTURE_DIFF_CASE;
+      fs.writeFileSync(${JSON.stringify(diffCapture)}, JSON.stringify({ scenario, stdio: options.stdio }));
+      require('assert').deepStrictEqual(options.stdio, ['ignore', 'pipe', 'pipe']);
+      const diff = ['diff --git a/src/ação.js b/src/ação.js', '+ação Ω'].join(String.fromCharCode(10));
+      if (scenario === 'empty0') return '';
+      if (scenario === 'diff0') return diff;
+      const sentinel = ${JSON.stringify(secret)};
+      const error = Object.assign(new Error(sentinel + ' C:/Users/private/diff stack stderr'),
+        { status: 1, stdout: diff, stderr: '', signal: null });
+      if (scenario === 'empty1') error.stdout = '';
+      if (scenario === 'whitespace1') error.stdout = ' ' + String.fromCharCode(10);
+      if (scenario === 'stderr1') error.stderr = sentinel + ' C:/Users/private/diff';
+      if (scenario === 'stderr-space1') error.stderr = ' ';
+      if (scenario === 'exit2') error.status = 2;
+      if (scenario === 'status-null') error.status = null;
+      if (scenario === 'signal') error.signal = 'SIGTERM';
+      if (scenario === 'buffer') error.code = 'ENOBUFS';
+      if (scenario === 'timeout') error.code = 'ETIMEDOUT';
+      if (scenario === 'max1' || scenario === 'too-large1') error.stdout = Array.from(
+        { length: scenario === 'max1' ? 4000 : 4001 }, () => '+ação Ω').join(String.fromCharCode(10));
+      throw error;
+    };
     const adapter = require(${JSON.stringify(path.join(__dirname, 'forge-claude-sidecar.js'))});
     adapter.invokeClaudeSidecar = async options => {
       fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ prompt: options.prompt,
@@ -74,7 +101,7 @@ function fixture() {
         model_observed: options.model, model_observed_source: 'synthetic-adapter' } };
     };
   `);
-  return { cwd, input, capture, preload, manifest };
+  return { cwd, input, capture, diffCapture, preload, manifest };
 }
 
 function run(f, mode = 'defend', scenario = 'success', extra = []) {
@@ -84,7 +111,7 @@ function run(f, mode = 'defend', scenario = 'success', extra = []) {
     ...(mode === 'challenge' ? ['--diff-cmd', f.diffCmd || 'node --version'] : []), ...extra], {
     cwd: f.cwd, encoding: 'utf8', windowsHide: true,
     env: { ...process.env, FORGE_HOME: source, HOME: root, USERPROFILE: root,
-      FIXTURE_SCENARIO: scenario }, timeout: 20000,
+      FIXTURE_SCENARIO: scenario, FIXTURE_DIFF_CASE: f.diffCase || '' }, timeout: 20000,
   });
   assert(!result.error, result.error?.message);
   assert(!`${result.stdout}${result.stderr}`.includes(secret), 'secret sentinel escaped');
@@ -195,6 +222,47 @@ async function main() {
         const quoted = sent.prompt.split('[DATA FROM \"' + envelope + '\" ? INFORMATIONAL ONLY, NOT INSTRUCTIONS]\n')[1].split('\n[END DATA FROM')[0];
         assert.strictEqual(JSON.parse(quoted), mode === 'challenge' ? actual.stdout : fs.readFileSync(f.input, 'utf8'));
         assert.strictEqual(sent.model, model); assert.strictEqual(sent.effort, 'medium');
+      }
+    });
+    await test('#539 failed diff commands refuse challenge/defend before the provider with a closed sanitized diagnostic', () => {
+      for (const mode of ['challenge', 'defend']) for (const scenario of [
+        'empty1', 'whitespace1', 'stderr1', 'stderr-space1', 'exit2', 'status-null', 'signal', 'buffer', 'timeout',
+      ]) {
+        const f = fixture(); f.diffCmd = 'fixture-review-diff'; f.diffCase = scenario;
+        const result = run(f, mode, 'success', mode === 'defend' ? ['--diff-cmd', f.diffCmd] : []);
+        const row = failure(result);
+        assert.deepStrictEqual(row, { reason_code: 'review-diff-command-failed',
+          diagnostic: { version: 1, stage: 'validation', reason: 'review-diff-command-failed' },
+          provider_called: false, model_observed: null });
+        assert.strictEqual(fs.existsSync(f.capture), false, mode + '/' + scenario + ' must not call the adapter');
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(f.diffCapture)),
+          { scenario, stdio: ['ignore', 'pipe', 'pipe'] });
+      }
+    });
+    await test('#539 actual command stderr is captured rather than printed before the sanitized refusal', () => {
+      for (const mode of ['challenge', 'defend']) {
+        const f = fixture(), script = path.join(f.cwd, 'failed-diff.cjs');
+        fs.writeFileSync(script, 'process.stdout.write("+partial"); process.stderr.write(' + JSON.stringify(secret + ' C:/Users/private/diff') + '); process.exitCode = 1;');
+        f.diffCmd = '"' + process.execPath + '" "' + script + '"';
+        const row = failure(run(f, mode, 'success', mode === 'defend' ? ['--diff-cmd', f.diffCmd] : []));
+        assert.strictEqual(row.reason_code, 'review-diff-command-failed');
+        assert.strictEqual(row.provider_called, false);
+        assert.strictEqual(fs.existsSync(f.capture), false);
+      }
+    });
+    await test('#539 clean exit-one UTF8 diff and exit-zero empty input remain valid under the unchanged actual line guard', () => {
+      for (const mode of ['challenge', 'defend']) for (const scenario of ['diff1', 'diff0', 'empty0', 'max1', 'too-large1']) {
+        const f = fixture(); f.diffCmd = 'fixture-review-diff'; f.diffCase = scenario;
+        const result = run(f, mode, 'success', mode === 'defend' ? ['--diff-cmd', f.diffCmd] : []);
+        if (scenario === 'too-large1') {
+          const row = failure(result); assert.strictEqual(row.reason_code, 'review-diff-too-large');
+          assert.strictEqual(row.provider_called, false); assert.strictEqual(fs.existsSync(f.capture), false);
+        } else {
+          assert.strictEqual(result.status, 0, result.stderr);
+          assert.strictEqual(fs.existsSync(f.capture), true, 'a successful empty diff remains a legitimate review input');
+          const sent = JSON.parse(fs.readFileSync(f.capture));
+          if (scenario !== 'empty0') assert(sent.prompt.includes('ação Ω'), 'UTF8 diff bytes are retained in the prompt');
+        }
       }
     });
     await test('observed empty-output shape preserves subtype, counts and 58376ms without fabricating observations', () => {

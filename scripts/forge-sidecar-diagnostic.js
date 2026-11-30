@@ -34,6 +34,7 @@ const REASONS = Object.freeze({
   'host-observation-failed': 'adapter', 'verification-capture-failed': 'verification',
   'adapter-failed': 'adapter', 'anomalous-silence': 'transport',
   'review-diff-too-large': 'validation',
+  'review-diff-command-failed': 'validation',
   'codex-readonly-context-unsupported': 'capability',
   'unsupported-sidecar-unit': 'capability',
   'budget-exceeded-while-active': 'transport', 'duplicate-terminal':'envelope', 'event-after-terminal':'envelope',

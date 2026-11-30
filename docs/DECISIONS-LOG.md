@@ -1032,3 +1032,16 @@ Issue533/PR534: retain Pedro's artifact-advisory implementation and require an o
 Issue536: keep API2026 as the reader default. Permit API2022 only for an exact canonical same-repository PR-detail GET in the authenticated reader session, sharing the same counters and caps. Use it for both initial and freshness PR reads because API2026 removed merge_commit_sha. Preserve the exact merge identity guard and all release gates.
 
 Verification at provenance preparation remains pending: six directly affected existing suites, independent functional reviews and final data review. The new532 regression covers bounded original-owner transfer, fresh JSON bindings and immutable custody; unchanged downstream434/436 and510 suites cover replay/completion separately. It does not claim a new end-to-end live provider run. A directed Claude fixture passed without a provider call; independent read-only536 evidence verified the real PR531 full-run reuse with the proposed reader. Hosted CI, merge, publication and installation require their own observed evidence. No suite, shard, timeout or byte cap is added or widened.
+
+
+## 2026-11-30 — Fail closed on unavailable review input and measure serialized whole-file shard bounds
+
+Problem (issues539/540): a failed diff command could become empty or partial review input, and numstat omitted headers/context/framing from the4000-line challenger budget. A clean verdict on missing input and an estimated shard admission are not evidence of complete coverage.
+
+Decision: challenge/defend capture command stdout/stderr through pipes and refuse failures before the provider with a closed sanitized diagnostic. Only exit1 with nonblank stdout and no stderr, operational error or signal retains the git diff --exit-code convention. Exit0 with an empty diff remains valid; a policy.lines>0 restriction is outside this scope. Rebuttal adds no diff acquisition.
+
+Git/SVN policy collection and CLI rendering share the same inventory, scope and serializers. Per-file split(newline).length measurements include headers, context, untracked framing and final empty line. Summing standalone counts is a conservative upper bound for a joined shard, not an exact concatenated count; added/deleted remain statistics. Keep files whole, cap6 and actual4000 guard, explicit overflow and original coverage indices. No margin heuristic or larger budget is introduced.
+
+External challengers require a complete measured bound; legacy estimated rows require recollection. Failed/unavailable measurement blocks every engine and remains incomplete coverage. Native keeps its existing valid oversized allowance and legacy rows without the new field; this does not alter Native effort/model binding, routing, timeouts or provider recovery.
+
+Verification is pending at preparation: four existing scoped suites, independent final code/data review and the hosted delivery gates. Fixtures cover command failure/signal/partial output and sanitized no-provider refusal, Git/SVN serialized parity, the numstat3872 case, measured packing and legacy Native/external coverage rules. No new provider run, broad local suite, hosted approval, installation or human acceptance is claimed.

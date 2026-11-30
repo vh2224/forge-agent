@@ -139,19 +139,32 @@ function collectDiff(cwd, base, scopeFile) {
           entries.push({ file: relative, added, deleted: 0, binary });
           seen.add(relative);
         } catch {
+          entries.push({ file: relative, added: 0, deleted: 0, binary: true });
+          seen.add(relative);
           warning = warning || `untracked-stat-failed:${relative}`;
         }
       }
     } else {
       warning = warning || untracked.stderr.trim() || 'git-untracked-scan-failed';
     }
-    const usable = diff.ok || (untracked.ok && entries.length > 0);
+    const measured = require('./forge-review-diff').collectDiffEntries(root, scopeFile, safeBase);
+    const statistics = new Map(entries.map(entry => [entry.file, entry]));
+    const selected = measured.scope_files ? new Set(measured.scope_files) : null;
+    const combined = entries.filter(entry => !selected || selected.has(entry.file)).map(entry => ({
+      ...entry, review_lines: null, measurement_complete: false, review_line_count_kind: 'unavailable' }));
+    for (const entry of measured.entries) {
+      const merged = { ...entry, ...(statistics.has(entry.file) ? { added: statistics.get(entry.file).added,
+        deleted: statistics.get(entry.file).deleted, binary: entry.binary || statistics.get(entry.file).binary } : {}) };
+      const index = combined.findIndex(row => row.file === entry.file);
+      if (index < 0) combined.push(merged); else combined[index] = merged;
+    }
+    const usable = (diff.ok || (untracked.ok && entries.length > 0)) && measured.ok;
     return {
       vcs: 'git',
       base: safeBase,
       ok: usable,
-      entries,
-      warning: diff.ok ? warning : (diff.stderr.trim() || warning || 'git-diff-failed'),
+      entries: combined,
+      warning: warning || measured.warning || (diff.ok ? null : (diff.stderr.trim() || 'git-diff-failed')),
     };
   }
 
@@ -242,22 +255,27 @@ function planReviewShards(entries, opts) {
   const minLines = positiveInt(o.minLines, SHARD_MIN_LINES);
   const target = positiveInt(o.targetLines, SHARD_TARGET_LINES);
   const maxShards = positiveInt(o.maxShards, SHARD_MAX);
-  // Numstat/review_lines are planning estimates, not a serialized-diff proof.
-  // Preserve every whole-file bin; callers record blocked coverage before any
-  // single-shard shortcut instead of paying for a known-invalid dispatch.
-  const boundedShard = shard => ({ ...shard, max_diff_lines: REVIEW_DIFF_MAX_LINES,
-    line_count_kind: 'estimate', oversized: shard.lines > REVIEW_DIFF_MAX_LINES,
-    dispatchable: shard.lines <= REVIEW_DIFF_MAX_LINES });
-  const list = (Array.isArray(entries) ? entries : [])
-    .map((entry) => ({
-      file: normalizePath(entry && entry.file),
-      // A binary file carries no line counts but still costs a read; charge it
-      // one line so it cannot make a shard look free.
-      lines: Number(entry && entry.review_lines || 0) || Number(entry && entry.added || 0) + Number(entry && entry.deleted || 0) || 1,
-    }))
-    .filter((entry) => entry.file);
+  // Only complete serializer measurements permit an external dispatch. Statistics
+  // remain available for policy decisions and explicit unavailable coverage.
+  const list = (Array.isArray(entries) ? entries : []).map(entry => ({
+    file: normalizePath(entry && entry.file),
+    measured: entry && entry.measurement_complete === true
+      && entry.review_line_count_kind === 'serialized-diff-upper-bound'
+      && Number.isSafeInteger(entry.review_lines) && entry.review_lines >= 1,
+    lines: Number(entry && entry.review_lines || 0)
+      || Number(entry && entry.added || 0) + Number(entry && entry.deleted || 0) || 1,
+  })).filter(entry => entry.file);
+  const measuredFiles = new Map();
+  for (const entry of list) measuredFiles.set(entry.file, (measuredFiles.get(entry.file) ?? true) && entry.measured);
+  const boundedShard = shard => {
+    const complete = shard.files.every(file => measuredFiles.get(file) === true);
+    return { ...shard, max_diff_lines: REVIEW_DIFF_MAX_LINES,
+      line_count_kind: complete ? 'serialized-diff-upper-bound' : 'estimate',
+      measurement_complete: complete, oversized: shard.lines > REVIEW_DIFF_MAX_LINES,
+      dispatchable: complete && shard.lines <= REVIEW_DIFF_MAX_LINES };
+  };
   const total = list.reduce((sum, entry) => sum + entry.lines, 0);
-  if (list.length <= 1 || total < minLines) {
+  if (list.length <= 1 || (total < minLines && list.every(entry => entry.measured))) {
     return list.length ? [boundedShard({ files: list.map((e) => e.file), lines: total })] : [];
   }
   const count = Math.max(2, Math.min(maxShards, list.length, Math.ceil(total / target)));
@@ -275,11 +293,11 @@ function planReviewShards(entries, opts) {
   // so each shard crosses the challenger bound and nothing is dispatchable, even
   // when most files fit. Only a combined oversized bin triggers the capacity
   // packing; a single oversized file keeps the #485 shape above.
-  if (!balanced.some((shard) => shard.oversized && shard.files.length > 1)) return balanced;
+  if (!balanced.some(shard => !shard.measurement_complete || (shard.oversized && shard.files.length > 1))) return balanced;
   // The overflow shard counts toward the cap, so when anything overflows the
   // dispatchable bins get one slot less and the total never exceeds maxShards.
   const packed = packWithinBound(list, maxShards);
-  const fits = packed.length <= maxShards && packed.every((shard) => shard.lines <= REVIEW_DIFF_MAX_LINES);
+  const fits = packed.length <= maxShards && packed.every(shard => boundedShard(shard).dispatchable);
   return (fits ? packed : packWithinBound(list, Math.max(1, maxShards - 1))).map(boundedShard);
 }
 
@@ -292,6 +310,7 @@ function packWithinBound(list, maxShards) {
   const bins = [], overflow = [];
   const ordered = list.slice().sort((a, b) => a.lines - b.lines || a.file.localeCompare(b.file));
   for (const entry of ordered) {
+    if (!entry.measured) { overflow.push(entry); continue; }
     let target = null;
     for (const bin of bins) {
       if (bin.lines + entry.lines > REVIEW_DIFF_MAX_LINES) continue;

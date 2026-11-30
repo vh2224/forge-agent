@@ -103,6 +103,59 @@ test('Git worktree diff includes untracked, staged and unstaged code without cha
   }
 });
 
+test('#540 Git weights measure the same scoped serialized diff and keep numstat statistics separate', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-rd-measured-'));
+  const git = args => { const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(r.status, 0, r.stderr); return r.stdout; };
+  const run = args => { const r = spawnSync(process.execPath, [SCRIPT, '--cwd', root, ...args], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(r.status, 0, r.stderr); return r.stdout; };
+  const files = [];
+  try {
+    git(['init', '-q']);
+    for (let i = 0; i < 34; i++) {
+      const name = 'file ' + String(i).padStart(2, '0') + '.js', count = i < 28 ? (i === 0 ? 73 : 69) : 1950;
+      files.push(name); fs.writeFileSync(path.join(root, name), Array.from({ length: count }, (_, n) => 'before' + n).join('\n') + '\n');
+    }
+    git(['add', '--', ...files]); git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'baseline']);
+    for (const name of files) fs.writeFileSync(path.join(root, name), fs.readFileSync(path.join(root, name), 'utf8').replace(/before/g, 'after'));
+    const policy = require('./forge-cost-policy'), collected = policy.collectDiff(root, 'HEAD');
+    assert.strictEqual(collected.ok, true); assert.strictEqual(collected.entries.length, 34);
+    const small = collected.entries.filter(row => files.slice(0, 28).includes(row.file));
+    assert.strictEqual(small.reduce((n, row) => n + row.added + row.deleted, 0), 3872);
+    const actual = run(['--', ...files.slice(0, 28)]).split('\n').length;
+    assert(actual > 4000, 'numstat below4000 does not include serialized framing/context');
+    assert(small.reduce((n, row) => n + row.review_lines, 0) >= actual);
+    for (const row of [collected.entries[0], collected.entries.at(-1)]) {
+      assert.strictEqual(row.review_lines, run(['--', row.file]).split('\n').length);
+      assert.strictEqual(row.measurement_complete, true); assert.strictEqual(row.review_line_count_kind, 'serialized-diff-upper-bound');
+    }
+    const shards = policy.planReviewShards(collected.entries); assert(shards.length <= 6);
+    assert.deepStrictEqual(shards.flatMap(row => row.files).sort(), files.slice().sort());
+    for (const row of shards.filter(row => row.dispatchable)) {
+      const lines = run(['--', ...row.files]).split('\n').length;
+      assert(lines <= row.lines && row.lines <= 4000, 'each external shard fits actual serialized input');
+    }
+    fs.writeFileSync(path.join(root, 'binary.bin'), Buffer.from([0, 1]));
+    const failed = engine.collectDiffEntries(root);
+    assert.strictEqual(failed.ok, false);
+    assert(failed.entries.some(row => row.file === 'binary.bin' && row.measurement_complete === false));
+    assert.deepStrictEqual(failed.entries.map(row => row.file).sort(), [...files, 'binary.bin'].sort());
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('#540 SVN partial errors and unreadable untracked files never become complete measurements', () => {
+  const source = fs.readFileSync(SCRIPT, 'utf8'), start = source.indexOf('function versionedDiff('), end = source.indexOf('\nconst BINARY_NOTICE', start);
+  const context = { batched: engine.batched, BINARY_NOTICE: 'Cannot display: file marked as a binary type.',
+    svn: () => ({ ok: false, stdout: 'Index: src/a.js\npartial\n', stderr: '' }) };
+  require('vm').runInNewContext(source.slice(start, end) + '\nthis.render = versionedDiff;', context);
+  const measurement = { complete: true }, partial = context.render('fixture', ['src/a.js'], measurement);
+  assert.strictEqual(measurement.complete, false); assert(partial.includes('partial'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-rd-missing-'));
+  try { const state = { complete: true }, text = engine.untrackedDiff(root, ['missing.js'], state);
+    assert.strictEqual(state.complete, false); assert(text.includes('Index: missing.js')); }
+  finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('Git bounded untracked reads refuse growth and replacement through actual CLI', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-rd-bound-')), code = path.join(root, 'code'); fs.mkdirSync(code);
   const target = path.join(code, 'new.js'), preload = path.join(root, 'preload.cjs'), limit = 2 * 1024 * 1024;
@@ -397,6 +450,21 @@ function sharedWc(label, fn) {
 }
 
 // ── Acceptance criteria, against the real client ────────────────────────────
+
+test('#540 SVN measured weights share manifest/untracked serialization with the CLI', () => {
+  sharedWc('measured', ({ wc, run, manifestFile }) => {
+    const collected = engine.collectDiffEntries(wc, manifestFile);
+    assert.strictEqual(collected.ok, true);
+    assert.deepStrictEqual(collected.entries.map(row => row.file).sort(), ['SERVICES/services@1.2.0.ts', 'src/brand-new.ts', 'src/ours.ts']);
+    for (const row of collected.entries) {
+      const actual = run(['--paths-file', manifestFile, '--', row.file]); assert.strictEqual(actual.status, 0, actual.stderr);
+      assert.strictEqual(row.review_lines, actual.stdout.split('\n').length);
+      assert.strictEqual(row.measurement_complete, true);
+    }
+    const joined = run(['--paths-file', manifestFile]); assert.strictEqual(joined.status, 0, joined.stderr);
+    assert(collected.entries.reduce((n, row) => n + row.review_lines, 0) >= joined.stdout.split('\n').length);
+  });
+});
 
 test('ACCEPTANCE: real diff, scoped to the unit, including new files', () => {
   sharedWc('accept', ({ run, manifestFile }) => {
