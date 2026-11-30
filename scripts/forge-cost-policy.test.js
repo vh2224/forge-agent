@@ -291,6 +291,27 @@ test('#537: an over-capacity diff keeps small files dispatchable and blocks only
   assert.strictEqual(mixed.flatMap(row => row.files).length, 31);
 });
 
+test('#537: an individually bounded overflow still counts toward the default six-shard cap', () => {
+  for (const size of [4000, 3500]) {
+    const entries = many(7, size);
+    const shards = planReviewShards(entries);
+    assert.strictEqual(shards.length, 6, `seven files of ${size} lines retain the six-shard cap`);
+    const dispatchable = shards.filter(row => row.dispatchable);
+    assert.strictEqual(dispatchable.length, 5, 'reserve one shard for blocked overflow');
+    assert(dispatchable.every(row => row.lines <= 4000 && !row.oversized));
+    const blocked = shards.filter(row => !row.dispatchable);
+    assert.strictEqual(blocked.length, 1);
+    assert.strictEqual(blocked[0].files.length, 2);
+    assert.strictEqual(blocked[0].lines, 2 * size);
+    assert(blocked[0].oversized);
+    const all = shards.flatMap(row => row.files);
+    assert.strictEqual(all.length, 7);
+    assert.strictEqual(new Set(all).size, 7);
+    assert.deepStrictEqual([...all].sort(), entries.map(row => row.file).sort());
+    assert.deepStrictEqual(planReviewShards(entries), shards, 'resumed review remains deterministic');
+  }
+});
+
 test('review procedure applies engine-specific size eligibility and preserves original coverage', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'shared', 'forge-review.md'), 'utf8');
   const guard = source.indexOf('**Before either dispatch path, including the single-shard shortcut:**');

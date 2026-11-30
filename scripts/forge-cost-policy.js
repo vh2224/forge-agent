@@ -279,7 +279,7 @@ function planReviewShards(entries, opts) {
   // The overflow shard counts toward the cap, so when anything overflows the
   // dispatchable bins get one slot less and the total never exceeds maxShards.
   const packed = packWithinBound(list, maxShards);
-  const fits = packed.every((shard) => shard.lines <= REVIEW_DIFF_MAX_LINES);
+  const fits = packed.length <= maxShards && packed.every((shard) => shard.lines <= REVIEW_DIFF_MAX_LINES);
   return (fits ? packed : packWithinBound(list, Math.max(1, maxShards - 1))).map(boundedShard);
 }
 
