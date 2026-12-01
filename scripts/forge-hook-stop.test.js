@@ -373,6 +373,7 @@ async function nativeLiveStopSection() {
       block: fakeHome('block', "return{exit_code:2,hook_output:{decision:'block',reason:'DATA'}};"),
       jsonBlock: fakeHome('json-block', "return{exit_code:0,hook_output:{decision:'block',reason:'DATA'}};"),
       allow: fakeHome('allow', "return{exit_code:0,hook_output:{DATA:true}};"),
+      foreign: fakeHome('foreign', "throw Object.assign(new Error('secret-marker'),{code:'native-host-live-foreign-session'});"),
     };
     const events = { stop: 'Stop', 'subagent-stop': 'SubagentStop', pre: 'PreToolUse' };
     const fire = (phase, home, extra = {}) => {
@@ -406,6 +407,7 @@ async function nativeLiveStopSection() {
     r = fire('stop', homes.refuse, { stop_hook_active: true, hook_event_name: 'PreToolUse' });
     assert(r.status === 2 && same(r.codes, ['native-host-hook-routing']), 'native-live: routing failure is refused before any escape can apply');
 
+    {const guided=fire('pre',homes.foreign,{tool_name:'Bash',tool_input:{command:'secret-marker'}});assert(guided.status===2&&guided.stdout==='{}','foreign guidance never changes denial');const note=guided.codes.map(x=>{try{return JSON.parse(x);}catch{return null;}}).find(x=>x?.kind==='forge-native-boot-recovery-guidance');assert(note?.message.includes('forge-doctor.js --owner-window')&&note.message.includes('--apply --json'),'foreign refusal names actual external-terminal recovery command');assert(!guided.codes.join(' ').includes('secret-marker'),'foreign guidance is fixed and sanitized');}
     console.log('relayCurrentHostHook foreign-session refusal');
     const source = fs.readFileSync(path.join(__dirname, 'forge-native-host-bridge.js'), 'utf8');
     const start = source.indexOf('async function relayCurrentHostHook(');

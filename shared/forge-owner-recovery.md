@@ -30,20 +30,6 @@ can recognize a Native window without a request, but recovery still requires the
 exact original request and all current live proofs.
 
 
-## Native owner self-release on observed host exit (#562)
-
-A live retained Bridge owner watches its enrolled Claude host (PID + creation
-stamp) and the descendant tree it observed. After at least two consecutive
-observations spanning 4 s with the host identity and every observed descendant
-gone, it calls the in-process activity `releaseAfterHostExit` with a
-`native-host-exit-v1` proof. Only the coordination window and the protected lease
-window close (join reference `native-host-exit:<dispatch>:<census>`); BEGIN, unit
-lease record, claim, result channels and code roots remain for the successor,
-which settles or resumes the unit normally. A publication attempt or ready receipt
-is never released this way. If the activity refuses, the window stays held and the
-measured recovery above remains the only path. The owner checkpoints
-`native-host-host-exited` and exits.
-
 ## Measured milestone execution coordination
 
 New sidecar `unit-execution` owner windows include the observed host/session,
@@ -553,3 +539,41 @@ or originating machine. Current live authority, writer reconciliation, claims,
 root-append consent and all publication gates remain required. The question
 directory marker is omitted consistently from question and validation digests;
 the contained historical files remain covered individually.
+
+## Recuperação futura após reiniciar o Windows (#562)
+
+Novas janelas Native LIVE no Windows recebem uma âncora original autenticada durante a abertura genuína da janela. Ela vincula o request COMPLETO original, owner, raízes físicas (inclusive relay), host PID/start, geração e token da janela, máquina, SID, BootId e uptime. A chave HMAC fica fora do projeto, em diretório local privado com ACL e caminhos físicos verificados, protegida por DPAPI LocalMachine. JSON, DPAPI isolado, PID morto e polling não concedem autoridade. Copiar o projeto não copia essa autoridade; acesso arbitrário ao mesmo SID/chave, administrador ou clone completo da instalação estão fora deste limite.
+
+A recuperação exige observação OS real da mesma máquina e raízes, BootId estritamente maior e GetTickCount64 atual mais uma margem de 2 segundos MENOR que o uptime original autenticado. GetTickCount64 inclui suspensão/hibernação: BootId sozinho não é certificado de reinício completo. Falta de dados, contador regressivo, máquina diferente, âncora adulterada ou uptime ambíguo/tardio recusam. Esta regra é conservadora, não um detector universal de reinício: uma janela aberta 10 segundos após o boot pode continuar irrecuperável se a verificação no próximo boot ocorrer depois de 10 segundos. Não há reboot automático, serviço de fundo ou atualização retroativa de âncora.
+
+Execute em terminal EXTERNO ao Claude; o hook da sessão estrangeira continua bloqueando ferramentas. Use a instalação atual e a raiz física exata do owner:
+
+```text
+node "<FORGE_SCRIPTS_DIR>/forge-doctor.js" --owner-window --cwd "<OWNER>" --request "<ORIGINAL_REQUEST.json>" --apply --json
+```
+
+O arquivo de entrada deve conter o request COMPLETO original já retido, não uma reconstrução dos IDs. Quando há um manifest Native retido, a binding observada indica `native_host_relay.directory`; o manifest canônico é `native-result.manifest.json` nesse diretório. O trecho abaixo lê essa binding e o manifest limitado, verifica o digest do request contra a binding e salva somente o request em um NOVO arquivo privado escolhido pelo operador. Não imprime o payload. Substitua os três caminhos, execute com Node a partir de um arquivo temporário privado e preserve o resultado sem publicar seu conteúdo:
+
+```javascript
+const fs = require('fs'), path = require('path');
+const scripts = '<FORGE_SCRIPTS_DIR>', owner = '<OWNER>';
+const out = '<NOVO_ARQUIVO_PRIVADO>/original-request.json';
+const windows = require(path.join(scripts, 'forge-owner-transport-window'));
+const recovery = require(path.join(scripts, 'forge-owner-window-recovery'));
+const roots = require(path.join(scripts, 'forge-code-roots'));
+const binding = windows.observed(owner)?.binding;
+if (binding?.coordination !== 'native-host-profile-v1' || !binding.native_host_relay?.directory)
+  throw Error('original-native-manifest-unavailable');
+const manifest = JSON.parse(recovery.readEvidence(
+  path.join(binding.native_host_relay.directory, 'native-result.manifest.json'), 8 * 1024 * 1024));
+const request = manifest.request;
+if (!request || roots.digest(request) !== binding.request_sha256)
+  throw Error('original-native-request-mismatch');
+fs.writeFileSync(out, JSON.stringify(request) + '\n', {flag:'wx', mode:0o600});
+```
+
+Se a abertura terminou antes de reter o manifest, use apenas uma cópia COMPLETA original já retida pelo fluxo. Não invente campos nem reexecute o worker para reconstruí-la. Sem essa entrada, a recuperação recusa `native-boot-original-request-required`; janela legada sem âncora recusa `native-boot-legacy-anchor-required`. Uptime tardio recusa `native-boot-uptime-not-regressed`; mesmo boot recusa `native-boot-later-epoch-required`. Não apague carrier, binding, lock ou canais para contornar essas recusas.
+
+O witness é privado, vinculado à chamada e consumido sob o guard e CAS originais, com nova observação OS e medição dos canais (inclusive ausência). A operação libera apenas coordenação externa: retorna `proof_kind: previous-local-kernel-epoch-ended` e `historical_join: not-observed`. Não inventa join histórico, transfere run/lease/claim, aceita resposta, conclui código ou altera os gates de execução/publicação; BEGIN e artefatos continuam preservados. O ramo Sidecar e a recuperação Native por joins genuínos mantêm seus contratos.
+
+Evidência: regressões DATA nas funções originais com backends privados, doctor CLI/Hook escopados e um smoke REAL somente `observe` do coletor Windows (BootId estável, uptime monotônico, sem chave/âncora/witness). Não foi executado reboot, recuperação OS real entre boots, Native LIVE nem provedor. Referências públicas: [BootId documentado pela Microsoft](https://learn.microsoft.com/en-ca/windows-hardware/design/device-experiences/oem-hvci-enablement), [GetTickCount64](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-gettickcount64) e [DPAPI CryptProtectData](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata). O estudo e seu addendum de limite BootGUID/uptime ficam vinculados ao receipt da entrega; não foi adotada ABI não documentada.

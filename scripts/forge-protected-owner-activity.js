@@ -373,36 +373,6 @@ function nativeOwnerProtectionWindow(route, liveRelay) {
     preparation_ms: preparation, composite_covered: composite + timeout.PROTECTED_WINDOW_GRACE_MS <= timeout.MAX_PROTECTED_WINDOW_MS });
 }
 
-// Issue 562: the live Claude host runs the native Agent and its subagents
-// in-process. When the retaining Bridge owner itself watched that exact host
-// identity (pid + creation stamp) disappear, and a full census found no
-// surviving descendant, the host exit is the writers' join. This DATA check is
-// only reachable through the in-process activity scope; it grants no
-// publication, acceptance or code completion and never touches BEGIN/claim.
-const HOST_EXIT_MIN_OBSERVATIONS = 2, HOST_EXIT_MIN_SPAN_MS = 4000;
-function hostExitReleaseProof(proof, expected) {
-  const keys = ['schema_version','kind','dispatch_id','host_session_sha256','host_pid','host_started','observations','census_sha256'];
-  if (!proof || typeof proof !== 'object' || Array.isArray(proof) || Object.getPrototypeOf(proof) !== Object.prototype
-      || Object.keys(proof).sort().join(',') !== [...keys].sort().join(',')) fail('native-owner-host-exit-proof-shape');
-  if (proof.schema_version !== 1 || proof.kind !== 'native-host-exit-v1'
-      || proof.dispatch_id !== expected?.dispatch_id || proof.host_session_sha256 !== expected?.host_session_sha256
-      || !Number.isSafeInteger(proof.host_pid) || proof.host_pid < 1
-      || typeof proof.host_started !== 'string' || !/^\d{1,128}$/.test(proof.host_started)
-      || !/^[a-f0-9]{64}$/.test(proof.census_sha256 || '')) fail('native-owner-host-exit-proof-binding');
-  const rows = proof.observations;
-  if (!Array.isArray(rows) || rows.length < HOST_EXIT_MIN_OBSERVATIONS || rows.length > 64) fail('native-owner-host-exit-proof-observations');
-  let previous = -Infinity;
-  for (const row of rows) {
-    if (!row || typeof row !== 'object' || Object.keys(row).sort().join(',') !== 'descendants,host_present,observed_at'
-        || row.host_present !== false || row.descendants !== 0
-        || !Number.isSafeInteger(row.observed_at) || row.observed_at <= previous) fail('native-owner-host-exit-proof-observations');
-    previous = row.observed_at;
-  }
-  if (rows[rows.length - 1].observed_at - rows[0].observed_at < HOST_EXIT_MIN_SPAN_MS) fail('native-owner-host-exit-proof-span');
-  if (roots.digest(rows) !== proof.census_sha256) fail('native-owner-host-exit-proof-census');
-  return Object.freeze({ reference: 'native-host-exit:' + proof.dispatch_id + ':' + proof.census_sha256 });
-}
-
 async function withNativeExecutionActivity(request, profileHandle, action) {
   if (typeof action !== 'function' || !request || request.scope !== 'milestone'
       || request.unitType !== 'execute-task' || request.phase !== 'execute'
@@ -596,13 +566,14 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
     try {
       const currentRelay = relayReference(syncProfile('assertActivityAdmission', profileHandle, r));
       if (roots.digest(currentRelay) !== roots.digest(liveRelay)) fail('native-owner-live-relay-changed');
+      const bootEnrollment = liveRelay ? require('./forge-native-boot-recovery').createEnrollment(profileHandle,r) : null;
       ownerWindow = windows.open(owner, { kind: 'unit-execution', task_id: runId,
         coordination: 'native-host-profile-v1', host_runtime: actor.hostRuntime, host_session_sha256: roots.digest(actor.sessionId),
         dispatch_id: r.dispatchId, request_sha256: requestSha, unit_key: unit,
         request_fingerprint: require('./forge-unit-sidecar').artifactFingerprint(r), recovery_identity_sha256: roots.digest(identity),
         result_file_sha256: roots.digest(path.resolve(r.resultFile)), begin_key: begin.idempotency_key, begin_sha256: beginSha,
         lease_generation: generation, owner_token_sha256: sha(token), lease_deadline_at: leaseWindow.deadline_at,
-        ...(liveRelay ? { native_host_relay: liveRelay } : {}) });
+        ...(liveRelay ? { native_host_relay: liveRelay } : {}) }, bootEnrollment);
     } catch (error) { leaseWindow.close();throw error; }
   });
   const scope = Object.freeze({
@@ -753,29 +724,6 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
         settled = true;scopes.delete(scope);return scope.assertSettled();
       });
       try { return await settling; } finally { settling = null; }
-    },
-    // Issue 562: coordination-only release after the Bridge owner observed the
-    // live host exit. The profile is necessarily invalid by then (it re-observes
-    // the host), so this path never calls assertLive/syncProfile. It refuses any
-    // publication attempt (that state keeps its window for genuine replay) and
-    // leaves BEGIN, lease record, claim and code roots for the successor.
-    releaseAfterHostExit(proof) {
-      if (arguments.length !== 1) fail('native-owner-host-exit-arguments');
-      if (settled || settling || coordinationClosed || leaseClosed) fail('native-owner-host-exit-settled');
-      if (publicationWitness || publicationAttemptWitness) fail('native-owner-host-exit-publication-pending');
-      if (liveRelay === null) fail('native-owner-host-exit-live-required');
-      const accepted = hostExitReleaseProof(proof, { dispatch_id: r.dispatchId, host_session_sha256: roots.digest(actor.sessionId) });
-      return contexts.run(scope, () => windows.withWindow(ownerWindow, () => {
-        sameActorClaim();
-        fileLocks.releaseAll();
-        windows.close(ownerWindow, challenge => ({ challenge_sha256: roots.digest(challenge), joined: true,
-          possible_writers: 0, reference: accepted.reference }));
-        coordinationClosed = true;
-        const closedLease = leaseWindow.close();leaseClosed = true;
-        scopes.delete(scope);
-        return Object.freeze({ released: true, reference: accepted.reference, lease_window_closed: closedLease.ok === true,
-          begin: 'retained', claim: 'retained', artifacts_accepted: false, code_completed: false });
-      }));
     },
     assertSettled() {
       if (arguments.length || !settled || !coordinationClosed || !leaseClosed || publicationAttemptWitness && !publicationWitness) fail('native-owner-activity-not-settled');
@@ -1391,7 +1339,7 @@ async function withReconciliationHandoff(request, runtime, action) {
   try { return await handoffs.run(entry, action); }
   finally { entry.consumed = true; }
 }
-module.exports = { hostExitReleaseProof, nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, expectedProtectedOwner, reconciliationDecision,
+module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, expectedProtectedOwner, reconciliationDecision,
   createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff,
   codeRootAppendDecision, withOwnerReconciliationRead,
   resumeAttemptOwner, inspectAttemptResume, hookAppendProof };

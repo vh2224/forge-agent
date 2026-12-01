@@ -977,6 +977,10 @@ function cliMain() {
       const receiptCopy = args['receipt-copy'] ? path.resolve(args['receipt-copy']) : undefined;
       if (!windowMode && request.taskId !== args['retire-task']) throw Object.assign(new Error(), { code: 'task-retirement-request-mismatch' });
       const owner = path.resolve(args.cwd || process.cwd());
+      if(windowMode&&args.apply&&require('./forge-owner-transport-window').observed(owner)?.binding?.coordination==='native-host-profile-v1'){
+        const recovered=require('./forge-native-boot-recovery').recover({owner,request});
+        process.stdout.write(JSON.stringify(recovered)+'\n');return;
+      }
       const report = windowMode ? module.exports.inspectOwnerWindow({ owner, request, receiptCopy })
         : module.exports.inspectTaskRetirement({ owner, request, receiptCopy, outcome: args.outcome || (args.successor ? 'superseded' : 'cancelled'), successorId: args.successor });
       if (args.apply) {

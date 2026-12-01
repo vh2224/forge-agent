@@ -110,7 +110,7 @@ function measureNativeRelay(binding,q,contract,metadata,exactRead){
  for(const row of [attempt,pointer,sealed])if(channels.find(c=>c.file===path.join(directory,path.basename(row.file)))?.sha256!==digest(row.bytes))fail('owner-window-native-evidence-changed');
  return{directory,directory_identity_sha256:identity(directory),reference_sha256:digest(ref),attempt_sha256:digest(attempt.bytes),pointer_sha256:digest(pointer.bytes),sealed_sha256:digest(sealed.bytes),host_pid:p.host_pid,host_started:p.host_started,relay_owner_pid:metadata.holder_pid,relay_lock_generation:metadata.generation,channels};
 }
-function measureExecution({owner,request,receiptCopy,binding,metadata}){
+function measureExecution({owner,request,receiptCopy,binding,metadata,bootWitness}){
  if(receiptCopy!==undefined)fail('owner-window-execution-receipt-copy-unsupported');
  const attempt=require('./forge-attempt-recovery'),side=require('./forge-unit-sidecar'),controller=require('./forge-unit-controller'),lease=require('./forge-unit-lease');
  const q=attempt.canonicalRequest(request),unit=`execute-task/${q.taskId}`,native=binding.coordination==='native-host-profile-v1';
@@ -192,8 +192,8 @@ function measureExecution({owner,request,receiptCopy,binding,metadata}){
   const wanted=key==='returned_response'?receipt?.returned_response?.sha256:receipt?.[key];
   if(wanted!==undefined&&wanted!==null&&wanted!==channels.find(row=>row.file===path.resolve(q.resultFile+suffix)).sha256)fail('owner-window-execution-channel-mismatch');
  }
- const nativeRelay=native?measureNativeRelay(binding,q,contract,metadata,exactRead):null;
- const scope={schema_version:3,measurement_profile:native?'native-execution-orphan-coordination-v1':'milestone-execution-coordination-v1',...(native?{native_relay:nativeRelay}:{}),owner,task_id:q.runId,milestone_id:q.milestoneId,
+ const nativeRelay=native?(bootWitness?require('./forge-native-boot-recovery').measureBootChannel(bootWitness,{owner,binding,metadata}):measureNativeRelay(binding,q,contract,metadata,exactRead)):null;
+ const scope={schema_version:3,measurement_profile:native?(bootWitness?'native-execution-boot-coordination-v1':'native-execution-orphan-coordination-v1'):'milestone-execution-coordination-v1',...(native?{native_relay:nativeRelay}:{}),owner,task_id:q.runId,milestone_id:q.milestoneId,
   slice_id:q.sliceId,unit,dispatch_id:q.dispatchId,previous_host_runtime:run.host_runtime,previous_host_session_sha256:digest(run.session_id),
   owner_identity_sha256:identity(owner),run_sha256:digest(runBytes),request_sha256:requestHash,request_fingerprint:fingerprint,recovery_identity_sha256:recoveryIdentity,
   plan_sha256:planHash,claim_sha256:digest(run.write_claim),claim_generation:q.claim.generation,begin_key:begin.idempotency_key,
@@ -203,10 +203,10 @@ function measureExecution({owner,request,receiptCopy,binding,metadata}){
   owner_surface_sha256:digest(require('./forge-task-execution').protectedSnapshot(owner)),code_states:census.roots.map(stableSnapshot).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
  return{owner,run,request:q,receipt,scope};
 }
-function capture({owner,request,receiptCopy}){
+function capture({owner,request,receiptCopy,bootWitness}){
  if(receiptCopy!==undefined&&!request)fail('owner-window-request-required');
  owner=roots.realDirectory(owner);const seen=windows.observed(owner);if(!seen)return{owner,seen:null};
- const binding=seen.binding;
+ const binding=seen.binding;if(bootWitness!==undefined)require('./forge-native-boot-recovery').assertMeasurementWitness(bootWitness,{owner,binding});
  const native=binding.kind==='unit-execution'&&binding.coordination==='native-host-profile-v1'&&binding.host_runtime==='claude';
  if(!['artifact-preparation','unit-execution'].includes(binding.kind)||(!native&&binding.coordination!=='observed-host-session-v1')
    ||!['codex','claude'].includes(binding.host_runtime)||!/^[a-f0-9]{64}$/.test(binding.host_session_sha256||''))fail('owner-window-binding-unsupported');
@@ -215,7 +215,7 @@ function capture({owner,request,receiptCopy}){
  const runFile=runs.runFile(owner,binding.task_id),runBytes=read(runFile),run=JSON.parse(runBytes);
  if(run.id!==binding.task_id||run.kind!==(binding.kind==='unit-execution'?'milestone':'task')||run.host_runtime!==binding.host_runtime||digest(run.session_id||'')!==binding.host_session_sha256)fail('owner-window-run-binding-mismatch');
  if(!request)return{owner,seen,run,metadata};
- const measured=binding.kind==='unit-execution'?measureExecution({owner,request,receiptCopy,binding,metadata}):measureTask({owner,request,receiptCopy}),q=measured.request;
+ const measured=binding.kind==='unit-execution'?measureExecution({owner,request,receiptCopy,binding,metadata,bootWitness}):measureTask({owner,request,receiptCopy}),q=measured.request;
  if((binding.kind==='unit-execution'?q.runId:q.taskId)!==binding.task_id||q.dispatchId!==binding.dispatch_id||(binding.kind==='unit-execution'?q.route?.host_runtime:q.hostRuntime)!==binding.host_runtime
    ||measured.scope.request_sha256!==binding.request_sha256||measured.scope.run_sha256!==digest(runBytes))fail('owner-window-request-mismatch');
  const scope={...measured.scope,binding_sha256:seen.sha256,binding,custody:{owner_token:metadata.owner_token,generation:metadata.generation}};

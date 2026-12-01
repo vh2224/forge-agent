@@ -131,93 +131,42 @@ async function runNative(){
  }finally{for(const row of children)if(!row.closed)await stopped(row);const seen=windows.observed(f.owner);if(seen)windows.recover(f.owner,seen,challenge=>({challenge_sha256:roots.digest(challenge),joined:true,possible_writers:0,reference:'private fixture cleanup after all actual close events'}));const control=windows.controlRoot(f.owner);if(fs.existsSync(control)){assert.equal(fs.realpathSync.native(path.dirname(control)),fs.realpathSync.native(require('os').tmpdir()));assert(!fs.lstatSync(control).isSymbolicLink());fs.rmSync(control,{recursive:true,force:true});}process.env=saved;f.cleanup();}
 }
 
-// Issue 562: a retained live Bridge owner releases ONLY coordination, and only
-// after it observed the exact host identity and every observed descendant gone.
-// Pure decision + activity proof checks; no live host, provider or project.
-async function runHostExit(){
- const os=require('node:os');
- const saved={...process.env},root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-host-exit-')));
- for(const key of ['HOME','USERPROFILE','CODEX_HOME','CLAUDE_CONFIG_DIR','FORGE_HOME']){process.env[key]=path.join(root,key.toLowerCase());fs.mkdirSync(process.env[key],{recursive:true});}
- const bridge=require('./forge-native-host-bridge'),activity=require('./forge-protected-owner-activity'),roots=require('./forge-code-roots');
- const {hostExitStep,checkedHostExitCensus,hostExitProof,releaseOnHostExit,startHostExitSupervisor,HOST_EXIT_MIN_SPAN_MS}=bridge.hostExitInternals;
- const census=(host_present,descendants=[])=>({kind:'native-host-exit-census-v1',host_present,descendants});
- const session='00000000-0000-4000-8000-0000000000a1',bootstrap={pid:4242,started:'134406299326633580'};
- function fakeRow(extra={}){return{dispatch:'native-dispatch-a',directory:path.join(root,'spool-missing'),enrollment:{live:true,bootstrap,observation:{host_session:session}},...extra};}
+// Private original-module DATA backend; it cannot mint a production witness.
+async function runBootData(){
+ const Module=require('module'),crypto=require('crypto'),f=lab.fixture(),saved={...process.env},copies=new Map(),state={boot:7,uptime:'600000',machine:'1'.repeat(64),secret:Buffer.alloc(32,9)};let windowCap=null;
+ const load=name=>{if(copies.has(name))return copies.get(name).exports;const file=path.join(__dirname,name+'.js'),m=new Module(file+'#private-boot-DATA',module);m.filename=file;m.paths=Module._nodeModulePaths(__dirname);copies.set(name,m);const realRequire=Module.createRequire(file);m.require=id=>id==='./forge-native-boot-recovery'?load('forge-native-boot-recovery'):id==='./forge-owner-window-recovery'?load('forge-owner-window-recovery'):id==='./forge-owner-transport-window'?load('forge-owner-transport-window'):id==='./forge-native-host-profile'?profileFacade:realRequire(id);let text=fs.readFileSync(file,'utf8');
+  if(name==='forge-native-boot-recovery'){
+   const replaceFunction=(begin,end,value)=>{const at=text.indexOf(begin),finish=text.indexOf(end,at);assert(at>=0&&finish>at);text=text.slice(0,at)+value+'\n'+text.slice(finish);};
+   replaceFunction('function observe(scope,hostPID=0){','function key(',"function observe(scope,hostPID=0){return module.__fixture.observe(scope,hostPID);}");
+   replaceFunction('function key(create,sid){','function mac(',"function key(create,sid){return module.__fixture.key(create,sid);}");
+   text+='\nmodule.exports.__DATA={trustedWindowsRuntime,readAnchor};\n';m.__fixture={observe:scope=>({machine_sha256:state.machine,sid_sha256:'2'.repeat(64),boot_id:state.boot,uptime_ms:state.uptime,root_identity_sha256:roots.digest([scope.owner,...scope.code_states.map(r=>r.path)].map(p=>{const s=fs.lstatSync(p,{bigint:true});return{path:p,dev:String(s.dev),ino:String(s.ino),birth:String(s.birthtimeNs)};})),processes:[{pid:1001,started:'2001',sid:'fixture-user'},{pid:process.pid,started:'3001',sid:'fixture-user'}]}),key:()=>Buffer.from(state.secret)};
+   // Preserve actual processFact and use its exact expected SID digest.
+   m.__fixture.observe=(original=>scope=>({...original(scope),sid_sha256:roots.digest(Buffer.from('fixture-user'))}))(m.__fixture.observe);
+  }
+  m._compile(text,file);return m.exports;
+ };
+ const profileToken=Object.freeze({}),profileFacade={assertActivityAdmission(handle,request){assert.strictEqual(handle,profileToken);assert.strictEqual(request.contextRoot,f.owner);return{profile_id:'claude-agent-files-foreground-v1',live_relay_reference:relay};}};let relay;
  try{
-
- // census-shape: only the closed OS census is data.
- assert.deepEqual(checkedHostExitCensus(census(false)),census(false));
- for(const bad of [{...census(false),extra:1},{...census(false),kind:'other'},{...census('no')},census(false,[{pid:0,started:'1'}]),census(false,[{pid:1,started:'x'}]),census(false,[{pid:1,started:'1',exe:'a'}])])
-  assert.throws(()=>checkedHostExitCensus(bad),e=>e.code==='native-host-exit-census');
-
- // decision: present host or any surviving descendant resets the confirmation run.
- let state={known:[],absent:[]};
- assert.equal(hostExitStep(state,census(true,[{pid:7,started:'134406299326633590'}]),1000).action,'wait-host');
- assert.deepEqual(state.known,[{pid:7,started:'134406299326633590'}],'observed descendants are tracked while the host lives');
- assert.equal(hostExitStep(state,census(false,[{pid:7,started:'134406299326633590'}]),2000).action,'wait-descendants','an orphaned tool child keeps the window');
- assert.equal(hostExitStep(state,census(false),3000).action,'confirm');
- assert.equal(hostExitStep(state,census(true),4000).action,'wait-host','a reappearing host resets');
- assert.equal(state.absent.length,0);
- assert.equal(hostExitStep(state,census(false),10000).action,'confirm');
- assert.equal(hostExitStep(state,census(false),10000+HOST_EXIT_MIN_SPAN_MS-1).action,'confirm','span below the minimum is not enough');
- const released=hostExitStep(state,census(false),10000+HOST_EXIT_MIN_SPAN_MS);
- assert.equal(released.action,'release');assert.equal(released.observations.length,3);
- assert(released.observations.every(r=>r.host_present===false&&r.descendants===0));
- const overflow={known:[],absent:[{observed_at:1,host_present:false,descendants:0}]};
- assert.equal(hostExitStep(overflow,census(false,Array.from({length:257},(_,i)=>({pid:i+10,started:'1'}))),9).action,'wait-overflow');
- assert.equal(overflow.absent.length,0,'an overflowing tree is never treated as empty');
- const clock={known:[],absent:[]};hostExitStep(clock,census(false),50);
- assert.throws(()=>hostExitStep(clock,census(false),50),e=>e.code==='native-host-exit-clock');
-
- // activity proof: the Bridge proof is accepted only for the bound dispatch/session.
- const row=fakeRow(),proof=hostExitProof(row,released.observations),expected={dispatch_id:'native-dispatch-a',host_session_sha256:roots.digest(session)};
- assert.equal(activity.hostExitReleaseProof(proof,expected).reference,'native-host-exit:native-dispatch-a:'+proof.census_sha256);
- const mutate=fn=>{const copy=structuredClone(proof);fn(copy);return copy;};
- for(const[bad,code]of [
-  [mutate(p=>{p.dispatch_id='other';}),'native-owner-host-exit-proof-binding'],
-  [mutate(p=>{p.host_session_sha256=roots.digest('foreign');}),'native-owner-host-exit-proof-binding'],
-  [mutate(p=>{p.extra=true;}),'native-owner-host-exit-proof-shape'],
-  [mutate(p=>{p.observations[1].host_present=true;}),'native-owner-host-exit-proof-observations'],
-  [mutate(p=>{p.observations[1].descendants=1;}),'native-owner-host-exit-proof-observations'],
-  [mutate(p=>{p.observations=[p.observations[0]];}),'native-owner-host-exit-proof-observations'],
-  [mutate(p=>{p.observations[2].observed_at=p.observations[1].observed_at;}),'native-owner-host-exit-proof-observations'],
-  [mutate(p=>{p.observations=p.observations.slice(0,2);p.observations[1].observed_at=p.observations[0].observed_at+1;p.census_sha256=roots.digest(p.observations);}),'native-owner-host-exit-proof-span'],
-  [mutate(p=>{p.census_sha256='0'.repeat(64);}),'native-owner-host-exit-proof-census'],
- ])assert.throws(()=>activity.hostExitReleaseProof(bad,expected),e=>e.code===code,code);
-
- // release: activity receives the proof once; publication state keeps its window.
- const calls=[];const released2=releaseOnHostExit(fakeRow({activity:{releaseAfterHostExit(p){calls.push(p);return activity.hostExitReleaseProof(p,expected);}}}),released.observations);
- assert.equal(released2.status,'released');assert.equal(calls.length,1);assert.equal(calls[0].host_pid,bootstrap.pid);
- const pending=fakeRow({receipt:{record:{}},activity:{releaseAfterHostExit(){throw Error('must not release');}}});
- assert.equal(releaseOnHostExit(pending,released.observations).status,'retained-publication');
- const refused=releaseOnHostExit(fakeRow({activity:{releaseAfterHostExit(){throw Object.assign(Error('x'),{code:'protected-owner-authority-changed'});}}}),released.observations);
- assert.equal(refused.status,'refused');assert.equal(refused.error.code,'protected-owner-authority-changed');
- assert.equal(releaseOnHostExit(fakeRow(),released.observations).status,'no-window','an owner that never opened a window simply ends');
-
- // supervisor: fixture rows are never supervised; a live row exits only after release.
- assert.equal(startHostExitSupervisor({enrollment:{live:false}}),null);
- const script=[census(true),census(false),census(false)];let t=0,exited=0,closed=0;
- const live=fakeRow({server:{close(){closed++;}},activity:{releaseAfterHostExit:p=>activity.hostExitReleaseProof(p,expected)}});
- startHostExitSupervisor(live,{census:()=>script.shift(),now:()=>(t+=HOST_EXIT_MIN_SPAN_MS),exit:()=>{exited++;}});
- try{live.hostExitTick();live.hostExitTick();assert.equal(exited+closed,0,'one absence is not an exit');live.hostExitTick();}
- finally{clearInterval(live.hostExitTimer);}
- assert.equal(live.hostExit.status,'released');assert.equal(closed,1);
- await new Promise(resolve=>setTimeout(resolve,1100));assert.equal(exited,1);
- const flaky=fakeRow({activity:{releaseAfterHostExit(){throw Error('must not release');}}});let n=0;
- startHostExitSupervisor(flaky,{census:()=>{n++;if(n===2)throw Object.assign(Error('os'),{code:'native-host-os-observation-refused'});return census(false);},now:()=>(t+=HOST_EXIT_MIN_SPAN_MS),exit:()=>{throw Error('must not exit');}});
- try{flaky.hostExitTick();flaky.hostExitTick();flaky.hostExitTick();assert.equal(flaky.hostExit,undefined,'an observation failure never counts as absence');}
- finally{clearInterval(flaky.hostExitTimer);}
-
- // structure: the activity path cannot borrow live profile authority or publish.
- const source=fs.readFileSync(require.resolve('./forge-protected-owner-activity'),'utf8');
- const body=source.slice(source.indexOf('releaseAfterHostExit(proof) {'),source.indexOf('assertSettled() {',source.indexOf('releaseAfterHostExit(proof) {')));
- assert(body.includes("fail('native-owner-host-exit-publication-pending')"));assert(body.includes('sameActorClaim()'));
- for(const forbidden of ['assertLive(','syncProfile(','observePublication','controller.','begin.'])assert(!body.includes(forbidden),forbidden);
- const bridgeSource=fs.readFileSync(require.resolve('./forge-native-host-bridge'),'utf8');
- assert(/startServer\(row\)[\s\S]{0,200}startHostExitSupervisor\(row\)/.test(bridgeSource),'owner starts supervision once its endpoint listens');
- assert(bridgeSource.includes("exclude:process.pid"),'the owner never counts its own subtree as a host writer');
- console.log('forge-native-host-bridge host-exit release tests passed');
- }finally{process.env=saved;fs.rmSync(root,{recursive:true,force:true});}
+  const home=path.join(f.dir,'home');fs.mkdirSync(home);Object.assign(process.env,{HOME:home,USERPROFILE:home,FORGE_HOME:path.resolve(__dirname,'..'),FORGE_NATIVE_HOST_PID:'1001',FORGE_NATIVE_HOST_STARTED:'2001'});
+  const q=require('./forge-issues-429-432.test').activityRequest(f,'claude');q.route={...q.route,worker_mode:'native',resolved_worker_engine:'claude',model:'claude-opus-5-5',model_resolved:'claude-opus-5-5',host_runtime:'claude'};
+  const previous=runs.get(f.owner,'M001').session_id,held=lease.readLease(lease.leaseFile(f.owner,'execute-task/T01')).record,begin=controller.lookupRecord(f.owner,'transaction',held.request_id),directory=fs.mkdtempSync(path.join(f.dir,'forge-native-')),requestSHA=roots.digest(q),fingerprint=require('./forge-unit-sidecar').artifactFingerprint(q),recoveryIdentity=roots.digest(require('./forge-attempt-recovery').requestIdentity(q));
+  relay={protocol_version:1,kind:'native-host-live-relay',directory,endpoint:'fixture-pipe',attempt_id:'boot-data-attempt',dispatch_id:q.dispatchId,request_sha256:requestSHA,host_session_sha256:roots.digest(previous),profile_id:'claude-agent-files-foreground-v1'};
+  const binding={kind:'unit-execution',coordination:'native-host-profile-v1',task_id:q.runId,dispatch_id:q.dispatchId,request_sha256:requestSHA,unit_key:'execute-task/T01',request_fingerprint:fingerprint,recovery_identity_sha256:recoveryIdentity,result_file_sha256:roots.digest(path.resolve(q.resultFile)),host_runtime:'claude',host_session_sha256:roots.digest(previous),begin_key:begin.idempotency_key,begin_sha256:controller.recordChecksum(begin),lease_generation:held.generation,owner_token_sha256:roots.digest(held.owner_token),lease_deadline_at:held.expires_at,native_host_relay:relay};
+  put(q.resultFile+'.receipt.json',{phase:'failed',dispatch_id:q.dispatchId,fingerprint,recovery_identity_sha256:recoveryIdentity,failure:{provider_called:false}});put(path.join(directory,'retained.capture'),'unchanged private bytes');
+  const boot=load('forge-native-boot-recovery'),w=load('forge-owner-transport-window'),r=load('forge-owner-window-recovery'),realBoot=require('./forge-native-boot-recovery');
+  assert.throws(()=>realBoot.createEnrollment({},q),/native-host-profile-required/);assert.throws(()=>realBoot.sealEnrollment({},{}),/native-boot-enrollment-required/);assert.throws(()=>realBoot.consumeFencedWitness({},{}),/native-boot-witness-required/);
+  const enrollment=boot.createEnrollment(profileToken,q);assert.throws(()=>realBoot.sealEnrollment(enrollment,{}),/native-boot-enrollment-required/,'DATA enrollment is not a production capability');windowCap=w.open(f.owner,binding,enrollment);const seen=w.observed(f.owner),anchor=seen.binding.native_boot_anchor;assert(anchor&&anchor.mac.length===64);assert.throws(()=>w.open(f.owner,{...binding,native_boot_anchor:anchor}),/native-boot-anchor-input-forbidden/);
+  assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-later-epoch-required/,'same boot cannot release');state.boot=8;state.uptime='600000';assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-uptime-not-regressed/,'late verification fails even after simulated restart');state.uptime='1000';state.machine='9'.repeat(64);assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-machine-or-roots-changed/);state.machine='1'.repeat(64);
+  const key=Buffer.from(state.secret);state.secret=Buffer.alloc(32,7);assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-anchor-authentication/,'copied data without original private key fails');state.secret=key;
+  const file=path.join(require('./forge-lock').lockPath(w.controlRoot(f.owner),'owner-transport-window'),'binding.json'),original=fs.readFileSync(file);const corrupt=JSON.parse(original);corrupt.native_boot_anchor.payload.uptime_ms='900000';put(file,corrupt);assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-anchor-authentication/);fs.writeFileSync(file,original);
+  const noAnchor=JSON.parse(original);delete noAnchor.native_boot_anchor;put(file,noAnchor);assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-legacy-anchor-required/);fs.writeFileSync(file,original);
+  const prepared=boot.prepareRecovery({owner:f.owner,request:q});assert.throws(()=>w.recover(f.owner,seen,JSON.parse(JSON.stringify(prepared.witness))),/native-boot-witness-required/);assert.throws(()=>realBoot.assertMeasurementWitness(prepared.witness,{owner:f.owner,binding:seen.binding}),/native-boot-witness-required/);
+  const changed=path.join(directory,'changed.capture');put(changed,'late channel write');assert.throws(()=>w.recover(f.owner,seen,prepared.witness),/native-boot-recovery-conflict/);fs.unlinkSync(changed);assert.equal(w.observed(f.owner).sha256,seen.sha256);
+  const fresh=boot.prepareRecovery({owner:f.owner,request:q}),runFile=runs.runFile(f.owner,'M001'),leaseFile=lease.leaseFile(f.owner,'execute-task/T01'),preserved=[runFile,leaseFile,q.planFile,q.resultFile+'.receipt.json',path.join(directory,'retained.capture')].map(file=>({file,bytes:fs.readFileSync(file)})),ownerBefore=execution.protectedSnapshot(f.owner),codeBefore=execution.replayState(f.a);
+  const doctorSource=fs.readFileSync(path.join(__dirname,'forge-doctor.js'),'utf8'),start=doctorSource.indexOf('      if(windowMode&&args.apply&&'),end=doctorSource.indexOf('\n      const report = windowMode',start);assert(start>0&&end>start);let output='';const frame=new Function('require','process','owner','request','windowMode','args',doctorSource.slice(start,end));frame(id=>id==='./forge-owner-transport-window'?w:id==='./forge-native-boot-recovery'?{recover:options=>boot.recover(options)}:assert.fail('unexpected CLI dependency'),{stdout:{write:text=>{output+=text;}}},f.owner,q,true,{apply:true});const result=JSON.parse(output);assert.equal(result.recovered,true);assert.equal(result.proof_kind,'previous-local-kernel-epoch-ended');assert.equal(result.historical_join,'not-observed');assert.equal(result.artifacts_accepted,false);assert.equal(result.run_transferred,false);assert.equal(w.observed(f.owner),null);windowCap=null;
+  for(const row of preserved)assert(fs.readFileSync(row.file).equals(row.bytes));assert.deepEqual(execution.protectedSnapshot(f.owner),ownerBefore);assert.deepEqual(execution.replayState(f.a),codeBefore);assert.equal(runs.get(f.owner,'M001').session_id,previous);assert(controller.incompleteUnits(f.owner,'M001').length);assert.throws(()=>w.recover(f.owner,seen,fresh.witness),/owner-window-recovery-conflict/);
+  console.log('PASS private boot DATA: original signature/capability, later epoch, legacy/copied/tampered/late/forged/CAS refusal, actual doctor apply frame and state preservation; no LIVE witness');
+ }finally{const w=copies.get('forge-owner-transport-window')?.exports;if(w&&w.observed(f.owner)){if(windowCap)w.close(windowCap,c=>({challenge_sha256:crypto.createHash('sha256').update(JSON.stringify(c)).digest('hex'),joined:true,possible_writers:0,reference:'private no-invocation DATA cleanup'}));}const control=windows.controlRoot(f.owner);if(fs.existsSync(control)){assert.equal(fs.realpathSync.native(path.dirname(control)),fs.realpathSync.native(require('os').tmpdir()));assert(!fs.lstatSync(control).isSymbolicLink());fs.rmSync(control,{recursive:true,force:true});}state.secret.fill(0);process.env=saved;f.cleanup();}
 }
 
-(async()=>{if(process.argv.includes('--native-orphan-only'))await runNative();else if(process.argv.includes('--host-exit-only'))await runHostExit();else{for(const host of ['codex','claude'])await run(host);await runNative();await runHostExit();}})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{if(process.argv.includes('--boot-data-only'))await runBootData();else if(process.argv.includes('--native-orphan-only'))await runNative();else{for(const host of ['codex','claude'])await run(host);await runNative();await runBootData();}})().catch(error=>{console.error(error);process.exitCode=1;});
