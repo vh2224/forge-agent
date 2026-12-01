@@ -1118,9 +1118,11 @@ function assertClosedPrepareShell(commandLine,proof){
  const tokens=liveArgv(commandLine);let index=-1;for(let i=1;i<tokens.length;i++){if(['-c','-lc','-cl'].includes(tokens[i])){index=i;break;}if(!['--noprofile','--norc','--login','-l'].includes(tokens[i]))fail('native-host-prepare-shell-wrapper-unsupported');}
  if(index<0||tokens.length!==index+2)fail('native-host-prepare-shell-wrapper-unsupported');const selected=validateInitialPrepareCommand(tokens[index+1]);if(!selected||initialPathKey(selected.input)!==initialPathKey(proof.input)||initialPathKey(selected.script)!==initialPathKey(__filename)||initialPathKey(selected.nodeToken)!==initialPathKey(proof.node_exe))fail('native-host-prepare-shell-wrapper-unsupported');
 }
-// Exact observed Claude2.1.322/Windows Git-Bash subset; no shell execution here.
+// Exact observed Claude2.1.322 and 2.1.333 Windows Git-Bash subsets; no shell
+// execution here. `~` admits 8.3 short names (PEDROV~1) that Windows TEMP uses;
+// it is never at a word start, so bash performs no tilde expansion on it.
 function observedMSYSPath(value){
- if(typeof value!=='string'||value.length>4096||!/^\/[A-Za-z]\/[A-Za-z0-9_.@/+-]+$/.test(value)||value.split('/').some(v=>v==='.'||v==='..'))fail('native-host-prepare-wrapper-path');
+ if(typeof value!=='string'||value.length>4096||!/^\/[A-Za-z]\/[A-Za-z0-9_.@/+~-]+$/.test(value)||value.split('/').some(v=>v==='.'||v==='..'||v.startsWith('~')))fail('native-host-prepare-wrapper-path');
  return path.resolve(value[1].toUpperCase()+':/'+value.slice(3));
 }
 // Same literal quoting as canonical forge-hook.js SessionStart. This is data
@@ -1152,24 +1154,63 @@ function parseObservedPrepareBody(body,proof){
  if(typeof body!=='string'||Buffer.byteLength(body)>16384)fail('native-host-prepare-shell-wrapper-unsupported');
  // Only the exact observed canonical SessionStart block at this one position.
  // Expected bytes are private original-factory data, not caller environment.
+ // Claude 2.1.333 prefixes `\builtin` to shopt; both shapes keep one position.
  let sessionExports=false;
  if(proof.session_exports!==undefined){
   if(typeof proof.session_exports!=='string'||Buffer.byteLength(proof.session_exports)>16384)fail('native-host-prepare-shell-wrapper-unsupported');
-  const tail=' && shopt -u extglob',marker=' && '+proof.session_exports+tail;
-  const head=/^source \S+ 2>\/dev\/null \|\| true && export TEMP='[^']*' TMP='[^']*'/.exec(body),position=body.indexOf(marker);
-  if(position!==-1){if(!head||position!==head[0].length||body.lastIndexOf(marker)!==position)fail('native-host-prepare-shell-wrapper-unsupported');body=body.slice(0,position)+tail+body.slice(position+marker.length);sessionExports=true;}
+  const head=/^source \S+ 2>\/dev\/null \|\| true && export TEMP='[^']*' TMP='[^']*'/.exec(body);
+  for(const tail of [' && shopt -u extglob',' && \\builtin shopt -u extglob']){
+   const marker=proof.session_exports+tail,position=body.indexOf(marker);if(position===-1)continue;
+   if(!head||body.lastIndexOf(marker)!==position)fail('native-host-prepare-shell-wrapper-unsupported');
+   // The session carrier file is append-only. Before the native bootstrap
+   // worked (#545), each SessionStart appended the owner-only block that the
+   // canonical forge-hook.js writer produces. Only exact copies of THIS
+   // session's owner lines may precede the canonical block; anything else refuses.
+   const lines=proof.session_exports.split('\n'),legacy=lines[0]+'\n'+lines[1]+'\n\n';
+   let prefix=body.slice(head[0].length,position);if(!prefix.startsWith(' && '))fail('native-host-prepare-shell-wrapper-unsupported');prefix=prefix.slice(4);
+   while(prefix.startsWith(legacy))prefix=prefix.slice(legacy.length);
+   if(prefix!=='')fail('native-host-prepare-shell-wrapper-unsupported');
+   body=body.slice(0,head[0].length)+tail+body.slice(position+marker.length);sessionExports=true;break;
+  }
  }
- const m=/^source (\S+) 2>\/dev\/null \|\| true && export TEMP='([^']*)' TMP='([^']*)' && shopt -u extglob 2>\/dev\/null \|\| true && \{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; \} >\/dev\/null 2>&1 \|\| true && \{ \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; \} >\/dev\/null 2>&1 \|\| true && eval '([^']*)' < \/dev\/null && pwd -P >\| (\S+)$/.exec(body);
+ const PROFILES=[
+  ['claude-2.1.322-git-bash-three-shell-v1',/^source (\S+) 2>\/dev\/null \|\| true && export TEMP='([^']*)' TMP='([^']*)' && shopt -u extglob 2>\/dev\/null \|\| true && \{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; \} >\/dev\/null 2>&1 \|\| true && \{ \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; \} >\/dev\/null 2>&1 \|\| true && eval '([^']*)' < \/dev\/null && pwd -P >\| (\S+)$/],
+  ['claude-2.1.333-git-bash-three-shell-v1',/^source (\S+) 2>\/dev\/null \|\| true && export TEMP='([^']*)' TMP='([^']*)' && \\builtin shopt -u extglob 2>\/dev\/null \|\| true && \{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; \} >\/dev\/null 2>&1 \|\| true && \{ \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; \} >\/dev\/null 2>&1 \|\| true && \{ eval '([^']*)' < \/dev\/null; \} && pwd -P >\| '([^'\s]+)'$/],
+ ];
+ let m=null,profile=null;for(const[id,pattern]of PROFILES){const found=pattern.exec(body);if(found){m=found;profile=id;break;}}
  if(!m||m[2]!==m[3]||/[\x00-\x1f\x7f]/.test(m[2]))fail('native-host-prepare-shell-wrapper-unsupported');
  const selected=validateInitialPrepareCommand(m[4]);if(!selected||initialPathKey(selected.input)!==initialPathKey(proof.input)||initialPathKey(selected.nodeToken)!==initialPathKey(proof.node_exe))fail('native-host-prepare-shell-wrapper-unsupported');
  const snapshot=observedMSYSPath(m[1]),cwdFile=observedMSYSPath(m[5]);
  if(!/^snapshot-bash-\d{13}-[A-Za-z0-9]{6}\.sh$/.test(path.basename(snapshot))||!/^claude-[a-f0-9]{4}-cwd$/.test(path.basename(cwdFile))||!path.isAbsolute(m[2])||initialPathKey(path.dirname(cwdFile))!==initialPathKey(m[2]))fail('native-host-prepare-wrapper-path');
- return Object.freeze({snapshot,temp:path.resolve(m[2]),cwd_file:cwdFile,command_sha256:hash(Buffer.from(m[4])),...(sessionExports?{session_exports_sha256:hash(Buffer.from(proof.session_exports))}:{})});
+ return Object.freeze({profile,snapshot,temp:path.resolve(m[2]),cwd_file:cwdFile,command_sha256:hash(Buffer.from(m[4])),...(sessionExports?{session_exports_sha256:hash(Buffer.from(proof.session_exports))}:{})});
 }
-function validateObservedPrepareSnapshot(bytes){
+// Claude 2.1.333 snapshot: the rg fallback is a function that runs the host
+// claude.exe, written once Windows-quoted and once as an MSYS path, and two
+// PATH exports close the file. Both executable spellings are parameterized out
+// of the pinned CODE digest and returned so the owner binds them to the
+// measured host binary. PATH lines stay data, as in the 2.1.322 profile.
+const CLAUDE_2133_SNAPSHOT_CODE_SHA256='a18a65f4b23918365fd494fe1f879be0056b8bd1878b17cb13b414a79c6af902';
+const CLAUDE_2133_WIN_EXE=/'([A-Za-z]:\\[^'\r\n\x00-\x1f\x7f`$]*)'/g,CLAUDE_2133_MSYS_EXE=/(?<=(?:-x |ARGV0=rg ))\/[A-Za-z]\/[A-Za-z0-9_.@/+~-]+(?=[ \n])/g;
+function claude2133SnapshotCode(lines){
+ const code=lines.slice(0,38).join('\n')+'\n',win=[...code.matchAll(CLAUDE_2133_WIN_EXE)].map(v=>v[1]),msys=[...code.matchAll(CLAUDE_2133_MSYS_EXE)].map(v=>v[0]);
+ return{code,win,msys,parameterized:code.replace(CLAUDE_2133_WIN_EXE,"'<CLAUDE_EXE_WIN>'").replace(CLAUDE_2133_MSYS_EXE,'<CLAUDE_EXE_MSYS>')};
+}
+function validateObservedPrepareSnapshot(bytes,profile='claude-2.1.322-git-bash-three-shell-v1'){
  if(!Buffer.isBuffer(bytes)||bytes.length>65536||bytes.length===0)fail('native-host-prepare-snapshot-unsupported');
  const text=bytes.toString('utf8');if(!Buffer.from(text).equals(bytes)||text.includes('\r'))fail('native-host-prepare-snapshot-unsupported');
- const lines=text.split('\n');if(lines.length!==45||lines[44]!==''||!/^export PATH='[^'\r\n\x00-\x1f\x7f`$]*'$/.test(lines[43]))fail('native-host-prepare-snapshot-unsupported');
+ const lines=text.split('\n'),PATH_LINE=/^export PATH='[^'\r\n\x00-\x1f\x7f`$]*'$/;
+ if(profile==='claude-2.1.333-git-bash-three-shell-v1'){
+  // The first PATH export is written unquoted with backslash-escaped spaces and
+  // parentheses only; no expansion, separator or quote character is admitted.
+  const ESCAPED_PATH_LINE=/^export PATH=(?:[A-Za-z0-9_./:~+@,-]|\\[ ()])+$/;
+  if(lines.length!==41||lines[40]!==''||!(ESCAPED_PATH_LINE.test(lines[38])||PATH_LINE.test(lines[38]))||!PATH_LINE.test(lines[39]))fail('native-host-prepare-snapshot-unsupported');
+  const facts=claude2133SnapshotCode(lines);
+  if(facts.win.length!==2||facts.msys.length!==2||new Set(facts.win).size!==1||new Set(facts.msys).size!==1||hash(Buffer.from(facts.parameterized))!==CLAUDE_2133_SNAPSHOT_CODE_SHA256)fail('native-host-prepare-snapshot-unsupported');
+  const exe=path.resolve(facts.win[0]);if(!path.isAbsolute(facts.win[0])||initialPathKey(observedMSYSPath(facts.msys[0]))!==initialPathKey(exe))fail('native-host-prepare-snapshot-unsupported');
+  return Object.freeze({sha256:hash(bytes),bytes:bytes.length,code_profile:'claude-2.1.333-bash-rg-claude-exe-pkill-path-v1',rg_fallback_exe:exe});
+ }
+ if(profile!=='claude-2.1.322-git-bash-three-shell-v1')fail('native-host-prepare-snapshot-unsupported');
+ if(lines.length!==45||lines[44]!==''||!PATH_LINE.test(lines[43]))fail('native-host-prepare-snapshot-unsupported');
  const code=lines.slice(0,43).join('\n')+'\n',matches=[...code.matchAll(/(?<==)\/[A-Za-z0-9_./@-]+/g)];
  // This digest pins reviewed shell CODE after its one rg fallback path is
  // parameterized. It does not pin an arbitrary per-session snapshot or PATH.
@@ -1177,18 +1218,23 @@ function validateObservedPrepareSnapshot(bytes){
  observedMSYSPath(matches[0][0]);
  return Object.freeze({sha256:hash(bytes),bytes:bytes.length,code_profile:'claude-2.1.322-bash-rg-pkill-path-v1'});
 }
+// Windows TEMP may be an 8.3 alias (C:\Users\ABCDEF~1\...). Resolve such a
+// directory to its long physical form before the strict physical() checks;
+// symlinks and junctions still refuse there.
+function longDirectory(value){let real;try{real=fs.realpathSync.native(value);}catch{fail('native-host-prepare-wrapper-path');}return physical(path.resolve(real),true);}
 function measureObservedPrepareFiles(selected,enrollment){
- const snapshots=physical(path.join(liveRuntimeHome(),'shell-snapshots'),true),temp=physical(os.tmpdir(),true);
- if(initialPathKey(path.dirname(selected.snapshot))!==initialPathKey(snapshots)||initialPathKey(selected.temp)!==initialPathKey(temp)||rootList(contextFacts(enrollment.context)).some(root=>inside(root,selected.snapshot)||inside(root,selected.cwd_file)))fail('native-host-prepare-wrapper-path');
- physical(selected.snapshot);physical(path.dirname(selected.cwd_file),true);
- if(fs.existsSync(selected.cwd_file)){physical(selected.cwd_file);if(fs.statSync(selected.cwd_file).size>4096)fail('native-host-prepare-wrapper-path');}
- const before=fs.statSync(selected.snapshot),facts=validateObservedPrepareSnapshot(read(selected.snapshot,65536));
- return {file:selected.snapshot,dev:String(before.dev),ino:String(before.ino),...facts};
+ const snapshots=physical(path.join(liveRuntimeHome(),'shell-snapshots'),true),temp=longDirectory(os.tmpdir()),selectedTemp=longDirectory(selected.temp),cwdFile=path.join(longDirectory(path.dirname(selected.cwd_file)),path.basename(selected.cwd_file));
+ if(initialPathKey(path.dirname(selected.snapshot))!==initialPathKey(snapshots)||initialPathKey(selectedTemp)!==initialPathKey(temp)||rootList(contextFacts(enrollment.context)).some(root=>inside(root,selected.snapshot)||inside(root,cwdFile)))fail('native-host-prepare-wrapper-path');
+ physical(selected.snapshot);
+ if(fs.existsSync(cwdFile)){physical(cwdFile);if(fs.statSync(cwdFile).size>4096)fail('native-host-prepare-wrapper-path');}
+ const before=fs.statSync(selected.snapshot),facts=validateObservedPrepareSnapshot(read(selected.snapshot,65536),selected.profile);
+ if(facts.rg_fallback_exe!==undefined)binaryPin(facts.rg_fallback_exe,enrollment.bootstrap.exe_sha256);
+ return {file:selected.snapshot,profile:selected.profile,dev:String(before.dev),ino:String(before.ino),...facts};
 }
 function assertObservedPrepareFilesCurrent(proof){
  physical(proof.file);const current=fs.statSync(proof.file),bytes=read(proof.file,65536);
  if(String(current.dev)!==proof.dev||String(current.ino)!==proof.ino||hash(bytes)!==proof.sha256)fail('native-host-prepare-snapshot-changed');
- validateObservedPrepareSnapshot(bytes);
+ validateObservedPrepareSnapshot(bytes,proof.profile);
 }
 
 // Read-only transport data. No run/claim/BEGIN, channel, window or spool writer.
@@ -1219,14 +1265,14 @@ function measureOriginalPrepare(enrollment,inputFile){
  if(parent.pid!==owner.ppid||hash(parent.sid)!==enrollment.bootstrap.sid_sha256||owner.sid!==parent.sid||actual.length!==expected.length||actual.some((v,i)=>i<2||i===4?initialPathKey(v)!==initialPathKey(expected[i]):v!==expected[i]))fail('native-host-original-prepare-process');binaryPin(parent.exe,hash(read(process.execPath,128*1024*1024)));
  const proof={context:enrollment.context,input:physical(inputFile),input_sha256:hash(read(inputFile)),node_exe:physical(parent.exe),node_pid:parent.pid,node_started:parent.started,argv_sha256:nativeDigest(expected),source_sha256:hash(read(__filename)),binding_sha256:originalPrepareBinding(facts),prepare_timeout_ms:prepareBudgetForFacts(facts).prepare_timeout_ms,session_exports:canonicalPrepareSessionExports(facts.actor,enrollment.bootstrap),consumed:false};
  // Measure every still-live shell between the original prepare and Claude.
- // Only the original direct literal, or exactly the observed three-shell
- // Claude2.1.322 Git-Bash wrapper, is supported. Unknown wrappers still refuse.
+ // Only the original direct literal, or exactly an observed three-shell
+ // Claude 2.1.322/2.1.333 Git-Bash wrapper, is supported. Unknown wrappers still refuse.
  const shells=[];let cursor=parent.ppid;while(cursor!==enrollment.bootstrap.pid&&shells.length<4){const shell=liveProcess(cursor);if(!['bash.exe','sh.exe'].includes(path.basename(shell.exe).toLowerCase())||hash(shell.sid)!==enrollment.bootstrap.sid_sha256)fail('native-host-prepare-shell-wrapper-unsupported');shells.push(shell);cursor=shell.ppid;}
  if(cursor!==enrollment.bootstrap.pid||![1,3].includes(shells.length))fail('native-host-prepare-shell-wrapper-unsupported');
  let snapshot=null;if(shells.length===1){assertClosedPrepareShell(shells[0].command_line,proof);}else{
   if(process.platform!=='win32')fail('native-host-prepare-shell-wrapper-unsupported');const gitRoot=path.resolve(path.dirname(shells[2].exe),'..'),outer=path.join(gitRoot,'bin','bash.exe'),inner=path.join(gitRoot,'usr','bin','bash.exe');
   let selected=null;for(let i=0;i<shells.length;i++){const shell=shells[i],args=liveArgv(shell.command_line);if(initialPathKey(shell.exe)!==initialPathKey(i===2?outer:inner)||args.length!==3||initialPathKey(args[0])!==initialPathKey(shell.exe)||args[1]!=='-c')fail('native-host-prepare-shell-wrapper-unsupported');const current=parseObservedPrepareBody(args[2],proof);if(selected&&nativeDigest(current)!==nativeDigest(selected))fail('native-host-prepare-shell-wrapper-unsupported');selected=current;}
-  snapshot=measureObservedPrepareFiles(selected,enrollment);proof.wrapper={profile:'claude-2.1.322-git-bash-three-shell-v1',snapshot_sha256:snapshot.sha256,snapshot_bytes:snapshot.bytes};
+  snapshot=measureObservedPrepareFiles(selected,enrollment);proof.wrapper={profile:selected.profile,snapshot_sha256:snapshot.sha256,snapshot_bytes:snapshot.bytes};
  }
  const host=liveProcess(cursor);if(host.started!==enrollment.bootstrap.started||hash(host.sid)!==enrollment.bootstrap.sid_sha256)fail('native-host-original-prepare-ancestry');binaryPin(host.exe,enrollment.bootstrap.exe_sha256);
  for(const shell of shells){const now=liveProcess(shell.pid);if(now.started!==shell.started||now.ppid!==shell.ppid||now.sid!==shell.sid||now.exe!==shell.exe||now.command_line!==shell.command_line)fail('native-host-original-prepare-ancestry');}
