@@ -2357,8 +2357,11 @@ function settleInterruptedLineage(cwd, handle, options) {
   if (incompleteUnits(cwd, held.record.id).some(row => !roster.some(begin => begin.idempotency_key === row.idempotency_key))
     || records.some(row => row.milestone === held.record.id && !terminalKeys.includes(row.idempotency_key)
       && roster.some(begin => row.action !== 'begin' && row.unit.key === begin.unit.key && row.lease_generation === begin.lease_generation))) throw new ControllerError('owner-interruption-lineage-invalid', 'foreign terminal or unfinished unit exists');
-  const locks = path.join(rootDir(cwd), 'file-locks');
-  if (fs.existsSync(locks) && (fs.lstatSync(locks).isSymbolicLink() || fs.readdirSync(locks).length)) throw new ControllerError('owner-resume-file-lock-present', 'unreconciled legacy file lock');
+  // Issue 550: only the stopped previous session's own EXPIRED byte-level locks are admitted
+  // (archived below, after every live proof); any other lock still refuses before any effect.
+  const sessionLocks = { runId: held.record.id, sessionId: held.record.session_id, currentSessionId: held.actor.sessionId, now: options.now };
+  const lockInventory = require('./forge-filelock').interruptedSessionLocks(cwd, sessionLocks);
+  if (!lockInventory.ok) throw new ControllerError('owner-resume-file-lock-present', 'unreconciled file lock: ' + lockInventory.foreign.join(', '));
   const leaseFiles = roster.map(row => path.basename(forgeLease.leaseFile(cwd, row.unit.key)));
   const leaseDir = forgeLease.leasesDir(cwd);
   if (fs.existsSync(leaseDir) && (fs.lstatSync(leaseDir).isSymbolicLink() || fs.readdirSync(leaseDir).some(name => !leaseFiles.includes(name)))) throw new ControllerError('owner-resume-lease-present', 'foreign/unknown lease blocks interruption');
@@ -2395,6 +2398,11 @@ function settleInterruptedLineage(cwd, handle, options) {
   }
   if (!basis.safety) basis.safety = proofs;
   forgeRuns.assertOwnerInterruptionCapacity(handle, cwd, basis);
+  for (const lock of lockInventory.locks) {
+    forgeRuns.assertOwnerInterruptionAuthority(handle, cwd);
+    const archived = require('./forge-filelock').archiveInterruptedSessionLock(cwd, lock, sessionLocks);
+    if (!archived.ok) throw new ControllerError('owner-resume-file-lock-present', 'file lock changed during interruption: ' + lock.name);
+  }
   if (!fs.existsSync(file)) { writeAtomic(file, basis); fail(options, 'owner-interruption-after-manifest'); }
   for (let i = basis.targets.length - 1; i >= 0; i--) {
     const target = basis.targets[i], begin = roster[i];

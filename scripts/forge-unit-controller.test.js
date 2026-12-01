@@ -1860,7 +1860,17 @@ function testInterruptedSingleUninvokedBegin() {
         const original = controller.lookupRecord(f.cwd, 'transaction', 'old-complete-slice');
         const originalBytes = fs.readFileSync(controller.transactionFile(f.cwd, 'old-complete-slice'));
         assert.notStrictEqual(lease.observe(f.cwd, original.unit.key).lease, null, 'stale lease of the ended owner is present');
+        // The ended session's hook left an expired byte-level lock; its run still reads registry-active.
+        const filelock = require('./forge-filelock');
+        const debris = filelock.acquireFileLock(f.cwd, path.join(f.cwd, 'old-session-scratch.cjs'), f.seed.milestone, 'fixture375-old',
+          { ttlMs: 60000, now: () => Date.now() - 3600000 });
+        assert.strictEqual(debris.acquired, true);
+        const debrisBytes = fs.readFileSync(filelock.lockPathFor(f.cwd, path.join(f.cwd, 'old-session-scratch.cjs')));
         const result = f.settle();
+        assert.deepStrictEqual(fs.readdirSync(path.join(f.cwd, '.gsd/forge/file-locks')), [], 'expired lock of the stopped session archived');
+        const archived = fs.readdirSync(path.join(f.cwd, '.gsd/forge/file-lock-recovery'));
+        assert.strictEqual(archived.length, 1);
+        assert(fs.readFileSync(path.join(f.cwd, '.gsd/forge/file-lock-recovery', archived[0])).equals(debrisBytes), 'exact lock bytes preserved');
         assert.strictEqual(result.status, 'interrupted-and-transferred');
         assert.strictEqual(result.record.session_id, 'fixture375-new');
         assert.strictEqual(result.interruption.terminals.length, 1);
@@ -1896,12 +1906,17 @@ function testInterruptedSingleUninvokedBegin() {
         f.options.inspectInterruption = q => ({ ...old(q), saved_response: 'present' }); }, 'saved-response-replay-required'],
       ['single with active process', f => { f.options.processProbe = () => 'unknown'; }, 'process-not-stopped'],
       ['single without live attestation', f => { f.options.attestOwnerInterruption = () => ({ approved: true }); }, 'owner-interruption-attestation-required'],
+      ['lock of another session', f => { require('./forge-filelock').acquireFileLock(f.cwd, path.join(f.cwd, 'x.cjs'), f.seed.milestone, 'someone-else',
+        { ttlMs: 60000, now: () => Date.now() - 3600000 }); }, 'owner-resume-file-lock-present'],
+      ['unexpired lock of the stopped session', f => { require('./forge-filelock').acquireFileLock(f.cwd, path.join(f.cwd, 'x.cjs'), f.seed.milestone, 'fixture375-old',
+        { ttlMs: 60000 }); }, 'owner-resume-file-lock-present'],
     ];
     for (const [label, change, code] of negatives) {
       const f = singleUninvokedFixture();
       try { change(f); const before = f.monitored(); assert.throws(f.settle, error => error.code === code, label);
         assert.deepStrictEqual(f.monitored(), before, label + ': no run/begin/lease/event/state effect');
         assert(!fs.existsSync(path.join(f.cwd, '.gsd/forge/owner-interruptions')), label + ': no administrative intent');
+        assert(!fs.existsSync(path.join(f.cwd, '.gsd/forge/file-lock-recovery')), label + ': no lock archived');
       } finally { cleanup(f.cwd); }
     }
   } finally { if (oldSession === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = oldSession; }

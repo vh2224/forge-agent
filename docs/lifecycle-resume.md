@@ -216,6 +216,15 @@ unidade (geração e owner novos, sem `linked_entry`), que segue o caminho de de
 comum, inclusive o bridge nativo. O witness no histórico do run continua obrigatório
 para que esse terminal feche o begin antigo.
 
+Locks de arquivo (`.gsd/forge/file-locks/`) deixados pelo hook da sessão anterior
+ficam "vivos" enquanto o run consta ativo, e um run com claim retido nunca é
+desativado pelo reaper. Por isso a operação admite, e só ela, locks v2 **desse run e
+dessa sessão anterior** cujo TTL já venceu: depois de todas as provas vivas e antes
+do manifesto, cada um é arquivado com os bytes exatos em
+`.gsd/forge/file-lock-recovery/`, sob os guards do `forge-filelock`. Lock de outra
+sessão, ainda dentro do TTL, ilegível ou fora do formato v2 continua recusando com
+`owner-resume-file-lock-present`, sem efeito.
+
 ### Perguntas, retenção e capacidade da interrupção
 
 A falha original e o run preservam a união das perguntas observadas em todos os
