@@ -680,7 +680,7 @@ function publishClaudeOwnerEnvironment(data) {
   const id = data && data.session_id, target = process.env.CLAUDE_ENV_FILE;
   if (data?.hook_event_name !== 'SessionStart' || typeof id !== 'string'
       || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(id)
-      || typeof target !== 'string' || !path.isAbsolute(target)) { bootstrapNotice('native-host-bootstrap-unavailable'); return false; }
+      || typeof target !== 'string' || !path.isAbsolute(target)) { if (data?.hook_event_name === 'SessionStart') bootstrapNotice('native-host-bootstrap-unavailable'); return false; }
   let descriptor;
   try {
     const parent = path.dirname(target), physical = fs.realpathSync.native(parent);
