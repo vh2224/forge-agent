@@ -145,6 +145,23 @@ function assertSynchronousReadPrelude(){
  }finally{process.env=saved;assert.equal(fs.readFileSync(path.join(root,'OWNED'),'utf8'),marker);assert(!fs.lstatSync(root).isSymbolicLink());assert.equal(path.dirname(fs.realpathSync.native(root)),fs.realpathSync.native(os.tmpdir()));fs.rmSync(root,{recursive:true,force:true});}
 }
 
+// Issue 550 successor begin keys: forge-orchestrate appends ':released-'+checksum(prior).slice(0,16)
+// per administratively released begin (<=32 hops). A milestone-scoped key outgrows 128 chars at hop 3;
+// prepare-budget/prepare must still admit it, and nothing outside that exact grammar.
+function assertSuccessorBeginKeyGrammar(){
+ const request=require('./forge-native-host-request'),sha=v=>crypto.createHash('sha256').update(String(v)).digest('hex');
+ const base='forge-orchestrate-next:M-20261127135255-formulario-trom:execute-task/T01:S02',hop=(key,n)=>{for(let i=0;i<n;i++)key=key+':released-'+sha(key).slice(0,16);return key;};
+ const input=begin_key=>({schema_version:1,owner:path.resolve(os.tmpdir(),'forge-successor-key-owner'),run_id:'M-20261127135255-formulario-trom',milestone_id:'M-20261127135255-formulario-trom',slice_id:'S02',task_id:'T01',begin_key,expected_begin_sha256:'a'.repeat(64)});
+ const refused=key=>assert.throws(()=>request.normalizeOwnerInput(input(key)),e=>e.code==='native-host-owner-input-id','refused begin_key '+key.length);
+ for(const n of [0,1,2,3,32]){const key=hop(base,n);assert.equal(request.normalizeOwnerInput(input(key)).begin_key,key,'successor hop '+n);}
+ assert(hop(base,3).length>128,'the reproduced three-hop key exceeds the plain id bound');
+ assert.equal(request.normalizeOwnerInput(input(hop('a'.repeat(128),2))).begin_key.length,128+2*26,'a maximal ordinary base keeps its successor chain');
+ refused(hop(base,33));refused('a'.repeat(129));refused('a'.repeat(129)+':released-'+'0'.repeat(16));
+ refused(base+':'+'x'.repeat(130));refused(base+':released-'+'A'.repeat(16)+':released-'+'0'.repeat(16)+':'+'x'.repeat(60));
+ refused(hop(base,2)+':released-0123'+'x'.repeat(60));refused(hop(base,2)+':released-'+'0'.repeat(17)+'x'.repeat(40));refused(':'+hop(base,2));
+ for(const k of ['run_id','milestone_id','dispatch_id'])assert.throws(()=>request.normalizeOwnerInput({...input(base),[k]:hop(base,3)}),e=>e.code==='native-host-owner-input-id','successor grammar stays begin_key-only: '+k);
+ console.log('PASS issue550 successor begin_key grammar: 0..32 released hops admitted, 33 hops/foreign suffix/over-long base refused, other ids keep the 128 bound');
+}
 function assertOwnerCheckEligibilityFallbacks(){
  const Module=require('node:module'),filename=require.resolve('./forge-protected-owner-activity'),raw=fs.readFileSync(filename,'utf8'),copy=new Module(filename+'#owner-check-data',module);copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
  const actualRequire=copy.require.bind(copy),root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-owner-check-data-'))),other=path.join(root,'other');fs.mkdirSync(other);let attribution=null;
@@ -303,4 +320,4 @@ try{
 }
 
 }
-if(require.main===module){const args=process.argv.slice(2);assert(args.length===0||args.length===1&&['--auto-plan-gate-only','--synchronous-prelude-only'].includes(args[0]),'unknown request test selector');assertSynchronousReadPrelude();assertOwnerCheckEligibilityFallbacks();if(args[0]!=='--synchronous-prelude-only')main({autoOnly:args.length===1});}
+if(require.main===module){const args=process.argv.slice(2);assert(args.length===0||args.length===1&&['--auto-plan-gate-only','--synchronous-prelude-only'].includes(args[0]),'unknown request test selector');assertSuccessorBeginKeyGrammar();assertSynchronousReadPrelude();assertOwnerCheckEligibilityFallbacks();if(args[0]!=='--synchronous-prelude-only')main({autoOnly:args.length===1});}

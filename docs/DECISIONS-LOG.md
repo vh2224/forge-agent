@@ -1106,3 +1106,11 @@ Problem: the owner recovery reader rejected native-host-profile-v1 before it cou
 Decision: add a closed Native execution measurement using the full original request digest and exact relay/attempt/pointer/seal, PID/start, claim/BEGIN/lease, physical roots/index and retained channels. Release the external coordination fence only after genuine live host, relay-owner and exhaustive writer joins, followed by reconciliation and repeated fenced CAS. Retain every run, unit lease, claim and result channel; incomplete legacy evidence remains a named refusal. Preserve generic sidecar recovery and its Native-substitution negative.
 
 Validation: the existing original clientAgentInput/relay frame proves malformed wire is rejected before net.connect, while the exact unchanged wire reaches the connect boundary. That does not prove the entire historical4.52.35 incident chain or server admission, and does not authorize changing server/profile fatality. Existing execution recovery fixtures exercise actual local process closes and DATA Native window measurement; formal final results and delivery/CI remain separate evidence. No provider, Native LIVE session or consumer settings are involved.
+
+## 2026-12-01 — Native begin_key admits the #550 successor chain (#560)
+
+Problem: since #550 the controller derives a successor begin key per administratively released begin by appending `:released-<16 hex>` (at most 32 hops). The native host request bounded every input id, `begin_key` included, to 128 characters, so a milestone-scoped key was refused with `native-host-owner-input-id` from the third hop on, while the controller still selected it.
+
+Decision: only `begin_key` strips trailing `:released-[a-f0-9]{16}` segments (at most 32) and then requires the unchanged ordinary id grammar on the remaining base. Every other id keeps the plain 128-character bound. Existing begin records keep their keys; nothing is renamed or compressed, so committed successor begins stay idempotent.
+
+Validation: focused request regression (0, 1, 2, 3 and 32 hops admitted, including a maximal 128-character base; 33 hops, foreign or uppercase suffixes and over-long bases refused; run/milestone/dispatch ids still refuse the long form). GitHub CI pending; no Native LIVE or provider invocation.

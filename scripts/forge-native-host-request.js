@@ -3,6 +3,11 @@
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const contexts=new WeakMap(),requests=new WeakMap(),MAX_INPUT=2*1024*1024;
 const INPUT_KEYS=['schema_version','owner','run_id','milestone_id','slice_id','task_id','begin_key','expected_begin_sha256','workflow_id','dispatch_id','verification_bindings'];
+// Issue 550 successor begins: the controller appends ':released-<16 hex>' per administratively
+// released begin (forge-orchestrate, at most 32 hops). Only begin_key admits that exact suffix
+// chain (hops counted from the end) after an ordinary <=128-char id; every other id keeps the plain bound.
+const INPUT_ID=/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/,RELEASED_HOP=/:released-[a-f0-9]{16}$/,RELEASED_BEGIN_MAX_HOPS=32;
+function validBeginKey(key){let hops=0;while(RELEASED_HOP.test(key)){key=key.slice(0,-26);if(++hops>RELEASED_BEGIN_MAX_HOPS)return false;}return INPUT_ID.test(key);}
 function fail(code){throw Object.assign(new Error(code),{code,stage:'native-host-request'});}
 function hash(value){return crypto.createHash('sha256').update(value).digest('hex');}
 function plain(value){return value!==null&&typeof value==='object'&&Object.getPrototypeOf(value)===Object.prototype&&Reflect.ownKeys(value).every(k=>typeof k==='string')&&Object.values(Object.getOwnPropertyDescriptors(value)).every(d=>Object.hasOwn(d,'value')&&d.enumerable);}
@@ -30,7 +35,7 @@ if(!plain(value)||Object.keys(value).some(k=>!INPUT_KEYS.includes(k))||INPUT_KEY
 value={workflow_id:null,dispatch_id:null,verification_bindings:null,...value};
 value.verification_bindings=normalizeDeclarations(value.verification_bindings);
 if(value.schema_version!==1)fail('native-host-owner-input-schema');
-for(const k of INPUT_KEYS.filter(k=>!['schema_version','owner','expected_begin_sha256','workflow_id','verification_bindings'].includes(k)))if(!(value[k]===null&&['workflow_id','dispatch_id'].includes(k))&&(typeof value[k]!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/.test(value[k])))fail('native-host-owner-input-id');
+for(const k of INPUT_KEYS.filter(k=>!['schema_version','owner','expected_begin_sha256','workflow_id','verification_bindings'].includes(k)))if(!(value[k]===null&&['workflow_id','dispatch_id'].includes(k))&&(typeof value[k]!=='string'||!(k==='begin_key'?validBeginKey(value[k]):INPUT_ID.test(value[k]))))fail('native-host-owner-input-id');
 if(value.workflow_id!==null&&(typeof value.workflow_id!=='string'||!value.workflow_id.trim()||value.workflow_id.includes('\u0000')||Buffer.byteLength(value.workflow_id)>MAX_INPUT))fail('native-host-workflow-selector');
 if(typeof value.owner!=='string'||!path.isAbsolute(value.owner)||Buffer.byteLength(value.owner)>4096||/[\x00-\x1f]/.test(value.owner))fail('native-host-owner-input-path');
 if(!/^[a-f0-9]{64}$/.test(value.expected_begin_sha256||''))fail('native-host-begin-checksum');
