@@ -47,7 +47,7 @@ const SCHEMA_FILE = '.gsd/SCHEMA-VERSION';
 // Single source of truth for the check names this CLI accepts via `--check`.
 // `runCheck` dispatches these; the unknown-check message and `--help` text
 // must both be derived from this array — never hand-repeated.
-const VALID_CHECKS = ['schema', 'projection-versioned', 'review-model-drift', 'plan-repo-declared', 'capabilities', 'workspace-consistency', 'run-overlap', 'resources', 'memory-quarantine', 'claim-stuck', 'artifact-routing'];
+const VALID_CHECKS = ['schema', 'projection-versioned', 'review-model-drift', 'plan-repo-declared', 'capabilities', 'workspace-consistency', 'run-overlap', 'resources', 'memory-quarantine', 'claim-stuck', 'artifact-routing', 'native-hooks'];
 
 // ── checkSchema ───────────────────────────────────────────────────────────────
 /**
@@ -670,6 +670,20 @@ function checkNativeBinding(cwd, options = {}) {
     message: 'Somente o binding de esforço coincide com os bytes observados. A ferramenta nativa e o despacho real ainda não foram validados.' };
 }
 
+// File-scoped registration only: no hook execution, route or authentication grant.
+function checkNativeHooks(cwd, options = {}) {
+  const runtime = typeof options.runtimeHome === 'string' ? path.resolve(cwd || process.cwd(), options.runtimeHome) : require('./forge-home').resolveRuntimeHome('claude', process.env.CLAUDE_CONFIG_DIR ? { claudeHome: process.env.CLAUDE_CONFIG_DIR } : {});
+  const file = typeof options.settingsFile === 'string' ? path.resolve(cwd || process.cwd(), options.settingsFile) : path.join(runtime, 'settings.json');
+  const reasons = new Set(['compatible','missing','incompatible','disabled','invalid-json','invalid-schema','ambiguous','settings-missing','runtime-mismatch','untrusted-file','file-changed','helper-unavailable','invalid-arguments','io-failed'].map(value => 'native-hooks-' + value));
+  const project = raw => { const report = JSON.parse(raw); if (!report || typeof report.ok !== 'boolean' || report.changed !== false || report.admission !== false || report.scope !== 'settings-file' || !reasons.has(report.reason)) throw Error('unsupported diagnostic'); return { ok: report.ok, changed: false, reason: report.reason, ...(['compatible','missing','incompatible'].includes(report.registration) ? {registration:report.registration} : {}), scope:'settings-file', admission:false, message:'Somente o registro deste arquivo foi inspecionado; não comprova configuração mesclada nem autenticidade do host. Reparo explícito: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only.' }; };
+  try {
+    return project(execFileSync(process.execPath, [path.join(__dirname, 'merge-settings.js'), file, '--check-hooks'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore','pipe','pipe'], maxBuffer: 16384, env: { ...process.env, CLAUDE_CONFIG_DIR: runtime } }));
+  } catch (error) {
+    try { return project(error.stdout); } catch { /* no raw transport diagnostics */ }
+    return { ok: false, changed: false, reason: 'native-hooks-inspection-unavailable', scope: 'settings-file', admission: false, message: 'O registro não pôde ser inspecionado; nenhuma configuração foi alterada e nenhuma autoridade do host foi inferida.' };
+  }
+}
+
 // ── module.exports ────────────────────────────────────────────────────────────
 module.exports = {
   CURRENT_SCHEMA,
@@ -679,6 +693,7 @@ module.exports = {
   checkPlanRepoDeclared,
   checkCapabilities,
   checkNativeBinding,
+  checkNativeHooks,
   checkWorkspaceConsistency,
   checkRunOverlap,
   checkResources,
@@ -811,6 +826,8 @@ function runCheck(name, cwd, options = {}) {
       if (!r.ok) allOk = false;
     } else if (c === 'artifact-routing') {
       results.push({ check: c, ...module.exports.checkArtifactRouting(cwd, options) });
+    } else if (c === 'native-hooks') {
+      const r = checkNativeHooks(cwd, options); results.push({ check: c, ...r }); if (!r.ok && explicit) allOk = false;
     } else if (c === 'capabilities') {
       const r = checkCapabilities(cwd, options);
       results.push(r);
@@ -916,6 +933,14 @@ function formatResults(results) {
 
 function cliMain() {
   const args = parseArgs(process.argv.slice(2));
+  // Named registration inspection cannot be combined with a mutating operation.
+  const hookArgv = process.argv.slice(2);
+  if (hookArgv.some((value, index) => value === '--check' && hookArgv[index + 1] === 'native-hooks')) {
+    const allowed = new Set(['--check','--cwd','--settings-file','--runtime-home','--json']), seen = new Set(); let invalid = false;
+    for (let i = 0; i < hookArgv.length; i++) { const flag = hookArgv[i]; if (!allowed.has(flag) || seen.has(flag)) { invalid = true; break; } seen.add(flag); if (flag !== '--json' && (!hookArgv[++i] || hookArgv[i].startsWith('--'))) { invalid = true; break; } }
+    if (invalid || args.check !== 'native-hooks') { process.stdout.write(JSON.stringify({ ok:false, changed:false, reason:'native-hooks-invalid-arguments', scope:'settings-file', admission:false }) + '\n'); process.exitCode=2; return; }
+  }
+
 
   // New explicit operation; existing inspect/recover/retire flags remain strict.
   if ('legacy-preparation-retirement' in args) {
@@ -1225,6 +1250,8 @@ Exit codes:
   if (args.check) {
     const { allOk, results } = runCheck(args.check, cwdArg, {
       runtime: args.runtime,
+      settingsFile: typeof args['settings-file'] === 'string' ? args['settings-file'] : undefined,
+      runtimeHome: typeof args['runtime-home'] === 'string' ? args['runtime-home'] : undefined,
       platform: typeof args.platform === 'string' ? args.platform : undefined,
       poolDir: typeof args['pool-dir'] === 'string' ? args['pool-dir'] : undefined,
     });

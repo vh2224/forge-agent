@@ -248,4 +248,17 @@ test('#381 unknown fix modifiers, malformed dry-run values and unsupported actio
 // The suite owns only this fresh disposable root; every child was synchronously joined.
 assert(path.basename(doctor381Root).startsWith('forge-doctor-dryrun-'));fs.rmSync(doctor381Root, { recursive: true, force: true });
 
+test('native hook registration check and CLI are file-scoped read-only diagnostics', () => {
+ const cp=require('child_process'),root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-doctor-hooks-'))),runtime=path.join(root,'config space');fs.mkdirSync(runtime);const file=path.join(runtime,'settings.json'),helper=path.join(__dirname,'merge-settings.js');
+ try {
+  fs.writeFileSync(file,JSON.stringify({statusLine:{command:'operator'},permissions:{defaultMode:'default'},hooks:{SessionStart:[{hooks:[{type:'command',command:'node "'+path.join(root,'home','scripts','forge-hook.js')+'" session-start'}]}]}}));
+  let before=fs.readFileSync(file),names=fs.readdirSync(runtime);const mismatch=doctor.checkNativeHooks(root,{runtimeHome:runtime,settingsFile:file});assert.strictEqual(mismatch.ok,false);assert.strictEqual(mismatch.admission,false);assert.strictEqual(mismatch.scope,'settings-file');assert(fs.readFileSync(file).equals(before));assert.deepStrictEqual(fs.readdirSync(runtime),names);
+  const env={...process.env,HOME:root,USERPROFILE:root,FORGE_HOME:path.join(root,'home'),CLAUDE_CONFIG_DIR:runtime};const repaired=cp.spawnSync(process.execPath,[helper,file,'--hooks-only'],{encoding:'utf8',windowsHide:true,env});assert.strictEqual(repaired.status,0,repaired.stdout+repaired.stderr);
+  before=fs.readFileSync(file);names=fs.readdirSync(runtime);const result=doctor.checkNativeHooks(root,{runtimeHome:runtime,settingsFile:file});assert.strictEqual(result.ok,true);assert.strictEqual(result.registration,'compatible');assert.strictEqual(result.admission,false);assert.strictEqual(result.scope,'settings-file');assert(!Object.hasOwn(result,'source_sha256'));assert(fs.readFileSync(file).equals(before));assert.deepStrictEqual(fs.readdirSync(runtime),names);
+  const cli=cp.spawnSync(process.execPath,[path.join(__dirname,'forge-doctor.js'),'--check','native-hooks','--cwd',root,'--settings-file',file,'--runtime-home',runtime,'--json'],{encoding:'utf8',windowsHide:true,env});assert.strictEqual(cli.status,0,cli.stderr);assert.strictEqual(JSON.parse(cli.stdout).results[0].admission,false);assert(fs.readFileSync(file).equals(before));assert.deepStrictEqual(fs.readdirSync(runtime),names);
+  for(const extra of [['--fix'],['--apply'],['--check','schema'],['--runtime-home'],['--unknown']]){const denied=cp.spawnSync(process.execPath,[path.join(__dirname,'forge-doctor.js'),'--check','native-hooks','--cwd',root,'--settings-file',file,'--runtime-home',runtime,'--json',...extra],{encoding:'utf8',windowsHide:true,env});assert.strictEqual(denied.status,2);assert.strictEqual(JSON.parse(denied.stdout).reason,'native-hooks-invalid-arguments');assert(fs.readFileSync(file).equals(before));assert.deepStrictEqual(fs.readdirSync(runtime),names);}
+  fs.writeFileSync(file,'{"disableAllHooks":true}');const disabled=doctor.checkNativeHooks(root,{runtimeHome:runtime,settingsFile:file});assert.strictEqual(disabled.reason,'native-hooks-disabled');assert.strictEqual(fs.readFileSync(file,'utf8'),'{"disableAllHooks":true}');
+ } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
+
 process.stdout.write(`\n${passed} passed, 0 failed\n`);
