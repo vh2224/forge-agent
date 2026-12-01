@@ -128,9 +128,13 @@ function next(state, input, orchestrate) {
       try { checked = orchestrate.validatePending(delegateInput(input, state), state.last_decision.controller_result); }
       catch (cause) { checked = { ok: false, reason: cause.code || 'pending-validation-failed', pending_questions: cause.pending_questions }; }
       if (checked.pending_questions) state.pending_questions = checked.pending_questions;
-      if (!checked.ok) return publicResult('next', state, 'blocked', checked.reason, 'stop', null);
-    }
-    return { ...state.last_decision, snapshot: state };
+      // Issue 550: only the trusted validator's administrative-release verdict drops the stale
+      // single-unit decision; the loop then asks the controller for a fresh selection below.
+      if (!checked.ok && checked.released === true && !state.current_batch) {
+        state.last_decision = null; state.current_unit = null; state.lifecycle = 'idle';
+      } else if (!checked.ok) return publicResult('next', state, 'blocked', checked.reason, 'stop', null);
+      else return { ...state.last_decision, snapshot: state };
+    } else return { ...state.last_decision, snapshot: state };
   }
   if (state.lifecycle === 'paused') return publicResult('next', state, 'needs_input', 'pause-active', 'pause', null);
   if (state.lifecycle === 'completed' && orchestrate.validateTerminal) {

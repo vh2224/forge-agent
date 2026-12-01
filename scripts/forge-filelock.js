@@ -374,4 +374,62 @@ if (require.main === module) cliMain();
 // comportamento — só a visibilidade. Um helper privado conta como código
 // existente, então a saída para o TTL-como-rede de `forge-claim-release.js` é
 // exportar o dono, nunca uma terceira cópia do predicado de run inativa.
-module.exports = { acquireFileLock, renewFileLock, touchFileLock, releaseFileLock, releaseFileLockDetailed, checkFileLock, recoverFileLock, lockPathFor, encodePath, isHolderRunActive, classifyHolder, HOLDER_ACTIVITY, HOLDER_REASONS, DEFAULT_TTL_MS, LOCK_BASENAME_MAX };
+// Issue 550: the administrative owner interruption (forge-runs.settleInterruptedOwner) attests,
+// with live callbacks, that the previous owner SESSION stopped. Its run stays registry-active
+// (it holds a claim, so the reaper never reaches it), which keeps that session's own expired
+// byte-level locks "live" forever and blocks the interruption itself. This inventory admits
+// ONLY v2 locks of that run AND that session whose TTL already elapsed; anything else is foreign.
+function interruptedSessionLocks(cwd, expected) {
+  const dir = locksDir(cwd), now = nowOf(expected), locks = [], foreign = [];
+  if (!fs.existsSync(dir)) return { ok: true, locks, foreign };
+  if (fs.lstatSync(dir).isSymbolicLink() || !fs.lstatSync(dir).isDirectory()) return { ok: false, locks, foreign: ['<locks-dir>'] };
+  for (const name of fs.readdirSync(dir).sort()) {
+    const file = path.join(dir, name);
+    let meta = null, bytes = null;
+    try {
+      const stat = fs.lstatSync(file);
+      if (/^v2-[a-f0-9]{64}\.json$/.test(name) && stat.isFile() && !stat.isSymbolicLink()) { bytes = fs.readFileSync(file); meta = JSON.parse(bytes.toString('utf8')); }
+    } catch { meta = null; }
+    const state = meta && typeof meta.file_path === 'string' && lockPathFor(cwd, meta.file_path) === file ? readLock(file, meta.file_path) : null;
+    if (!state || state.state !== 'present' || state.metadata.run_id !== expected.runId || state.metadata.session_id !== expected.sessionId
+        || !expected.sessionId || expected.sessionId === expected.currentSessionId || !(ageOf(state.metadata, now) > state.metadata.ttl_ms)) {
+      foreign.push(name); continue;
+    }
+    locks.push({ name, canonical: meta.file_path, sha256: crypto.createHash('sha256').update(bytes).digest('hex') });
+  }
+  return { ok: foreign.length === 0, locks, foreign };
+}
+// Evidence-preserving archive of ONE inventoried lock, under its guards; the exact bytes are kept.
+function archiveInterruptedSessionLock(cwd, lock, expected, handle, unit) {
+  // JSON inventory, IDs, hashes and TTL are evidence, never interruption authority.
+  // Require the original in-process handle AND a unit in its already-validated basis.
+  const assertInterruption = () => {
+    const runs = require('./forge-runs'); // lazy: runs/controller also use filelock
+    const target = runs.assertOwnerInterruptionAuthority(handle, cwd, unit);
+    const held = runs.assertOwnerInterruptionAuthority(handle, cwd);
+    if (typeof unit !== 'string' || target.unit !== unit || !target.operation_id
+        || expected.runId !== held.record.id || expected.sessionId !== held.record.session_id
+        || expected.currentSessionId !== held.actor.sessionId || expected.sessionId === expected.currentSessionId) {
+      const error = new Error('file lock interruption scope differs');
+      error.code = 'owner-interruption-scope-mismatch'; throw error;
+    }
+  };
+  assertInterruption();
+  const outcome = withGuard(cwd, lock.canonical, guard => {
+    assertInterruption();
+    const file = lockPathFor(cwd, lock.canonical), state = readLockState(cwd, lock.canonical);
+    if (state.state === 'absent') return { ok: true, reason: 'already_absent' };
+    if (state.state !== 'present' || state.file !== file) return { ok: false, reason: state.reason || 'lock_changed' };
+    const bytes = fs.readFileSync(file), now = nowOf(expected);
+    if (crypto.createHash('sha256').update(bytes).digest('hex') !== lock.sha256 || state.metadata.run_id !== expected.runId
+        || state.metadata.session_id !== expected.sessionId || !(ageOf(state.metadata, now) > state.metadata.ttl_ms)) return { ok: false, reason: 'lock_changed' };
+    const evidence = recoveryEvidencePath(cwd, lock.canonical);
+    assertInterruption();
+    try { assertGuard(guard); fs.renameSync(file, evidence); }
+    catch (error) { return { ok: false, reason: 'recovery_failed', errno: error.code }; }
+    return { ok: true, reason: 'recovered', evidence };
+  });
+  return outcome && 'ok' in outcome ? outcome : { ok: false, reason: (outcome && outcome.reason) || 'guard_busy' };
+}
+
+module.exports = { interruptedSessionLocks, archiveInterruptedSessionLock, acquireFileLock, renewFileLock, touchFileLock, releaseFileLock, releaseFileLockDetailed, checkFileLock, recoverFileLock, lockPathFor, encodePath, isHolderRunActive, classifyHolder, HOLDER_ACTIVITY, HOLDER_REASONS, DEFAULT_TTL_MS, LOCK_BASENAME_MAX };
