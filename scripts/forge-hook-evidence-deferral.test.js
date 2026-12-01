@@ -65,7 +65,7 @@ const runner=(command,args,options)=>{
 const real=Module.createRequire(bridgeFile),mod={exports:{}};function req(name){if(name==='node:child_process'||name==='child_process')return{spawnSync:runner};if(name==='./forge-home')return{resolveRuntimeHome:()=>root};if(name==='node:os'||name==='os')return{...os,tmpdir:()=>root};return real(name);}req.main={filename:hook};
 vm.compileFunction(bridgePost.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__TEST={originalHookBootstrap};',['require','module','exports','__filename','__dirname','process'],{filename:bridgeFile})(req,mod,mod.exports,bridgeFile,scripts,observed);const bridge=mod.exports;
 const at=hookPost.indexOf('function publishClaudeOwnerEnvironment(data) {'),end=hookPost.indexOf('\n}\n',at)+2;assert(at>=0&&end>at);const publisherText=hookPost.slice(at,end),profile=real('./forge-native-host-profile'),hookProcess={...observed,env:{},stderr:{write(line){stderr+=line;}}};
-const publish=vm.compileFunction('return ('+publisherText+');',['fs','path','process','Buffer','loadCoreModule','__filename'],{filename:'TEST-publisher-selected.js'})(fs,path,hookProcess,Buffer,name=>name==='forge-native-host-bridge.js'?bridge:name==='forge-native-host-profile.js'?profile:assert.fail('unexpected module'),hook);
+const publish=vm.compileFunction(hookPost.slice(hookPost.indexOf("let bootstrapSessionNotice = ''"),at)+'\nreturn ('+publisherText+');',['fs','path','process','Buffer','loadCoreModule','__filename'],{filename:'TEST-publisher-selected.js'})(fs,path,hookProcess,Buffer,name=>name==='forge-native-host-bridge.js'?bridge:name==='forge-native-host-profile.js'?profile:assert.fail('unexpected module'),hook);
 const collect=()=>bridge.collectOriginalHookBootstrap({hookSource:hook});
 const check=(name,fn)=>{fn();cases.push(name);};const refuse=(code,fn)=>assert.throws(fn,e=>e.code===code);
 const begin=(file,id=session)=>{hookProcess.env.CLAUDE_ENV_FILE=file;stderr='';lastReturn=publish({hook_event_name:'SessionStart',session_id:id});assert([true,false].includes(lastReturn));return fs.readFileSync(file,'utf8');};
@@ -188,6 +188,7 @@ try{
  };
  exports.collectOriginalHookBootstrap=function(){
   const mode=process.env.TEST_BOOTSTRAP;
+  if(mode==='original-hook')throw Object.assign(Error('PRIVATE_BOOTSTRAP_MUST_NOT_ESCAPE'),{code:'native-host-original-hook-required'});
   if(mode==='throw'||mode==='pair-item')throw Object.assign(Error('fixture unavailable'),{code:'native-host-os-observation-refused',os_diagnostic:{action:'process',status:2,spawn_code:null,signal:null,typed_error:'native-host-os-observation-refused',exception_type:'System.InvalidOperationException',hresult:-1,stderr_captured_bytes:0,stderr_captured_sha256:'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',stderr_may_be_truncated:false,...(mode==='pair-item'?{item_index:1}:{}),unexpected_field:{unsupported:true}}});
   const value={schema_version:1,kind:'claude-hook-bootstrap',pid:mode==='ok'?process.pid:321,started:mode==='ok'?"fixture-start'quoted":'123456789012345678',exe:process.execPath,exe_sha256:'a'.repeat(64),exe_version:'3.2.41',hook_source:__filename,hook_sha256:'b'.repeat(64),config_dir:process.env.CLAUDE_CONFIG_DIR};
   if(mode==='other-pid')value.pid=322;
@@ -265,6 +266,15 @@ try{
    }
    if(!unavailable){assert(env.includes("'fixture-start'\"'\"'quoted'"),'bootstrap shell data is quoted');assert(env.includes("FORGE_NATIVE_HOST_BOOTSTRAP_SOURCE='claude-sessionstart-process-v1'"));}
  }
+ // Exactly one visible SessionStart JSON, even alongside a schema warning.
+ const noticeEnv=path.join(lab,'notice-env');fs.writeFileSync(noticeEnv,'');
+ const noticePayload=Buffer.from(JSON.stringify({hook_event_name:'SessionStart',cwd:lab,session_id:session}));
+ const notice=transport(noticePayload,{CLAUDE_ENV_FILE:noticeEnv,TEST_BOOTSTRAP:'original-hook'},['session-start']);assert.equal(notice.status,0);const visible=JSON.parse(notice.stdout);assert.equal(visible.hookSpecificOutput.hookEventName,'SessionStart');assert.match(visible.hookSpecificOutput.additionalContext,/native-host-original-hook-required/);assert.match(visible.hookSpecificOutput.additionalContext,/--hooks-only/);assert(!notice.stdout.includes('PRIVATE_BOOTSTRAP_MUST_NOT_ESCAPE'));assert(!notice.stdout.includes(noticeEnv));assert(fs.readFileSync(noticeEnv,'utf8').includes('FORGE_CLAUDE_OWNER_SESSION_ID'));assert(!fs.readFileSync(noticeEnv,'utf8').includes('FORGE_NATIVE_HOST_PID'));
+ fs.mkdirSync(path.join(lab,'.gsd'));fs.writeFileSync(path.join(installed,'forge-doctor.js'),"exports.checkSchema=()=>({ok:false,actual:'old-fixture',expected:'new-fixture'});");
+ const combined=transport(noticePayload,{CLAUDE_ENV_FILE:noticeEnv,TEST_BOOTSTRAP:'original-hook'},['session-start']);assert.equal(combined.status,0);const both=JSON.parse(combined.stdout).hookSpecificOutput.additionalContext;assert.match(both,/native-host-original-hook-required/);assert.match(both,/old-fixture/);assert.match(both,/new-fixture/);assert(!combined.stdout.includes('PRIVATE_BOOTSTRAP_MUST_NOT_ESCAPE'));
+ fs.rmSync(path.join(lab,'.gsd'),{recursive:true});fs.unlinkSync(path.join(installed,'forge-doctor.js'));
+ const invalidCarrier=transport(noticePayload,{CLAUDE_ENV_FILE:'relative-private'},['session-start']);assert.equal(invalidCarrier.status,0);assert.match(JSON.parse(invalidCarrier.stdout).hookSpecificOutput.additionalContext,/native-host-bootstrap-unavailable/);assert(!invalidCarrier.stdout.includes('relative-private'));
+ console.log('PASS SessionStart named sanitized notice, combined single JSON and invalid-carrier early return; no settings repair or host authority');
  // Actual installed hook/canonical bridge DATA coherence; no LIVE capability.
  const Module=require('module'),bridgeRaw=fs.readFileSync(actualBridge),bridgeCopy=new Module(actualBridge+'#carrier-data',module);
  bridgeCopy.filename=actualBridge;bridgeCopy.paths=Module._nodeModulePaths(path.dirname(actualBridge));
@@ -275,7 +285,7 @@ try{
   return transport(Buffer.from(JSON.stringify({hook_event_name:'SessionStart',cwd:lab,session_id:id})),{CLAUDE_ENV_FILE:file,TEST_BOOTSTRAP:mode,...extra},['session-start']);
  }
  function freshEnv(name,contents=''){const file=path.join(lab,name);fs.writeFileSync(file,contents,{flag:'wx'});return file;}
- const coherent=freshEnv('carrier-coherence'),first=startSession(coherent);assert.equal(first.status,0,first.stderr);assert.equal(fs.readFileSync(coherent,'utf8'),nativeBlock);assert.equal(first.stderr,'');
+ const coherent=freshEnv('carrier-coherence'),first=startSession(coherent);assert.equal(first.status,0,first.stderr);assert.equal(fs.readFileSync(coherent,'utf8'),nativeBlock);assert.equal(first.stderr,'');assert.equal(first.stdout,'');
  const repeated=startSession(coherent);assert.equal(repeated.status,0,repeated.stderr);assert.equal(repeated.stderr,'');assert.equal(fs.readFileSync(coherent,'utf8'),nativeBlock,'identical SessionStart appends nothing');
  if(process.platform==='win32'){
   const body="source /c/fixture/shell-snapshots/snapshot-bash-1234567890123-Abc123.sh 2>/dev/null || true && export TEMP='C:/fixture/tmp' TMP='C:/fixture/tmp' && "+canonicalExports+" && shopt -u extglob 2>/dev/null || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval '"+prepareCommand+"' < /dev/null && pwd -P >| /c/fixture/tmp/claude-ab12-cwd";

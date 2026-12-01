@@ -366,7 +366,7 @@ function checkedIPCDiagnostic(value){
  }catch{return null;}
 }
 function safeError(error) {let sourceError=null,osDiagnostic=null,unverifiedRefusal=null,ipcDiagnostic=null;try{if(Object.getOwnPropertyDescriptor(error,'code')?.value==='native-host-live-ipc-cap')ipcDiagnostic=checkedIPCDiagnostic(Object.getOwnPropertyDescriptor(error,'ipc_diagnostic')?.value);}catch{}try{unverifiedRefusal=checkedUnverifiedRefusal(Object.getOwnPropertyDescriptor(error,'unverified_refusal')?.value);}catch{}try{sourceError=sourceErrorDiagnostic(error);}catch{}try{osDiagnostic=safeOSDiagnostic(error.os_diagnostic)||childProcessErrorDiagnostic(error);}catch{}return {code:String(error.code||'native-host-owner-failed').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,160),
-  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{})};}
+  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{}),...(error.code==='native-host-original-bootstrap-required'?{guidance:'Carrier ausente não comprova defeito de settings. Verifique o registro com forge-doctor --check native-hooks; reparo explícito restrito: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. Não há reparo automático nem autoridade por este diagnóstico.'}:{})};}
 function tellParent(message) {if(process.connected&&typeof process.send==='function')process.send(message,()=>{});}
 function reply(socket,value) {const bytes=json(value);if(bytes.length>LIMIT.header)fail('native-host-ack-bound');socket.write(bytes);}
 // Local-only bounded timing DATA. Never read by an admission/authority decision.
@@ -1161,19 +1161,18 @@ function parseObservedPrepareBody(body,proof){
   if(typeof proof.session_exports!=='string'||Buffer.byteLength(proof.session_exports)>16384)fail('native-host-prepare-shell-wrapper-unsupported');
   const head=/^source \S+ 2>\/dev\/null \|\| true && export TEMP='[^']*' TMP='[^']*'/.exec(body);
   for(const tail of [' && shopt -u extglob',' && \\builtin shopt -u extglob']){
-   const marker=proof.session_exports+tail,position=body.indexOf(marker);if(position===-1)continue;
-   if(!head||body.lastIndexOf(marker)!==position)fail('native-host-prepare-shell-wrapper-unsupported');
-   // The session carrier file is append-only. Before the native bootstrap
-   // worked (#545), each SessionStart appended the owner-only block that the
-   // canonical forge-hook.js writer produces. Only exact copies of THIS
-   // session's owner lines may precede the canonical block, at most
-   // MAX_LEGACY_OWNER_BLOCKS of them (9 observed on the real host); anything
-   // else, or one more copy, refuses. The full canonical block stays mandatory.
-   const lines=proof.session_exports.split('\n'),legacy=lines[0]+'\n'+lines[1]+'\n\n';
-   let prefix=body.slice(head[0].length,position);if(!prefix.startsWith(' && '))fail('native-host-prepare-shell-wrapper-unsupported');prefix=prefix.slice(4);
-   for(let count=0;prefix.startsWith(legacy);count++){if(count===MAX_LEGACY_OWNER_BLOCKS)fail('native-host-prepare-shell-wrapper-unsupported');prefix=prefix.slice(legacy.length);}
-   if(prefix!=='')fail('native-host-prepare-shell-wrapper-unsupported');
-   body=body.slice(0,head[0].length)+tail+body.slice(position+marker.length);sessionExports=true;break;
+   const canonical=proof.session_exports+tail,position=body.indexOf(canonical);if(position===-1)continue;
+   if(!head||body.lastIndexOf(canonical)!==position)fail('native-host-prepare-shell-wrapper-unsupported');
+   let prefix=body.slice(head[0].length,position);if(!prefix.startsWith(' && '))fail('native-host-prepare-shell-wrapper-unsupported');prefix=prefix.slice(4);const hadLegacy=prefix.length>0;
+   // The session carrier file is append-only: before the native bootstrap
+   // worked (#545) each SessionStart appended the owner-only pair. Only exact
+   // private current owner/session lines, in their original order, at most
+   // MAX_LEGACY_OWNER_BLOCKS copies (9 observed on a real 2.1.333 host); one
+   // more refuses. The full canonical Native block stays mandatory.
+   const pair=proof.session_exports.split('\n').slice(0,2).join('\n')+'\n';let count=0;
+   while(prefix){if(prefix.startsWith('\n'))prefix=prefix.slice(1);if(!prefix)break;if(++count>MAX_LEGACY_OWNER_BLOCKS||!prefix.startsWith(pair))fail('native-host-prepare-shell-wrapper-unsupported');prefix=prefix.slice(pair.length);}
+   if(hadLegacy&&!count)fail('native-host-prepare-shell-wrapper-unsupported');
+   body=body.slice(0,head[0].length)+tail+body.slice(position+canonical.length);sessionExports=true;break;
   }
  }
  const PROFILES=[
@@ -1268,7 +1267,17 @@ function calculatePrepareBudget(unitCeilingMs,env){
  return Object.freeze({schema_version:1,kind:'native-host-prepare-budget',prepare_timeout_ms:Math.min(cap,unitCeilingMs,effective),profile_cap_ms:cap,unit_ceiling_ms:unitCeilingMs,bash_default_timeout_ms:ordinary.value,bash_max_timeout_ms:maximum.value,effective_bash_cap_ms:effective,bash_default_source:ordinary.source,bash_max_source:maximum.source,admission:false});
 }
 function prepareBudgetForFacts(facts){return calculatePrepareBudget(api('worker-timeout').ceilingFromRoute(facts.route).ms,process.env);}
+// Each reviewed host version maps to exactly one wrapper/snapshot profile.
+const REVIEWED_PREPARE_PROFILES=Object.freeze({__proto__:null,'2.1.322':'claude-2.1.322-git-bash-three-shell-v1','2.1.333':'claude-2.1.333-git-bash-three-shell-v1'});
+// A version hint can only deny early. It is never host observation/admission.
+function assertReviewedPrepareVersion(version) {
+ if(version===undefined||version==='')fail('native-host-prepare-version-missing');
+ if(typeof version!=='string'||!/^\d+\.\d+\.\d+$/.test(version)||version.length>64)fail('native-host-prepare-version-invalid');
+ const profile=REVIEWED_PREPARE_PROFILES[version];if(!Object.hasOwn(REVIEWED_PREPARE_PROFILES,version)||typeof profile!=='string')fail('native-host-prepare-version-unsupported');
+ return Object.freeze({profile,admission:false});
+}
 function prepareTransportBudget(input){
+ assertReviewedPrepareVersion(process.env.FORGE_NATIVE_HOST_EXE_VERSION);
  const request=api('native-host-request'),context=request.buildOwnerContext(input),facts=request.assertOwnerContext(context);
  return Object.freeze({...prepareBudgetForFacts(facts),owner_binding_sha256:originalPrepareBinding(facts),route_sha256:nativeDigest(facts.route)});
 }
@@ -1278,6 +1287,7 @@ function assertInitialPrepareTimeout(value,expected){
 
 function measureOriginalPrepare(enrollment,inputFile){
  const expectedOwner=[process.execPath,__filename,'owner','--input',inputFile];if(require.main!==module||!process.send||process.execArgv.length||process.env.NODE_OPTIONS||process.env.NODE_PATH||process.argv.length!==expectedOwner.length||process.argv.some((v,i)=>v!==expectedOwner[i]))fail('native-host-original-prepare-factory-required');
+ const reviewedPrepare=assertReviewedPrepareVersion(enrollment.bootstrap.exe_version);
  currentLiveHost(enrollment);
  physical(inputFile);const [owner,parent]=livePair([{action:'process',pid:process.pid},{action:'process',pid:process.ppid}]),expected=[process.execPath,__filename,'prepare','--input',inputFile],actual=liveArgv(parent.command_line),facts=contextFacts(enrollment.context);
  if(parent.pid!==owner.ppid||hash(parent.sid)!==enrollment.bootstrap.sid_sha256||owner.sid!==parent.sid||actual.length!==expected.length||actual.some((v,i)=>i<2||i===4?initialPathKey(v)!==initialPathKey(expected[i]):v!==expected[i]))fail('native-host-original-prepare-process');binaryPin(parent.exe,hash(read(process.execPath,128*1024*1024)));
@@ -1290,6 +1300,8 @@ function measureOriginalPrepare(enrollment,inputFile){
  let snapshot=null;if(shells.length===1){assertClosedPrepareShell(shells[0].command_line,proof);}else{
   if(process.platform!=='win32')fail('native-host-prepare-shell-wrapper-unsupported');const gitRoot=path.resolve(path.dirname(shells[2].exe),'..'),outer=path.join(gitRoot,'bin','bash.exe'),inner=path.join(gitRoot,'usr','bin','bash.exe');
   let selected=null;for(let i=0;i<shells.length;i++){const shell=shells[i],args=liveArgv(shell.command_line);if(initialPathKey(shell.exe)!==initialPathKey(i===2?outer:inner)||args.length!==3||initialPathKey(args[0])!==initialPathKey(shell.exe)||args[1]!=='-c')fail('native-host-prepare-shell-wrapper-unsupported');const current=parseObservedPrepareBody(args[2],proof);if(selected&&nativeDigest(current)!==nativeDigest(selected))fail('native-host-prepare-shell-wrapper-unsupported');selected=current;}
+  // The observed wrapper must be the profile reviewed for the measured host version.
+  if(selected.profile!==reviewedPrepare.profile)fail('native-host-prepare-shell-wrapper-unsupported');
   snapshot=measureObservedPrepareFiles(selected,enrollment);proof.wrapper={profile:selected.profile,snapshot_sha256:snapshot.sha256,snapshot_bytes:snapshot.bytes};
  }
  const host=liveProcess(cursor);if(host.started!==enrollment.bootstrap.started||hash(host.sid)!==enrollment.bootstrap.sid_sha256)fail('native-host-original-prepare-ancestry');binaryPin(host.exe,enrollment.bootstrap.exe_sha256);
