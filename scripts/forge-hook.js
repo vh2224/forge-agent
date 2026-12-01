@@ -672,6 +672,10 @@ let bootstrapSessionNotice = '';
 function bootstrapNotice(code) {
   const allowed = new Set(['native-host-original-hook-required','native-host-session-pin-conflict','native-host-resume-prior-alive','native-host-resume-prior-unknown','native-host-resume-prior-invalid','native-host-bootstrap-version-invalid']);
   const named = allowed.has(code) ? code : 'native-host-bootstrap-unavailable';
+  if (named === 'native-host-session-pin-conflict') {
+    bootstrapSessionNotice = 'Forge: bootstrap nativo recusado (' + named + '). Os pins do bootstrap não coincidem com esta sessão. Se houve forge-update ou atualização do Claude, encerre esta sessão e abra uma sessão NOVA, sem --resume nem --fork-session. Não apague nem reescreva o carrier. Reparo de hooks/settings não atualiza os pins desta sessão.';
+    return;
+  }
   bootstrapSessionNotice = 'Forge: bootstrap nativo recusado (' + named + '). A ausência do carrier não identifica a causa. Verifique o registro com forge-doctor --check native-hooks; para reparar explicitamente só os hooks: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. A configuração mesclada e a autenticidade do host ainda precisam ser validadas; retomar sozinho pode não reparar o registro.';
 }
 function publishClaudeOwnerEnvironment(data) {

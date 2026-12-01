@@ -400,8 +400,23 @@ function interruptedSessionLocks(cwd, expected) {
   return { ok: foreign.length === 0, locks, foreign };
 }
 // Evidence-preserving archive of ONE inventoried lock, under its guards; the exact bytes are kept.
-function archiveInterruptedSessionLock(cwd, lock, expected) {
+function archiveInterruptedSessionLock(cwd, lock, expected, handle, unit) {
+  // JSON inventory, IDs, hashes and TTL are evidence, never interruption authority.
+  // Require the original in-process handle AND a unit in its already-validated basis.
+  const assertInterruption = () => {
+    const runs = require('./forge-runs'); // lazy: runs/controller also use filelock
+    const target = runs.assertOwnerInterruptionAuthority(handle, cwd, unit);
+    const held = runs.assertOwnerInterruptionAuthority(handle, cwd);
+    if (typeof unit !== 'string' || target.unit !== unit || !target.operation_id
+        || expected.runId !== held.record.id || expected.sessionId !== held.record.session_id
+        || expected.currentSessionId !== held.actor.sessionId || expected.sessionId === expected.currentSessionId) {
+      const error = new Error('file lock interruption scope differs');
+      error.code = 'owner-interruption-scope-mismatch'; throw error;
+    }
+  };
+  assertInterruption();
   const outcome = withGuard(cwd, lock.canonical, guard => {
+    assertInterruption();
     const file = lockPathFor(cwd, lock.canonical), state = readLockState(cwd, lock.canonical);
     if (state.state === 'absent') return { ok: true, reason: 'already_absent' };
     if (state.state !== 'present' || state.file !== file) return { ok: false, reason: state.reason || 'lock_changed' };
@@ -409,6 +424,7 @@ function archiveInterruptedSessionLock(cwd, lock, expected) {
     if (crypto.createHash('sha256').update(bytes).digest('hex') !== lock.sha256 || state.metadata.run_id !== expected.runId
         || state.metadata.session_id !== expected.sessionId || !(ageOf(state.metadata, now) > state.metadata.ttl_ms)) return { ok: false, reason: 'lock_changed' };
     const evidence = recoveryEvidencePath(cwd, lock.canonical);
+    assertInterruption();
     try { assertGuard(guard); fs.renameSync(file, evidence); }
     catch (error) { return { ok: false, reason: 'recovery_failed', errno: error.code }; }
     return { ok: true, reason: 'recovered', evidence };

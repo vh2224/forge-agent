@@ -243,14 +243,14 @@ function validatePending(inputValue, decision, options = {}) {
 function validatePendingSingle(inputValue, decision, options = {}, cohort = null) {
   const input = normalizeInput(inputValue), binding = decision?.details?.transaction;
   if (!binding) return { ok: false, reason: 'unit-identity-mismatch' };
-  // Issue 550: the pending begin was closed administratively (never invoked): the decision is stale.
-  if (cohort === null && forgeController.administrativelyReleasedBegin(input.cwd, binding.idempotency_key,
-    own(binding, 'begin_checksum') ? binding.begin_checksum : undefined)) return { ok: false, reason: 'pending-begin-released', released: true };
   const begun = forgeController.lookupRecord(input.cwd, 'transaction', binding.idempotency_key);
   if (!begun || begun.action !== 'begin' || begun.phase !== 'committed'
     || own(binding, 'begin_checksum') && checksum(begun) !== binding.begin_checksum
-    || begun.unit.key !== decision.unit?.key || begun.milestone !== input.milestone || begun.host_runtime !== input.host_runtime
-    || begun.owner_digest !== `sha256:${crypto.createHash('sha256').update(input.owner_token.normalize('NFC').trim()).digest('hex')}`) return { ok: false, reason: 'unit-identity-mismatch' };
+    || begun.unit.key !== decision.unit?.key || begun.milestone !== input.milestone || begun.host_runtime !== input.host_runtime) return { ok: false, reason: 'unit-identity-mismatch' };
+  // Only this exact bound decision may ignore the old owner token after interruption.
+  if (cohort === null && forgeController.administrativelyReleasedBegin(input.cwd, begun.idempotency_key,
+    own(binding, 'begin_checksum') ? binding.begin_checksum : undefined)) return { ok: false, reason: 'pending-begin-released', released: true };
+  if (begun.owner_digest !== `sha256:${crypto.createHash('sha256').update(input.owner_token.normalize('NFC').trim()).digest('hex')}`) return { ok: false, reason: 'unit-identity-mismatch' };
   if (cohort === null) {
     const checked = forgeController.validatePendingExecutionState(input.cwd, input.milestone, begun.idempotency_key,
       checksum(begun), begun.unit.key, input.host_runtime, input.owner_token);

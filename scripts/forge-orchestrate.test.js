@@ -298,6 +298,28 @@ try {
           reference: 'disposable fixture trusted-host attestation' }) });
       assert.strictEqual(settled.status, 'interrupted-and-transferred');
       released.owner_token = 'owner-550-new';
+      const exactDecision = { unit: begin.unit, details: { transaction: { idempotency_key: oldKey, begin_checksum: digest(begin) } } };
+      assert.strictEqual(orchestrate.validatePending(released, exactDecision).released, true, 'exact released decision permits a fresh owner');
+      const loop = require('./forge-loop-controller');
+      const pending = loop.advance(loop.create({ mode: 'step', workflow_id: 'issue550-binding', host_runtime: 'codex', max_steps: 5 }),
+        'next', released, { orchestrate: { run: () => first } });
+      for (const kind of ['milestone', 'unit', 'host', 'checksum']) {
+        const payload = { ...released }, snapshot = JSON.parse(JSON.stringify(pending.snapshot));
+        const decision = snapshot.last_decision.controller_result;
+        if (kind === 'milestone') payload.milestone = milestone + '-foreign';
+        if (kind === 'unit') decision.unit = { ...decision.unit, id: 'T99', key: 'execute-task/T99' };
+        if (kind === 'host') { snapshot.host_runtime = 'claude'; payload.host_runtime = 'claude'; }
+        if (kind === 'checksum') decision.details.transaction.begin_checksum = 'f'.repeat(64);
+        const beforeDecision = JSON.stringify(snapshot.last_decision), beforeTransactions = fs.readdirSync(controller.transactionDir(released.cwd)).sort();
+        let selections = 0;
+        const refused = loop.advance(snapshot, 'next', payload, { orchestrate: {
+          validatePending: (input, value) => orchestrate.validatePending(input, value),
+          run: () => { selections++; throw new Error('foreign released decision must not select'); },
+        } });
+        assert.strictEqual(refused.outcome, 'blocked', kind); assert.strictEqual(refused.reason_code, 'unit-identity-mismatch', kind);
+        assert.strictEqual(selections, 0, kind); assert.strictEqual(JSON.stringify(refused.snapshot.last_decision), beforeDecision, kind + ' preserves pending decision');
+        assert.deepStrictEqual(fs.readdirSync(controller.transactionDir(released.cwd)).sort(), beforeTransactions, kind + ' writes no begin');
+      }
       const fresh = orchestrate.next(released);
       const freshKey = fresh.details.transaction.idempotency_key;
       assert.strictEqual(freshKey, `${oldKey}:released-${digest(begin).slice(0, 16)}`, 'deterministic successor key');

@@ -1866,8 +1866,37 @@ function testInterruptedSingleUninvokedBegin() {
         const debris = filelock.acquireFileLock(f.cwd, path.join(f.cwd, 'old-session-scratch.cjs'), f.seed.milestone, 'fixture375-old',
           { ttlMs: 60000, now: () => Date.now() - 3600000 });
         assert.strictEqual(debris.acquired, true);
-        const debrisBytes = fs.readFileSync(filelock.lockPathFor(f.cwd, path.join(f.cwd, 'old-session-scratch.cjs')));
-        const result = f.settle();
+        const debrisFile = filelock.lockPathFor(f.cwd, path.join(f.cwd, 'old-session-scratch.cjs'));
+        const debrisBytes = fs.readFileSync(debrisFile);
+        const expectedLocks = { runId: f.seed.milestone, sessionId: 'fixture375-old', currentSessionId: 'fixture375-new' };
+        const inventory = filelock.interruptedSessionLocks(f.cwd, expectedLocks);
+        assert.strictEqual(inventory.ok, true); assert.strictEqual(inventory.locks.length, 1);
+        assert.strictEqual(require('./forge-runs').get(f.cwd, f.seed.milestone).active, true, 'old claim holder remains registry-active');
+        const publicBefore = f.monitored();
+        for (const forged of [undefined, {}, JSON.parse(JSON.stringify({ runId: f.seed.milestone, stopped: true }))]) {
+          assert.throws(() => filelock.archiveInterruptedSessionLock(f.cwd, inventory.locks[0], expectedLocks, forged, original.unit.key),
+            error => error.code === 'owner-interruption-authority-required', 'inventory/IDs/TTL cannot authorize archival');
+          assert(fs.readFileSync(debrisFile).equals(debrisBytes)); assert.deepStrictEqual(f.monitored(), publicBefore);
+        }
+        const archive = filelock.archiveInterruptedSessionLock;
+        let observedHandle, observedUnit, guardedCalls = 0;
+        filelock.archiveInterruptedSessionLock = (cwd, lock, expected, handle, unit) => {
+          observedHandle = handle; observedUnit = unit; guardedCalls++;
+          for (const forged of [{}, JSON.parse(JSON.stringify(handle))]) {
+            assert.throws(() => archive(cwd, lock, expected, forged, unit), error => error.code === 'owner-interruption-authority-required');
+          }
+          for (const bad of [{ ...expected, runId: 'foreign-run' }, { ...expected, sessionId: 'foreign-session' }, { ...expected, currentSessionId: 'foreign-actor' }]) {
+            assert.throws(() => archive(cwd, lock, bad, handle, unit), error => error.code === 'owner-interruption-scope-mismatch');
+          }
+          assert.throws(() => archive(cwd, lock, expected, handle, 'execute-task/T99'), error => error.code === 'owner-interruption-scope-mismatch');
+          assert(fs.readFileSync(debrisFile).equals(debrisBytes), 'refused scope preserves lock bytes');
+          return archive(cwd, lock, expected, handle, unit);
+        };
+        let result;
+        try { result = f.settle(); } finally { filelock.archiveInterruptedSessionLock = archive; }
+        assert.strictEqual(guardedCalls, 1);
+        assert.throws(() => archive(f.cwd, inventory.locks[0], expectedLocks, observedHandle, observedUnit),
+          error => error.code === 'owner-interruption-authority-required', 'expired real capability cannot be replayed');
         assert.deepStrictEqual(fs.readdirSync(path.join(f.cwd, '.gsd/forge/file-locks')), [], 'expired lock of the stopped session archived');
         const archived = fs.readdirSync(path.join(f.cwd, '.gsd/forge/file-lock-recovery'));
         assert.strictEqual(archived.length, 1);

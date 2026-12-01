@@ -2411,7 +2411,7 @@ function settleInterruptedLineage(cwd, handle, options) {
   forgeRuns.assertOwnerInterruptionCapacity(handle, cwd, basis);
   for (const lock of lockInventory.locks) {
     forgeRuns.assertOwnerInterruptionAuthority(handle, cwd);
-    const archived = require('./forge-filelock').archiveInterruptedSessionLock(cwd, lock, sessionLocks);
+    const archived = require('./forge-filelock').archiveInterruptedSessionLock(cwd, lock, sessionLocks, handle, basis.targets.at(-1).unit);
     if (!archived.ok) throw new ControllerError('owner-resume-file-lock-present', 'file lock changed during interruption: ' + lock.name);
   }
   if (!fs.existsSync(file)) { writeAtomic(file, basis); fail(options, 'owner-interruption-after-manifest'); }
