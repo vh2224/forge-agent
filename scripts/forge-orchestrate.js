@@ -246,8 +246,11 @@ function validatePendingSingle(inputValue, decision, options = {}, cohort = null
   const begun = forgeController.lookupRecord(input.cwd, 'transaction', binding.idempotency_key);
   if (!begun || begun.action !== 'begin' || begun.phase !== 'committed'
     || own(binding, 'begin_checksum') && checksum(begun) !== binding.begin_checksum
-    || begun.unit.key !== decision.unit?.key || begun.milestone !== input.milestone || begun.host_runtime !== input.host_runtime
-    || begun.owner_digest !== `sha256:${crypto.createHash('sha256').update(input.owner_token.normalize('NFC').trim()).digest('hex')}`) return { ok: false, reason: 'unit-identity-mismatch' };
+    || begun.unit.key !== decision.unit?.key || begun.milestone !== input.milestone || begun.host_runtime !== input.host_runtime) return { ok: false, reason: 'unit-identity-mismatch' };
+  // Only this exact bound decision may ignore the old owner token after interruption.
+  if (cohort === null && forgeController.administrativelyReleasedBegin(input.cwd, begun.idempotency_key,
+    own(binding, 'begin_checksum') ? binding.begin_checksum : undefined)) return { ok: false, reason: 'pending-begin-released', released: true };
+  if (begun.owner_digest !== `sha256:${crypto.createHash('sha256').update(input.owner_token.normalize('NFC').trim()).digest('hex')}`) return { ok: false, reason: 'unit-identity-mismatch' };
   if (cohort === null) {
     const checked = forgeController.validatePendingExecutionState(input.cwd, input.milestone, begun.idempotency_key,
       checksum(begun), begun.unit.key, input.host_runtime, input.owner_token);
@@ -758,6 +761,17 @@ function nextInside(inputValue, options) {
       const prior = forgeController.readJson(forgeController.transactionFile(input.cwd, legacyKey));
       if (prior && prior.action === 'begin' && prior.milestone === input.milestone
         && prior.unit.key === selectedUnit.key && prior.after.state.active_slice === selection.slice) key = legacyKey;
+    }
+    // Issue 550: a derived key whose committed begin was administratively released (never
+    // invoked, witnessed expired-safe) is never replayed; the new begin gets a deterministic
+    // successor key bound to the released begin's checksum.
+    if (!input.idempotency_key) {
+      for (let hops = 0, prior = forgeController.lookupRecord(input.cwd, 'transaction', key);
+        prior && forgeController.administrativelyReleasedBegin(input.cwd, key, checksum(prior));
+        prior = forgeController.lookupRecord(input.cwd, 'transaction', key)) {
+        if (++hops > 32) throw error('record-conflict', 'too many released begins for one unit');
+        key = `${key}:released-${checksum(prior).slice(0, 16)}`;
+      }
     }
     const oldCompletion = selectedUnit.type === 'execute-task' && forgeController.lookupRecord(input.cwd, 'transaction', key + ':complete');
     if (oldCompletion?.phase === 'committed' && oldCompletion.unit?.key === selectedUnit.key
