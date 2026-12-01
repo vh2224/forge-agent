@@ -259,6 +259,25 @@ try {
     assert.doesNotThrow(() => loop.validateSnapshot({ ...initial, current_batch: null }));
   }
   assert.ok(loop.COMMANDS.includes('batch-status') && loop.COMMANDS.includes('batch-ack'));
+  {
+    // Issue 550: a pending single-unit decision whose begin was closed administratively is stale.
+    let verdict = { ok: true }, selections = 0;
+    const unit = { type: 'execute-task', id: 'T01', key: 'execute-task/T01' };
+    const fake = {
+      run: operation => { assert.strictEqual(operation, 'next'); selections += 1;
+        return { outcome: 'completed', reason_code: 'unit-ready', unit, details: { transaction: { idempotency_key: 'begin-' + selections } } }; },
+      validatePending: () => verdict,
+    };
+    const first = loop.advance(loop.create({ mode: 'step', workflow_id: 'issue550', host_runtime: 'claude', max_steps: 5 }), 'next', { cwd: '/fixture', milestone: 'M-1' }, { orchestrate: fake });
+    assert.deepStrictEqual([first.outcome, first.snapshot.step_count, selections], ['dispatch_required', 1, 1]);
+    verdict = { ok: false, reason: 'unit-identity-mismatch' };
+    const refused = loop.advance(first.snapshot, 'next', { cwd: '/fixture', milestone: 'M-1' }, { orchestrate: fake });
+    assert.deepStrictEqual([refused.outcome, refused.reason_code, selections], ['blocked', 'unit-identity-mismatch', 1], 'other refusals still block');
+    verdict = { ok: false, reason: 'pending-begin-released', released: true };
+    const fresh = loop.advance(first.snapshot, 'next', { cwd: '/fixture', milestone: 'M-1' }, { orchestrate: fake });
+    assert.deepStrictEqual([fresh.outcome, fresh.reason_code, fresh.unit, selections], ['dispatch_required', 'unit-ready', unit, 2], 'fresh selection after release');
+    assert.strictEqual(fresh.snapshot.last_decision.controller_result.details.transaction.idempotency_key, 'begin-2');
+  }
 
   const source = fs.readFileSync(path.join(__dirname, 'forge-loop-controller.js'), 'utf8');
   assert.strictEqual(/child_process|\bspawn(?:Sync)?\s*\(/.test(source), false, 'controller must not spawn');

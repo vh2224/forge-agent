@@ -1072,6 +1072,17 @@ function validatePendingExecutionState(cwd, milestone, beginKey, beginChecksum, 
   return { ok: true };
 }
 
+// Issue 550: a loop decision whose begin was closed by a WITNESSED administrative interruption
+// as expired-safe (the dispatch never started) is stale. This only recognizes that exact closure;
+// it grants no lease, owner or delivery.
+function administrativelyReleasedBegin(cwd, beginKey, beginChecksum) {
+  const begin = lookupRecord(cwd, 'transaction', beginKey);
+  if (!begin || begin.action !== 'begin' || begin.phase !== 'committed' || beginChecksum !== undefined && sha(begin) !== beginChecksum) return false;
+  return discoverRecords(cwd, 'transaction').some(row => row.phase === 'committed' && row.action === 'expired-safe'
+    && row.owner_interruption?.target_begin === beginKey && row.owner_interruption.role === 'original'
+    && row.unit.key === begin.unit.key && row.milestone === begin.milestone && row.lease_generation === begin.lease_generation
+    && row.owner_digest === begin.owner_digest && row.boundary?.handoff_ready === true && witnessedOwnerInterruption(cwd, row));
+}
 function pendingTransactions(cwd) {
   return discoverRecords(cwd, 'transaction').filter(record => record.phase !== 'committed');
 }
@@ -3377,7 +3388,7 @@ module.exports = {
   PROTOCOL_VERSION, BOUNDARY_KINDS, ACTIONS, PHASES, REASON_CODES, TIME_ADMISSION_CODES, ControllerError,
   selectNextUnit, discoverInventory, select, begin, beginSerial, transition, persistResult,
   complete, pause, fail: failUnit, expireSafe, resume, handoff,
-  withOwnerBoundary, verifyCommittedCompletionBoundary, validatePendingExecutionState, pendingTransactions, incompleteUnits, pausePartial, pauseDecomposition, reconcilePartialSuccessors, inspectPausedAttempt, verifyCompletedAttempt, validatePausedEntry, projectLogicalHistory, logicalState, resolvePrefs,
+  withOwnerBoundary, verifyCommittedCompletionBoundary, validatePendingExecutionState, administrativelyReleasedBegin, pendingTransactions, incompleteUnits, pausePartial, pauseDecomposition, reconcilePartialSuccessors, inspectPausedAttempt, verifyCompletedAttempt, validatePausedEntry, projectLogicalHistory, logicalState, resolvePrefs,
   transactionDir, resultDir, boundaryDir, eventsFile, transactionFile,
   resultFile, boundaryFile, readEvents, readJson, writeAtomic,
   lookupRecord, recordCandidatePaths, preflightPaths,

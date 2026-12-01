@@ -1860,6 +1860,7 @@ function testInterruptedSingleUninvokedBegin() {
         const original = controller.lookupRecord(f.cwd, 'transaction', 'old-complete-slice');
         const originalBytes = fs.readFileSync(controller.transactionFile(f.cwd, 'old-complete-slice'));
         assert.notStrictEqual(lease.observe(f.cwd, original.unit.key).lease, null, 'stale lease of the ended owner is present');
+        assert.strictEqual(controller.administrativelyReleasedBegin(f.cwd, 'old-complete-slice', f.digest(original)), false, 'open begin is not released');
         // The ended session's hook left an expired byte-level lock; its run still reads registry-active.
         const filelock = require('./forge-filelock');
         const debris = filelock.acquireFileLock(f.cwd, path.join(f.cwd, 'old-session-scratch.cjs'), f.seed.milestone, 'fixture375-old',
@@ -1882,6 +1883,10 @@ function testInterruptedSingleUninvokedBegin() {
         assert.strictEqual(tx.result.output.provider_called, false); assert.strictEqual(tx.result.output.worker_result, 'not-invoked');
         assert.strictEqual(tx.result.output.artifacts_accepted, false);
         assert(!Object.hasOwn(tx, 'terminal_failure'), 'no failure that would demand a linked entry');
+        assert.strictEqual(controller.administrativelyReleasedBegin(f.cwd, 'old-complete-slice', f.digest(original)), true, 'loop decision is stale');
+        assert.strictEqual(controller.administrativelyReleasedBegin(f.cwd, 'old-complete-slice', 'f'.repeat(64)), false, 'checksum-bound');
+        assert.strictEqual(require('./forge-orchestrate').validatePending({ cwd: f.cwd, milestone: f.seed.milestone, host_runtime: 'codex', owner_token: 'any' },
+          { unit: original.unit, details: { transaction: { idempotency_key: 'old-complete-slice', begin_checksum: f.digest(original) } } }).reason, 'pending-begin-released');
         assert.strictEqual(controller.failureProjection(f.cwd, f.seed.milestone).length, 0);
         assert.strictEqual(controller.incompleteUnits(f.cwd, f.seed.milestone).length, 0, 'the old begin is closed');
         assert.strictEqual(controller.pendingOwnerInterruptions(f.cwd).length, 0);

@@ -225,6 +225,13 @@ do manifesto, cada um é arquivado com os bytes exatos em
 sessão, ainda dentro do TTL, ilegível ou fora do formato v2 continua recusando com
 `owner-resume-file-lock-present`, sem efeito.
 
+O snapshot do loop que ainda guarda a decisão `dispatch_required` desse begin não
+bloqueia mais: `validatePending` reconhece o fechamento (`administrativelyReleasedBegin`:
+terminal `expired-safe` de interrupção com witness, mesmo begin, checksum, geração e
+dono) e responde `pending-begin-released`; só com esse veredito o `next` descarta a
+decisão vencida e pede uma seleção nova ao controller. Qualquer outra recusa de
+`validatePending` continua bloqueando.
+
 ### Perguntas, retenção e capacidade da interrupção
 
 A falha original e o run preservam a união das perguntas observadas em todos os
