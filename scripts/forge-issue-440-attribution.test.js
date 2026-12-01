@@ -426,7 +426,7 @@ async function attestedAppend() { return fixture(async f => {
 async function hookProofExport() { return fixture(async f => {
   const { request } = attempt(f, 'codex');
   assert.deepEqual(Object.keys(activity).sort(), ['assertNativeProtectedOwner', 'assertOwnerReconciliationReady', 'assertPreflightAdmission', 'codeRootAppendDecision', 'createOwnerReconciliation',
-    'currentScope', 'expectedProtectedOwner', 'hookAppendProof', 'inspectAttemptResume', 'nativeOwnerCheckEligible', 'reconciliationDecision', 'resumeAttemptOwner',
+    'currentScope', 'expectedProtectedOwner', 'hookAppendProof', 'hostExitReleaseProof', 'inspectAttemptResume', 'nativeOwnerCheckEligible', 'reconciliationDecision', 'resumeAttemptOwner',
     'withExecutionActivity', 'withNativeExecutionActivity', 'withOwnerReconciliation', 'withOwnerReconciliationRead', 'withReconciliationHandoff']);
   const S0 = execution.protectedSnapshot(f.owner), suffix = childAppend(f, '{"hook":"direct"}\n');
   const change = { path: EVIDENCE, before: null, after: sha(suffix) };
