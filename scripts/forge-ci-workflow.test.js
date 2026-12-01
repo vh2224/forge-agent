@@ -262,7 +262,7 @@ assert.strictEqual(command, 'node scripts/forge-ci-parallel.js --shard-index ${{
 assert.strictEqual(texts.ci.split('      - name: Run test suites\n').length, 2, 'no new test step');
 assert.strictEqual(texts.ci.split('node scripts/forge-ci-parallel.js --shard-index').length, 2, 'no second suite execution');
 const parallelSource = fs.readFileSync(path.join(__dirname, 'forge-ci-parallel.js'), 'utf8');
-for (const token of ["'--baseline', 'scripts/fixtures/ci-baseline/known-unit-failures.json'", "'--partition-suites'", "'--shard-profile', 'scripts/ci-profiles/post-525-cb520.json'", "'--profile-out'"]) assert(parallelSource.includes(token), token);
+for (const token of ["'--baseline', 'scripts/fixtures/ci-baseline/known-unit-failures.json'", "'--partition-suites'", "'--shard-profile', 'scripts/ci-profiles/observed-46476811903-20261201.json'", "'--profile-out'"]) assert(parallelSource.includes(token), token);
 assert(!/--(?:changed|match|fail-fast|inherit-home)\b/.test(parallelSource));
 assert(!/--(?:changed|match|fail-fast|inherit-home)\b/.test(command));
 assert(!/\b(?:paths|paths-ignore|branches-ignore):/.test(texts.ci.split('\npermissions:')[0]));
@@ -327,11 +327,11 @@ marker('key_link', 2, 'CI source test command triggers concurrency SVN ordering 
 
 const unitInventory = expandSuites(discoverTests([]));
 const suites = unitInventory.map(unit => unit.id);
-const profilePath = 'scripts/ci-profiles/post-525-cb520.json';
-assert.strictEqual(profilePath, 'scripts/ci-profiles/post-525-cb520.json');
+const profilePath = 'scripts/ci-profiles/observed-46476811903-20261201.json';
+assert.strictEqual(profilePath, 'scripts/ci-profiles/observed-46476811903-20261201.json');
 const profile = loadShardProfile(path.join(root, profilePath));
 assert.strictEqual(profile.state, 'loaded');
-assert.strictEqual(profile.sha256, 'c7856c066c699fbd6fdd7841434cf2b61aad0f57c0b9ada422b69fc7a4287dde', 'exact current measured default profile');
+assert.strictEqual(profile.sha256, 'abd5c3480138d28a3a5ec7ade2dc05f6d9e087f336b1ed7f562c00d8abdf5272', 'exact current measured default profile');
 const cells=new Map();for(const row of rows.filter(row=>row.key==='test')){const key=row.matrix.platform;if(!cells.has(key))cells.set(key,[]);cells.get(key).push(row.matrix);}
 let totalWorkers=0;
 for (const [platform,platformCells] of cells) {
