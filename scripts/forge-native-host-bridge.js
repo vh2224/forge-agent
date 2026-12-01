@@ -562,6 +562,7 @@ async function ownerMain(inputFile,observationFile) {
     row.requestHandle=api('native-host-request').buildExecutionRequest(context,channel);
     api('native-host-profile').assertCapabilityAdmission(row.profile); // Unsupported host opens no writer window.
     await new Promise((resolve,reject)=>{startServer(row).once('listening',resolve).once('error',reject);});
+    startHostExitSupervisor(row); // live only; fixture enrollment has no host process
     checkpoint(row,'prepared');await executeOwner(row);
   }catch(error){
     const original=safeError(error);
@@ -682,6 +683,19 @@ try {
    $encoded+=,$raw
   }
   [Console]::Out.WriteLine('{"kind":"native-host-os-pair-v1","items":['+($encoded -join ',')+']}')
+ }elseif($p.action -ceq 'host-exit-census'){
+  if((@($p.PSObject.Properties.Name|Sort-Object) -join ',') -cne 'action,exclude,pid,roots,started' -or $p.roots -isnot [array] -or $p.roots.Count -gt 256){throw 'census-invalid'}
+  $all=@(Get-CimInstance Win32_Process|Select-Object ProcessId,ParentProcessId,CreationDate)
+  $stamp=@{};foreach($x in $all){if($x.CreationDate){$stamp[[int]$x.ProcessId]=[long]$x.CreationDate.ToUniversalTime().ToFileTimeUtc()}}
+  $hostPid=[int]$p.pid;$hostStamp=[long]$p.started;$exclude=[int]$p.exclude
+  $present=$stamp.ContainsKey($hostPid) -and $stamp[$hostPid] -eq $hostStamp
+  $frontier=@(@{pid=$hostPid;stamp=$hostStamp});foreach($r in $p.roots){$frontier+=,@{pid=[int]$r.pid;stamp=[long]$r.started}}
+  $seen=@{};$found=@()
+  while($frontier.Count -gt 0 -and $found.Count -le 256){$next=@();foreach($f in $frontier){foreach($x in $all){$cp=[int]$x.ProcessId
+   if([int]$x.ParentProcessId -eq $f.pid -and $cp -ne $f.pid -and $cp -ne $exclude -and -not $seen.ContainsKey($cp) -and $stamp.ContainsKey($cp) -and $stamp[$cp] -ge $f.stamp){$seen[$cp]=$true;$found+=,@{pid=$cp;started=$stamp[$cp].ToString()};$next+=,@{pid=$cp;stamp=$stamp[$cp]}}}}
+   $frontier=$next}
+  foreach($r in $p.roots){$rp=[int]$r.pid;if($rp -ne $exclude -and -not $seen.ContainsKey($rp) -and $stamp.ContainsKey($rp) -and $stamp[$rp] -eq [long]$r.started){$seen[$rp]=$true;$found+=,@{pid=$rp;started=$stamp[$rp].ToString()}}}
+  @{kind='native-host-exit-census-v1';host_present=[bool]$present;descendants=@($found|Select-Object -First 257)}|ConvertTo-Json -Depth 4 -Compress
  }elseif($p.action -ceq 'process'){
   Read-NativeValue $p|ConvertTo-Json -Compress
  }else{
@@ -739,6 +753,67 @@ function livePair(items){
 }
 function liveProcess(pid){if(!Number.isSafeInteger(pid)||pid<=0)fail('native-host-process-id');return checkedProcess(pid,liveOS({action:'process',pid}));}
 function liveACL(file,directory=false){physical(file,directory);return checkedACL(file,directory,liveOS({action:'acl',file}));}
+// Issue 562: a retained live owner outliving its Claude host kept the
+// coordination window bound to a dead session, refusing every successor hook.
+// The owner watches the exact enrolled host identity (pid + creation stamp)
+// while it is alive, tracks the descendant tree it actually observed, and only
+// after repeated absence of the host AND of every observed descendant does it
+// hand a host-exit proof to the activity, which releases coordination only.
+const HOST_EXIT_POLL_MS=10000,HOST_EXIT_CONFIRMATIONS=2,HOST_EXIT_MIN_SPAN_MS=4000,HOST_EXIT_ROOTS=256;
+function checkedHostExitCensus(v){
+ if(!plain(v)||Object.keys(v).sort().join(',')!=='descendants,host_present,kind'||v.kind!=='native-host-exit-census-v1'||typeof v.host_present!=='boolean'||!Array.isArray(v.descendants)||v.descendants.length>HOST_EXIT_ROOTS+1)fail('native-host-exit-census');
+ for(const d of v.descendants)if(!plain(d)||Object.keys(d).sort().join(',')!=='pid,started'||!Number.isSafeInteger(d.pid)||d.pid<1||typeof d.started!=='string'||!/^\d{1,128}$/.test(d.started))fail('native-host-exit-census');
+ return v;
+}
+function liveHostExitCensus(bootstrap,roots){return checkedHostExitCensus(liveOS({action:'host-exit-census',pid:bootstrap.pid,started:bootstrap.started,roots,exclude:process.pid}));}
+// Pure decision over one census. Any present host or surviving descendant
+// resets the confirmation run; an overflowing tree is never treated as empty.
+function hostExitStep(state,census,now){
+ checkedHostExitCensus(census);if(!Number.isSafeInteger(now))fail('native-host-exit-clock');
+ if(census.descendants.length>HOST_EXIT_ROOTS){state.absent=[];return{action:'wait-overflow'};}
+ state.known=census.descendants.map(d=>({pid:d.pid,started:d.started}));
+ if(census.host_present){state.absent=[];return{action:'wait-host'};}
+ if(census.descendants.length){state.absent=[];return{action:'wait-descendants',descendants:census.descendants.length};}
+ const last=state.absent[state.absent.length-1];if(last&&now<=last.observed_at)fail('native-host-exit-clock');
+ state.absent.push({observed_at:now,host_present:false,descendants:0});
+ if(state.absent.length>=HOST_EXIT_CONFIRMATIONS&&now-state.absent[0].observed_at>=HOST_EXIT_MIN_SPAN_MS)return{action:'release',observations:state.absent.map(row=>({...row}))};
+ return{action:'confirm'};
+}
+function hostExitProof(row,observations){
+ const b=row.enrollment.bootstrap;
+ return{schema_version:1,kind:'native-host-exit-v1',dispatch_id:row.dispatch,host_session_sha256:nativeDigest(row.enrollment.observation.host_session),
+  host_pid:b.pid,host_started:b.started,observations,census_sha256:nativeDigest(observations)};
+}
+function releaseOnHostExit(row,observations){
+ if(row.hostExit)return row.hostExit;
+ // A publication attempt or ready receipt keeps its exact window for genuine replay.
+ if(row.ready||row.receipt||row.replaying){row.hostExit={status:'retained-publication'};return row.hostExit;}
+ let released=null;
+ if(row.activity){
+  if(typeof row.activity.releaseAfterHostExit!=='function')fail('native-host-exit-release-unavailable');
+  try{released=row.activity.releaseAfterHostExit(hostExitProof(row,observations));}
+  catch(error){row.hostExit={status:'refused',error:safeError(error)};row.hostExitError=row.hostExit.error;
+   try{checkpoint(row,'failed',{...safeError(Object.assign(new Error('native-host-exit-release-refused'),{code:'native-host-exit-release-refused'})),cause:row.hostExit.error,writer_join:'unknown'});}catch(checkpointError){row.checkpointError=safeError(checkpointError);}
+   return row.hostExit;} // window stays held: the named #559 recovery remains the path
+ }
+ const exit=Object.assign(new Error('native-host-host-exited'),{code:'native-host-host-exited',stage:'native-host-bridge',provider_called:row.joined?.provider_called??'unknown'});
+ row.lastError=safeError(exit);row.hostExit={status:released?'released':'no-window',reference:released?.reference||null};
+ try{checkpoint(row,'failed',{...row.lastError,writer_join:released?'host-exit-census':'not-opened',coordination:row.hostExit.status,reference:row.hostExit.reference});}catch(checkpointError){row.checkpointError=safeError(checkpointError);}
+ signalCompletion(row,exit);
+ return row.hostExit;
+}
+function startHostExitSupervisor(row,{census=liveHostExitCensus,now=Date.now,exit=()=>process.exit(0)}={}){
+ if(!row?.enrollment?.live||row.hostExitTimer)return null;
+ const state={known:[],absent:[]};let busy=false;
+ const tick=()=>{if(busy||row.hostExit)return;busy=true;try{
+   const step=hostExitStep(state,census(row.enrollment.bootstrap,state.known),now());row.hostExitStep=step.action;
+   if(step.action!=='release')return;
+   const outcome=releaseOnHostExit(row,step.observations);clearInterval(row.hostExitTimer);
+   if(['released','no-window'].includes(outcome.status)){try{row.server?.close();}catch{}setTimeout(exit,1000);}
+  }catch(error){row.hostExitError=safeError(error);state.absent=[];} // observation failure never counts as absence
+  finally{busy=false;}};
+ row.hostExitTimer=setInterval(tick,HOST_EXIT_POLL_MS);row.hostExitTick=tick;return row.hostExitTimer;
+}
 // Internal creation-only initialization for four closed private leaf roles.
 function writeFreshLiveFile(file,bytes,role){
  const roles={'ingress-key':['ingress.key',32],'owner-locator':['owner.json',8192],sealed:['sealed-invocation.json',LIMIT.body],'agent-input-pointer':['agent-input-pointer.json',LIMIT.header]},spec=Object.hasOwn(roles,role)?roles[role]:null;
@@ -1402,5 +1477,5 @@ function fixtureCompletionReply(row,socket,result,releaseAdmission){
  waitForCompletion(row,socket).then(facts=>{let bytes=Buffer.alloc(0),done=false;socket.on('data',chunk=>{if(done)return;bytes=Buffer.concat([bytes,chunk]);if(bytes.length>LIMIT.header){done=true;socket.destroy();return;}const at=bytes.indexOf(10);if(at<0)return;done=true;try{const ack=parse(bytes.subarray(0,at),LIMIT.header);closed(ack,['kind','ready_sha256'],'native-host-fixture-ready-receipt');if(ack.kind!=='fixture-ready-received'||ack.ready_sha256!==nativeDigest(currentReadyFacts(row)))fail('native-host-fixture-ready-receipt');row.readyReceiptObserved=true;socket.end();releaseAdmission();closeAfterReadyReceipt(row);}catch{socket.destroy();}});reply(socket,{protocol_version:1,ack:'retained',phase:row.phase,ready:true,completion_receipt:facts,sha256:result?.sha256||null});},error=>{if(error.code==='native-host-ready-observer-lost')return;reply(socket,{protocol_version:1,ack:'retained',phase:row.phase,ready:false,error:safeError(error),sha256:result?.sha256||null});releaseAdmission();socket.end();});
 }
 
-module.exports={deferCurrentHostFileLock,assertFileLockDeferral,agentInputOutputLimit,runOriginalReplayPublication,prepareTransportBudget,validateInitialPrepareCommand,assertOriginalPreparePost,collectOriginalHookBootstrap,assertOriginalHookResumeBootstrap,relayCurrentHostHook,assertLiveRelayReference,assertLiveControlCommand,main,LIMIT,relayHookObservation,assertOwnedChannel,assertNativeAdmission,assertHostObservation,assertIngressCapability,assertHostObservationAndIngress,assertObservation,assertCandidate};
+module.exports={hostExitInternals:Object.freeze({hostExitStep,checkedHostExitCensus,hostExitProof,releaseOnHostExit,startHostExitSupervisor,HOST_EXIT_POLL_MS,HOST_EXIT_MIN_SPAN_MS}),deferCurrentHostFileLock,assertFileLockDeferral,agentInputOutputLimit,runOriginalReplayPublication,prepareTransportBudget,validateInitialPrepareCommand,assertOriginalPreparePost,collectOriginalHookBootstrap,assertOriginalHookResumeBootstrap,relayCurrentHostHook,assertLiveRelayReference,assertLiveControlCommand,main,LIMIT,relayHookObservation,assertOwnedChannel,assertNativeAdmission,assertHostObservation,assertIngressCapability,assertHostObservationAndIngress,assertObservation,assertCandidate};
 if(require.main===module)main().catch(error=>{process.stderr.write(JSON.stringify(safeError(error))+'\n');process.exitCode=1;});

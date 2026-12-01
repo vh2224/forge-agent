@@ -30,6 +30,20 @@ can recognize a Native window without a request, but recovery still requires the
 exact original request and all current live proofs.
 
 
+## Native owner self-release on observed host exit (#562)
+
+A live retained Bridge owner watches its enrolled Claude host (PID + creation
+stamp) and the descendant tree it observed. After at least two consecutive
+observations spanning 4 s with the host identity and every observed descendant
+gone, it calls the in-process activity `releaseAfterHostExit` with a
+`native-host-exit-v1` proof. Only the coordination window and the protected lease
+window close (join reference `native-host-exit:<dispatch>:<census>`); BEGIN, unit
+lease record, claim, result channels and code roots remain for the successor,
+which settles or resumes the unit normally. A publication attempt or ready receipt
+is never released this way. If the activity refuses, the window stays held and the
+measured recovery above remains the only path. The owner checkpoints
+`native-host-host-exited` and exits.
+
 ## Measured milestone execution coordination
 
 New sidecar `unit-execution` owner windows include the observed host/session,
