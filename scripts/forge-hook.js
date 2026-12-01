@@ -668,13 +668,19 @@ process.stdin.on('end', () => {
     // differs from the committed .gsd/SCHEMA-VERSION, inject a loud notice so
     // the user runs /forge-update before a milestone close silently drops a
     // ledger entry into a now-ignored monolith. Never blocks the session.
+let bootstrapSessionNotice = '';
+function bootstrapNotice(code) {
+  const allowed = new Set(['native-host-original-hook-required','native-host-session-pin-conflict','native-host-resume-prior-alive','native-host-resume-prior-unknown','native-host-resume-prior-invalid','native-host-bootstrap-version-invalid']);
+  const named = allowed.has(code) ? code : 'native-host-bootstrap-unavailable';
+  bootstrapSessionNotice = 'Forge: bootstrap nativo recusado (' + named + '). A ausência do carrier não identifica a causa. Verifique o registro com forge-doctor --check native-hooks; para reparar explicitamente só os hooks: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. A configuração mesclada e a autenticidade do host ainda precisam ser validadas; retomar sozinho pode não reparar o registro.';
+}
 function publishClaudeOwnerEnvironment(data) {
   // SessionStart supplies this native payload and env-file channel. The skill
   // independently cross-checks its native current-session substitution later.
   const id = data && data.session_id, target = process.env.CLAUDE_ENV_FILE;
   if (data?.hook_event_name !== 'SessionStart' || typeof id !== 'string'
       || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(id)
-      || typeof target !== 'string' || !path.isAbsolute(target)) return false;
+      || typeof target !== 'string' || !path.isAbsolute(target)) { bootstrapNotice('native-host-bootstrap-unavailable'); return false; }
   let descriptor;
   try {
     const parent = path.dirname(target), physical = fs.realpathSync.native(parent);
@@ -749,9 +755,10 @@ function publishClaudeOwnerEnvironment(data) {
           if (Buffer.byteLength(prior) + Buffer.byteLength(block) > 65536)
             throw Object.assign(new Error('native-host-session-env-bound'),{code:'native-host-session-env-bound'});
         }
-      }
+      } else bootstrapNotice('native-host-bootstrap-unavailable');
     } catch (error) {
       nativeEnvironment = '';
+      bootstrapNotice(error && typeof error === 'object' ? Object.getOwnPropertyDescriptor(error, 'code')?.value : undefined);
       // Keep the ordinary session environment and exit posture. Diagnostic
       // evidence is typed/scalar only: never Error.message, CIM, argv or paths.
       try {
@@ -783,28 +790,24 @@ function publishClaudeOwnerEnvironment(data) {
     if (preserveNativeCarrier) return false;
     fs.writeSync(descriptor, "\nexport FORGE_CLAUDE_OWNER_SESSION_ID='" + id + "'\nexport FORGE_CLAUDE_OWNER_SOURCE='claude-sessionstart-env-v1'\n" + nativeEnvironment);
     return true;
-  } catch { return false; }
+  } catch { bootstrapNotice('native-host-bootstrap-unavailable'); return false; }
   finally { if (descriptor !== undefined) fs.closeSync(descriptor); }
 }
 
     if (phase === 'session-start') {
+      bootstrapSessionNotice = '';
       publishClaudeOwnerEnvironment(data);
+      const notices = bootstrapSessionNotice ? [bootstrapSessionNotice] : [];
       try {
-        if (!fs.existsSync(path.join(cwd, '.gsd'))) return; // not a forge project — stay silent
-        const doctor = loadDoctor();
-        if (!doctor || typeof doctor.checkSchema !== 'function') return;
-        const res = doctor.checkSchema(cwd);
-        // Warn only on a real mismatch against an EXISTING stamp. actual == null
-        // means the repo has no SCHEMA-VERSION yet (fresh / pre-schema project) —
-        // that is not a mismatch, so we stay silent to avoid false alarms.
-        if (res.ok || res.actual == null) return;
-        process.stdout.write(JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: 'SessionStart',
-            additionalContext: buildSchemaWarning(res),
-          },
-        }));
+        if (fs.existsSync(path.join(cwd, '.gsd'))) {
+          const doctor = loadDoctor();
+          if (doctor && typeof doctor.checkSchema === 'function') {
+            const res = doctor.checkSchema(cwd);
+            if (!res.ok && res.actual != null) notices.push(buildSchemaWarning(res));
+          }
+        }
       } catch { /* never block session start (MEM008) */ }
+      if (notices.length) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: notices.join('\n\n') } }));
       return;
     }
 

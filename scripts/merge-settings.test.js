@@ -535,6 +535,42 @@ test('migration-only qualifies Windows path-device zero but keeps descriptor ide
 });
 
 
+test('hooks-only repairs registration idempotently while preserving operator settings and custom hooks', () => {
+  const verify = require('assert/strict'), root = fs.realpathSync.native(mktmp('merge-hooks-')), runtime = path.join(root, 'config with spaces'); fs.mkdirSync(runtime);
+  const file = path.join(runtime, 'settings.json'), legacy = path.join(RUN_HOME, '.forge-agent', 'scripts', 'forge-hook.js');
+  const custom = { type: 'command', command: process.execPath, args: [path.join(root, 'operator', 'forge-hook.js'), 'native-live', 'pre'], onFailure: 'block', operator: 'preserve' };
+  const oldPre = { type: 'command', command: 'node "' + legacy + '"' };
+  const original = { permissions: { defaultMode: 'default', allow: ['Read'] }, skipDangerousModePermissionPrompt: false, statusLine: { type: 'command', command: 'operator-status', refreshInterval: 17 }, mcpServers: { custom: { command: 'operator' } }, custom: { keep: true }, hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node "' + legacy + '" session-start' }, { type: 'command', command: 'operator-start' }] }], PreToolUse: [{ matcher: '*', hooks: [custom, oldPre] }] } };
+  fs.writeFileSync(file, JSON.stringify(original));
+  const invoke = flags => { const result = spawnSync(process.execPath, [MODULE, file, ...flags], { encoding: 'utf8', windowsHide: true, env: { ...process.env, HOME: RUN_HOME, USERPROFILE: RUN_HOME, FORGE_HOME: '', CLAUDE_CONFIG_DIR: runtime } }); return { ...result, report: JSON.parse(result.stdout) }; };
+  const before = fs.readFileSync(file), names = fs.readdirSync(runtime);
+  const check = invoke(['--check-hooks']); verify.equal(check.status, 1); verify.equal(check.report.admission, false); verify(fs.readFileSync(file).equals(before)); verify.deepEqual(fs.readdirSync(runtime), names);
+  const dry = invoke(['--hooks-only', '--dry-run']); verify.equal(dry.status, 0); verify.equal(dry.report.changed, true); verify(fs.readFileSync(file).equals(before)); verify.deepEqual(fs.readdirSync(runtime), names);
+  const repaired = invoke(['--hooks-only']); verify.equal(repaired.status, 0); const current = JSON.parse(fs.readFileSync(file));
+  const other = value => { const copy = { ...value }; delete copy.hooks; return copy; }; verify.deepEqual(other(current), other(original));
+  verify(current.hooks.PreToolUse.some(group => group.hooks.some(hook => require('util').isDeepStrictEqual(hook, custom)))); verify(current.hooks.PreToolUse.some(group => group.hooks.some(hook => require('util').isDeepStrictEqual(hook, oldPre))));
+  verify(current.hooks.SessionStart.some(group => group.hooks.some(hook => hook.command === 'operator-start')));
+  const backups = fs.readdirSync(runtime).filter(name => name.endsWith('.backup')); verify.equal(backups.length, 1); verify(fs.readFileSync(path.join(runtime, backups[0])).equals(before));
+  const exact = fs.readFileSync(file), afterNames = fs.readdirSync(runtime); const repeat = invoke(['--hooks-only']); verify.equal(repeat.report.reason, 'native-hooks-unchanged'); verify(fs.readFileSync(file).equals(exact)); verify.deepEqual(fs.readdirSync(runtime), afterNames);
+  const compatible = invoke(['--check-hooks']); verify.equal(compatible.report.registration, 'compatible'); verify.equal(compatible.report.admission, false);
+  for (const [event, field, value] of [['PreToolUse','async',true],['PreToolUse','extra',true],['PreToolUse','timeout','bad'],['PostToolUse','timeout',1799],['PostToolUse','async',true],['PostToolUse','extra',true]]) {
+    const bad = structuredClone(current), hook = bad.hooks[event].flatMap(group => group.hooks).find(hook => hook.args?.[0] === path.join(runtime, 'forge-hook.js') && hook.args?.[1] === 'native-live'); hook[field] = value; fs.writeFileSync(file, JSON.stringify(bad)); const bytes = fs.readFileSync(file); const result = invoke(['--check-hooks']); verify.equal(result.status, 1); verify.equal(result.report.registration, 'incompatible'); verify(fs.readFileSync(file).equals(bytes));
+  }
+});
+
+test('narrow hook modes reject mixed arguments and malformed/ambiguous input without writes', () => {
+  const verify = require('assert/strict'), root = fs.realpathSync.native(mktmp('merge-hooks-negative-')), runtime = path.join(root, 'runtime'); fs.mkdirSync(runtime); const file = path.join(runtime, 'settings.json');
+  const invoke = (flags, override = runtime) => spawnSync(process.execPath, [MODULE, file, ...flags], { encoding: 'utf8', windowsHide: true, env: { ...process.env, HOME: RUN_HOME, USERPROFILE: RUN_HOME, FORGE_HOME: '', CLAUDE_CONFIG_DIR: override } });
+  for (const mode of ['--hooks-only','--check-hooks']) for (const extra of [['--remove'],['--mcp-add','operator','{}'],['--mcp-remove','operator'],['--mcp-list'],['--migrate-statusline-command-only'],['--unknown'],[mode],['--check-hooks','--hooks-only']]) {
+    fs.writeFileSync(file, JSON.stringify({ permissions: { defaultMode: 'default' }, secret: 'PRIVATE_SETTINGS', mcpServers: { operator: {} } })); const before = fs.readFileSync(file), names = fs.readdirSync(runtime), result = invoke([mode,...extra]); verify.equal(result.status, 1); verify.equal(JSON.parse(result.stdout).reason, 'native-hooks-invalid-arguments'); verify(fs.readFileSync(file).equals(before)); verify.deepEqual(fs.readdirSync(runtime), names); verify(!result.stdout.includes('PRIVATE_SETTINGS'));
+  }
+  const duplicate = { hooks: { SessionStart: [{ hooks: [{ type:'command',command:process.execPath,args:[path.join(runtime,'forge-hook.js'),'session-start'] },{ type:'command',command:process.execPath,args:[path.join(runtime,'forge-hook.js'),'session-start'] }] }] } };
+  for (const [input, reason] of [['{PRIVATE_SETTINGS','native-hooks-invalid-json'],['[]','native-hooks-invalid-schema'],['{"hooks":{},"hooks":{}}','native-hooks-ambiguous'],[JSON.stringify({ disableAllHooks: true }),'native-hooks-disabled'],[JSON.stringify({ hooks: { SessionStart: {} } }),'native-hooks-invalid-schema'],[JSON.stringify(duplicate),'native-hooks-ambiguous']]) for (const mode of ['--hooks-only','--check-hooks']) {
+    fs.writeFileSync(file,input); const before=fs.readFileSync(file),names=fs.readdirSync(runtime),result=invoke([mode]);verify.equal(result.status,1);verify.equal(JSON.parse(result.stdout).reason,reason);verify(fs.readFileSync(file).equals(before));verify.deepEqual(fs.readdirSync(runtime),names);verify(!result.stdout.includes('PRIVATE_SETTINGS'));
+  }
+  fs.writeFileSync(file,'{}'); const mismatch=invoke(['--hooks-only'],path.join(root,'other')); verify.equal(JSON.parse(mismatch.stdout).reason,'native-hooks-runtime-mismatch'); verify.equal(fs.readFileSync(file,'utf8'),'{}');
+});
+
 // ── summary ─────────────────────────────────────────────────────────────────
 cleanup();
 console.log(`\nmerge-settings.test.js: ${passed} passed, ${failed} failed`);

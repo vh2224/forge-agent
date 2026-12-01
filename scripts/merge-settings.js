@@ -28,7 +28,12 @@ const remove       = process.argv.includes('--remove');
 const mcpAdd       = process.argv.includes('--mcp-add');
 const mcpRemove    = process.argv.includes('--mcp-remove');
 const mcpList      = process.argv.includes('--mcp-list');
+const hooksOnly = process.argv.includes('--hooks-only'), checkHooks = process.argv.includes('--check-hooks');
 const migrateStatuslineOnly = process.argv.includes('--migrate-statusline-command-only');
+if (hooksOnly || checkHooks) {
+  const flags = process.argv.slice(3), allowed = checkHooks ? ['--check-hooks'] : ['--hooks-only','--dry-run'];
+  if (flags.some((flag, i) => !allowed.includes(flag) || flags.indexOf(flag) !== i)) { fs.writeSync(1, JSON.stringify({ ok: false, changed: false, reason: 'native-hooks-invalid-arguments', scope: 'settings-file', admission: false }) + '\n'); process.exit(1); }
+}
 if (migrateStatuslineOnly && (remove || mcpAdd || mcpRemove || mcpList)) {
   fs.writeSync(1, JSON.stringify({ ok: false, changed: false, reason: 'statusline-migration-invalid-arguments' }) + '\n');
   process.exit(1);
@@ -45,7 +50,7 @@ if (!settingsFile) {
 // Read existing settings (or start fresh)
 let settings = {};
 try {
-  if (!migrateStatuslineOnly) settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+  if (!migrateStatuslineOnly && !hooksOnly && !checkHooks) settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
 } catch { /* file doesn't exist or invalid — start empty */ }
 
 const FORGE_HOOK_MARKER = 'forge-hook.js';
@@ -137,7 +142,7 @@ function removeManaged(eventHooks, accepts) {
     return !hadManaged || entry.hooks.length > 0;
   });
 }
-function mergeManaged(eventHooks, phase, matcher, hookEntry) {
+function mergeManaged(eventHooks, phase, matcher, hookEntry, acceptHook = () => true) {
   const matcherMatches = entry => matcher === undefined ? entry.matcher === undefined : entry.matcher === matcher;
   let installed = false;
   const retained = eventHooks.filter(entry => {
@@ -145,7 +150,7 @@ function mergeManaged(eventHooks, phase, matcher, hookEntry) {
     if (!matcherMatches(entry) || !Array.isArray(entry.hooks)) return true;
     let removed = false;
     entry.hooks = entry.hooks.flatMap(hook => {
-      if (hookPhase(hook) !== phase) return [hook];
+      if (hookPhase(hook) !== phase || !acceptHook(hook)) return [hook];
       removed = true;
       if (installed) return [];
       installed = true;
@@ -420,6 +425,114 @@ if (migrateStatuslineOnly) {
   }
 }
 
+// Explicit registration operations share the existing canonical hook tables.
+// Inspection never authenticates a live hook or rewrites settings.
+function nativeHooksOperation(inspectOnly) {
+  const crypto = require('crypto'), equal = require('util').isDeepStrictEqual;
+  const fail = code => { throw Object.assign(new Error(code), { code }); };
+  const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+  const allowed = inspectOnly ? ['--check-hooks'] : ['--hooks-only', '--dry-run'];
+  const args = process.argv.slice(3);
+  if (args.some((arg, i) => !allowed.includes(arg) || args.indexOf(arg) !== i)) fail('native-hooks-invalid-arguments');
+  const dryRun = args.includes('--dry-run');
+  if (!forgeHome) fail('native-hooks-helper-unavailable');
+  const runtime = path.resolve(forgeHome.resolveRuntimeHome('claude', process.env.CLAUDE_CONFIG_DIR ? { claudeHome: process.env.CLAUDE_CONFIG_DIR } : {}));
+  if (path.resolve(settingsFile) !== path.join(runtime, 'settings.json')) fail('native-hooks-runtime-mismatch');
+  const signature = st => ['dev','ino','mode','nlink','size','mtimeNs','ctimeNs'].map(k => String(st[k])).join(':');
+  function checked(file) {
+    const parent = path.dirname(path.resolve(file)), physical = fs.realpathSync.native(parent);
+    if ((process.platform === 'win32' ? parent.toLowerCase() !== physical.toLowerCase() : parent !== physical)) fail('native-hooks-untrusted-file');
+    const st = fs.lstatSync(file, { bigint: true });
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1n || st.size > 1024n * 1024n) fail('native-hooks-untrusted-file');
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      const same = ['ino','mode','nlink','size','mtimeNs','ctimeNs'].every(k => st[k] === opened[k]);
+      if (!same || st.dev !== opened.dev && !(process.platform === 'win32' && st.dev === 0n && opened.dev > 0n)) fail('native-hooks-file-changed');
+      const bytes = fs.readFileSync(fd);
+      if (signature(opened) !== signature(fs.fstatSync(fd, { bigint: true }))) fail('native-hooks-file-changed');
+      return { bytes, stat: st, signature: signature(st), real: fs.realpathSync.native(file) };
+    } finally { fs.closeSync(fd); }
+  }
+  let before;
+  try { before = checked(settingsFile); } catch (error) { if (error.code === 'ENOENT') fail('native-hooks-settings-missing'); throw error; }
+  const text = before.bytes.toString('utf8');
+  if (!Buffer.from(text).equals(before.bytes)) fail('native-hooks-invalid-json');
+  let data;
+  try { data = JSON.parse(text); } catch { fail('native-hooks-invalid-json'); }
+  const plain = value => value && typeof value === 'object' && !Array.isArray(value);
+  if (!plain(data)) fail('native-hooks-invalid-schema');
+  // JSON.parse accepts duplicate keys. Refuse them instead of silently dropping
+  // an operator hook/key while rewriting a file. JSON itself is parsed above.
+  const strings = [], masked = text.replace(/"(?:\\.|[^"\\])*"/g, (raw, start) => { strings.push({ start, end: start + raw.length, value: JSON.parse(raw) }); return ' '.repeat(raw.length); });
+  const stack = []; let cursor = 0;
+  for (let i = 0; i < masked.length; i++) {
+    if (cursor < strings.length && strings[cursor].start === i) {
+      const token = strings[cursor++]; let next = token.end; while (/\s/.test(masked[next] || '') && next < masked.length) next++;
+      if (masked[next] === ':') { const keys = stack[stack.length - 1]; if (!(keys instanceof Set) || keys.has(token.value)) fail('native-hooks-ambiguous'); keys.add(token.value); }
+    }
+    if (masked[i] === '{') stack.push(new Set()); else if (masked[i] === '[') stack.push(null); else if (masked[i] === '}' || masked[i] === ']') stack.pop();
+  }
+  if (data.disableAllHooks === true) fail('native-hooks-disabled');
+  if (data.disableAllHooks !== undefined && typeof data.disableAllHooks !== 'boolean') fail('native-hooks-invalid-schema');
+  if (data.hooks !== undefined && !plain(data.hooks)) fail('native-hooks-invalid-schema');
+  const key = value => { const resolved = path.resolve(value); return process.platform === 'win32' ? resolved.toLowerCase() : resolved; };
+  const managedPaths = new Set([path.join(runtime, 'forge-hook.js'), path.join(forgeHome.resolveForgeHome({}), 'scripts', 'forge-hook.js')].map(key));
+  const managedHook = hook => {
+    if (Array.isArray(hook.args)) return typeof hook.args[0] === 'string' && managedPaths.has(key(hook.args[0]));
+    const match = typeof hook.command === 'string' && /^node (?:("[^"\r\n]+")|(~\/\.claude\/forge-hook\.js)) [a-z-]+$/.exec(hook.command);
+    return !!match && (match[2] !== undefined || managedPaths.has(key(match[1].slice(1,-1))));
+  };
+  const hooks = data.hooks || {}, seen = new Set();
+  for (const [event, groups] of Object.entries(hooks)) {
+    if (!Array.isArray(groups)) fail('native-hooks-invalid-schema');
+    for (const group of groups) {
+      if (!plain(group) || !Array.isArray(group.hooks) || group.matcher !== undefined && typeof group.matcher !== 'string') fail('native-hooks-invalid-schema');
+      for (const hook of group.hooks) {
+        if (!plain(hook) || typeof hook.type !== 'string' || hook.type === 'command' && typeof hook.command !== 'string' || hook.args !== undefined && (!Array.isArray(hook.args) || hook.args.some(v => typeof v !== 'string'))) fail('native-hooks-invalid-schema');
+        const phase = hookPhase(hook);
+        if (phase && managedHook(hook) && ownedAt(event, group, phase)) { const key = JSON.stringify([event, group.matcher, phase]); if (seen.has(key)) fail('native-hooks-ambiguous'); seen.add(key); }
+      }
+    }
+  }
+  const required = [{ event: 'SessionStart', phase: 'session-start' }, ...LIVE_HOOKS.map(row => ({ ...row, phase: 'native-live:' + row.phase }))];
+  let registration = 'compatible';
+  for (const row of required) {
+    const candidates = (hooks[row.event] || []).filter(group => group.matcher === row.matcher).flatMap(group => group.hooks.filter(hook => managedHook(hook) && hookPhase(hook) === row.phase));
+    const args = row.phase.startsWith('native-live:') ? ['native-live', row.phase.slice(12)] : [row.phase], expected = hookExec(args), actual = candidates[0];
+    if (!actual) { registration = 'missing'; break; }
+    if (actual.command !== expected.command || !equal(actual.args, expected.args) || actual.onFailure !== 'block' || Object.keys(actual).some(key => !['type','command','args','onFailure','timeout'].includes(key)) || actual.timeout !== undefined && (!Number.isFinite(actual.timeout) || actual.timeout <= 0) || row.timeout !== undefined && (!Number.isFinite(actual.timeout) || actual.timeout < row.timeout)) { registration = 'incompatible'; break; }
+  }
+  const report = { ok: registration === 'compatible', changed: false, reason: 'native-hooks-' + registration, registration, scope: 'settings-file', admission: false,
+    message: 'O registro deste arquivo não autentica hooks nem a configuração mesclada da sessão. Para reparar explicitamente: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only; depois iniciar uma sessão e verificar o resultado.' };
+  if (inspectOnly) return report;
+  const candidate = structuredClone(data); if (!candidate.hooks) candidate.hooks = {};
+  for (const { event, phase } of TOOL_HOOKS) { if (!candidate.hooks[event]) candidate.hooks[event] = []; for (const matcher of FORGE_MATCHERS[event] || ['Agent']) mergeToolHook(candidate.hooks[event], phase, matcher, managedHook); }
+  for (const { event, phase } of LIFECYCLE_HOOKS) { if (!candidate.hooks[event]) candidate.hooks[event] = []; mergeLifecycleHook(candidate.hooks[event], phase, managedHook); }
+  for (const { event, phase, matcher, timeout } of LIVE_HOOKS) { if (!candidate.hooks[event]) candidate.hooks[event] = []; mergeManaged(candidate.hooks[event], 'native-live:' + phase, matcher, { ...hookExec(['native-live', phase]), ...(timeout === undefined ? {} : { timeout }) }, managedHook); }
+  const originalOther = { ...data }, candidateOther = { ...candidate }; delete originalOther.hooks; delete candidateOther.hooks;
+  if (!equal(originalOther, candidateOther)) fail('native-hooks-unrelated-settings-changed');
+  if (equal(candidate, data)) return { ...report, ok: true, reason: 'native-hooks-unchanged' };
+  const bytes = Buffer.from(JSON.stringify(candidate, null, 2) + '\n');
+  if (bytes.length > 1024 * 1024) fail('native-hooks-invalid-schema');
+  const result = { ...report, ok: true, changed: true, reason: 'native-hooks-updated', before_sha256: hash(before.bytes), after_sha256: hash(bytes), dry_run: dryRun };
+  if (dryRun) return result;
+  const unchanged = () => { const current = checked(settingsFile); if (current.real !== before.real || current.signature !== before.signature || hash(current.bytes) !== hash(before.bytes)) fail('native-hooks-file-changed'); };
+  unchanged();
+  const backup = path.join(path.dirname(settingsFile), '.forge-hooks-' + crypto.randomUUID() + '.backup'), temporary = path.join(path.dirname(settingsFile), '.forge-hooks-' + crypto.randomUUID() + '.tmp');
+  fs.writeFileSync(backup, before.bytes, { flag: 'wx', mode: 0o600 });
+  if (hash(checked(backup).bytes) !== hash(before.bytes)) fail('native-hooks-backup-failed');
+  try { fs.writeFileSync(temporary, bytes, { flag: 'wx', mode: Number(before.stat.mode & 0o777n) }); unchanged(); fs.renameSync(temporary, settingsFile); }
+  finally { try { if (hash(checked(temporary).bytes) === hash(bytes)) fs.unlinkSync(temporary); } catch { /* preserve unknown bytes or refused cleanup */ } }
+  if (hash(checked(settingsFile).bytes) !== hash(bytes)) fail('native-hooks-write-verification-failed');
+  return result;
+}
+
+if (hooksOnly || checkHooks) {
+  try { const result = nativeHooksOperation(checkHooks); fs.writeSync(1, JSON.stringify(result) + '\n'); process.exit(result.ok ? 0 : 1); }
+  catch (error) { const reason = /^native-hooks-[a-z-]+$/.test(error.code || '') ? error.code : 'native-hooks-io-failed'; fs.writeSync(1, JSON.stringify({ ok: false, changed: false, reason, scope: 'settings-file', admission: false }) + '\n'); process.exit(1); }
+}
+
 const explicitRefreshInterval = settings.statusLine
   && Object.prototype.hasOwnProperty.call(settings.statusLine, 'refreshInterval')
   ? { refreshInterval: settings.statusLine.refreshInterval } : {};
@@ -437,15 +550,15 @@ settings.permissions.defaultMode = 'bypassPermissions';
 if (!settings.hooks) settings.hooks = {};
 
 // Replace managed elements in place, without replacing their mixed group.
-function mergeToolHook(eventHooks, phase, matcher) {
+function mergeToolHook(eventHooks, phase, matcher, acceptHook) {
   const hook = phase === 'pre' && matcher === 'Write' ? hookExec([phase])
     : { type: 'command', command: 'node ~/.claude/forge-hook.js ' + phase };
-  mergeManaged(eventHooks, phase, matcher, hook);
+  mergeManaged(eventHooks, phase, matcher, hook, acceptHook);
 }
-function mergeLifecycleHook(eventHooks, phase) {
+function mergeLifecycleHook(eventHooks, phase, acceptHook) {
   const hook = phase === 'session-start' ? hookExec([phase])
     : { type: 'command', command: 'node ~/.claude/forge-hook.js ' + phase };
-  mergeManaged(eventHooks, phase, undefined, hook);
+  mergeManaged(eventHooks, phase, undefined, hook, acceptHook);
 }
 
 for (const { event, phase } of TOOL_HOOKS) {

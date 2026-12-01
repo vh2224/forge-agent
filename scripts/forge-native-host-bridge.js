@@ -366,7 +366,7 @@ function checkedIPCDiagnostic(value){
  }catch{return null;}
 }
 function safeError(error) {let sourceError=null,osDiagnostic=null,unverifiedRefusal=null,ipcDiagnostic=null;try{if(Object.getOwnPropertyDescriptor(error,'code')?.value==='native-host-live-ipc-cap')ipcDiagnostic=checkedIPCDiagnostic(Object.getOwnPropertyDescriptor(error,'ipc_diagnostic')?.value);}catch{}try{unverifiedRefusal=checkedUnverifiedRefusal(Object.getOwnPropertyDescriptor(error,'unverified_refusal')?.value);}catch{}try{sourceError=sourceErrorDiagnostic(error);}catch{}try{osDiagnostic=safeOSDiagnostic(error.os_diagnostic)||childProcessErrorDiagnostic(error);}catch{}return {code:String(error.code||'native-host-owner-failed').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,160),
-  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{})};}
+  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{}),...(error.code==='native-host-original-bootstrap-required'?{guidance:'Carrier ausente não comprova defeito de settings. Verifique o registro com forge-doctor --check native-hooks; reparo explícito restrito: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. Não há reparo automático nem autoridade por este diagnóstico.'}:{})};}
 function tellParent(message) {if(process.connected&&typeof process.send==='function')process.send(message,()=>{});}
 function reply(socket,value) {const bytes=json(value);if(bytes.length>LIMIT.header)fail('native-host-ack-bound');socket.write(bytes);}
 // Local-only bounded timing DATA. Never read by an admission/authority decision.
@@ -1155,9 +1155,17 @@ function parseObservedPrepareBody(body,proof){
  let sessionExports=false;
  if(proof.session_exports!==undefined){
   if(typeof proof.session_exports!=='string'||Buffer.byteLength(proof.session_exports)>16384)fail('native-host-prepare-shell-wrapper-unsupported');
-  const tail=' && shopt -u extglob',marker=' && '+proof.session_exports+tail;
-  const head=/^source \S+ 2>\/dev\/null \|\| true && export TEMP='[^']*' TMP='[^']*'/.exec(body),position=body.indexOf(marker);
-  if(position!==-1){if(!head||position!==head[0].length||body.lastIndexOf(marker)!==position)fail('native-host-prepare-shell-wrapper-unsupported');body=body.slice(0,position)+tail+body.slice(position+marker.length);sessionExports=true;}
+  const tail=' && shopt -u extglob',canonical=proof.session_exports+tail;
+  const head=/^source \S+ 2>\/dev\/null \|\| true && export TEMP='[^']*' TMP='[^']*'/.exec(body),position=body.indexOf(canonical);
+  if(position!==-1){
+   if(!head||body.lastIndexOf(canonical)!==position)fail('native-host-prepare-shell-wrapper-unsupported');
+   let prefix=body.slice(head[0].length,position);if(!prefix.startsWith(' && '))fail('native-host-prepare-shell-wrapper-unsupported');prefix=prefix.slice(4);const hadLegacy=prefix.length>0;
+   // Only exact private current owner/session lines, in their original order.
+   const pair=proof.session_exports.split('\n').slice(0,2).join('\n')+'\n';let count=0;
+   while(prefix){if(prefix.startsWith('\n'))prefix=prefix.slice(1);if(!prefix)break;if(++count>8||!prefix.startsWith(pair))fail('native-host-prepare-shell-wrapper-unsupported');prefix=prefix.slice(pair.length);}
+   if(hadLegacy&&!count)fail('native-host-prepare-shell-wrapper-unsupported');
+   body=body.slice(0,head[0].length)+tail+body.slice(position+canonical.length);sessionExports=true;
+  }
  }
  const m=/^source (\S+) 2>\/dev\/null \|\| true && export TEMP='([^']*)' TMP='([^']*)' && shopt -u extglob 2>\/dev\/null \|\| true && \{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; \} >\/dev\/null 2>&1 \|\| true && \{ \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; \} >\/dev\/null 2>&1 \|\| true && eval '([^']*)' < \/dev\/null && pwd -P >\| (\S+)$/.exec(body);
  if(!m||m[2]!==m[3]||/[\x00-\x1f\x7f]/.test(m[2]))fail('native-host-prepare-shell-wrapper-unsupported');
@@ -1204,7 +1212,15 @@ function calculatePrepareBudget(unitCeilingMs,env){
  return Object.freeze({schema_version:1,kind:'native-host-prepare-budget',prepare_timeout_ms:Math.min(cap,unitCeilingMs,effective),profile_cap_ms:cap,unit_ceiling_ms:unitCeilingMs,bash_default_timeout_ms:ordinary.value,bash_max_timeout_ms:maximum.value,effective_bash_cap_ms:effective,bash_default_source:ordinary.source,bash_max_source:maximum.source,admission:false});
 }
 function prepareBudgetForFacts(facts){return calculatePrepareBudget(api('worker-timeout').ceilingFromRoute(facts.route).ms,process.env);}
+// A version hint can only deny early. It is never host observation/admission.
+function assertReviewedPrepareVersion(version) {
+ if(version===undefined||version==='')fail('native-host-prepare-version-missing');
+ if(typeof version!=='string'||!/^\d+\.\d+\.\d+$/.test(version)||version.length>64)fail('native-host-prepare-version-invalid');
+ if(version!=='2.1.322')fail('native-host-prepare-version-unsupported');
+ return Object.freeze({profile:'claude-2.1.322-git-bash-three-shell-v1',admission:false});
+}
 function prepareTransportBudget(input){
+ assertReviewedPrepareVersion(process.env.FORGE_NATIVE_HOST_EXE_VERSION);
  const request=api('native-host-request'),context=request.buildOwnerContext(input),facts=request.assertOwnerContext(context);
  return Object.freeze({...prepareBudgetForFacts(facts),owner_binding_sha256:originalPrepareBinding(facts),route_sha256:nativeDigest(facts.route)});
 }
@@ -1214,6 +1230,7 @@ function assertInitialPrepareTimeout(value,expected){
 
 function measureOriginalPrepare(enrollment,inputFile){
  const expectedOwner=[process.execPath,__filename,'owner','--input',inputFile];if(require.main!==module||!process.send||process.execArgv.length||process.env.NODE_OPTIONS||process.env.NODE_PATH||process.argv.length!==expectedOwner.length||process.argv.some((v,i)=>v!==expectedOwner[i]))fail('native-host-original-prepare-factory-required');
+ assertReviewedPrepareVersion(enrollment.bootstrap.exe_version);
  currentLiveHost(enrollment);
  physical(inputFile);const [owner,parent]=livePair([{action:'process',pid:process.pid},{action:'process',pid:process.ppid}]),expected=[process.execPath,__filename,'prepare','--input',inputFile],actual=liveArgv(parent.command_line),facts=contextFacts(enrollment.context);
  if(parent.pid!==owner.ppid||hash(parent.sid)!==enrollment.bootstrap.sid_sha256||owner.sid!==parent.sid||actual.length!==expected.length||actual.some((v,i)=>i<2||i===4?initialPathKey(v)!==initialPathKey(expected[i]):v!==expected[i]))fail('native-host-original-prepare-process');binaryPin(parent.exe,hash(read(process.execPath,128*1024*1024)));
