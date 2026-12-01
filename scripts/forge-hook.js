@@ -537,10 +537,17 @@ if (phase === 'native-live') {
     'config-change': 'ConfigChange', 'pre-model-switch': 'PreModelSwitch', 'post-model-switch': 'PostModelSwitch' };
   const livePhase = process.argv[3], limit = 2 * 1024 * 1024;
   let chunks = [], size = 0, over = false, done = false;
+  // Stop/SubagentStop continuation escape. Claude Code sets stop_hook_active on
+  // the turn a blocking Stop hook forced; blocking again only loops until the
+  // host's consecutive-block cap. A Stop refusal guards no tool call, so on the
+  // continuation the turn may end while the refusal code stays on stderr. Only
+  // the parsed, routed payload can set this; argv or partial input cannot.
+  let stopEscape = false;
   const refuse = error => {
     if (done) return; done = true;
     const code = /^[a-z0-9-]{1,100}$/.test(error?.code || '') ? error.code : 'native-host-hook-refused';
     process.stdout.write('{}\n'); process.stderr.write(code + '\n'); process.exitCode = 2;
+    if (stopEscape) { process.stderr.write('native-host-live-stop-escape\n'); process.exitCode = 0; }
     // Optional client-local observation only. Own data descriptors avoid getters;
     // malformed diagnostics never change the original code/stdout/exit refusal.
     try {
@@ -585,6 +592,7 @@ if (phase === 'native-live') {
       if (!data || typeof data !== 'object' || Array.isArray(data) || data.hook_event_name !== phases[livePhase]
           || typeof data.cwd !== 'string' || !path.isAbsolute(data.cwd) || typeof data.session_id !== 'string')
         throw Object.assign(new Error('native-host-hook-routing'), { code: 'native-host-hook-routing' });
+      stopEscape = (livePhase === 'stop' || livePhase === 'subagent-stop') && data.stop_hook_active === true;
       // Before a window exists, a compound Bash prepare could outlive the
       // prepare child and run an unobserved suffix after the window opens.
       // This shared PURE grammar guard grants no authority, capability or join.
@@ -617,6 +625,11 @@ if (phase === 'native-live') {
         if (outputLimit !== 1048576) throw Object.assign(new Error('native-host-agent-input-output-unproved'), { code: 'native-host-agent-input-output-unproved' });
       }
       if (Buffer.byteLength(JSON.stringify(reply.hook_output)) > outputLimit) throw Object.assign(new Error('native-host-live-relay-response'), { code: 'native-host-live-relay-response' });
+      if (stopEscape && (reply.exit_code === 2 || reply.hook_output.decision === 'block')) {
+        // A JSON decision:block at exit 0 would still block: emit no decision.
+        if (!done) { done = true; process.stdout.write('{}\n'); process.stderr.write('native-host-live-stop-escape\n'); process.exitCode = 0; }
+        return;
+      }
       if (!done) { done = true; process.stdout.write(JSON.stringify(reply.hook_output) + '\n'); process.exitCode = reply.exit_code; }
     }).catch(refuse);
   });
