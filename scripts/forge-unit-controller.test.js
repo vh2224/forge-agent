@@ -1832,6 +1832,80 @@ function interruptionFixture(cwd) {
     ...['complete-slice/S01','plan-slice/S02'].map(unit => lease.leaseFile(cwd, unit))].map(file => [file, fs.existsSync(file) ? digest(fs.readFileSync(file).toString('utf8')) : null]));
   return { cwd, seed, options, runs, digest, monitored, settle: () => runs.settleInterruptedOwner(cwd, seed.milestone, options) };
 }
+// Issue 550: a lone begin whose dispatch never started (e.g. the native bridge refused
+// before the Agent) and whose owner session ended. The live host proves it not-invoked;
+// the administrative close is expired-safe and the same unit takes an ordinary new begin.
+function singleUninvokedFixture() {
+  const f = interruptionFixture();
+  const successor = controller.lookupRecord(f.cwd, 'transaction', 'new-successor');
+  fs.unlinkSync(controller.transactionFile(f.cwd, 'new-successor'));
+  fs.unlinkSync(lease.leaseFile(f.cwd, successor.unit.key));
+  const events = controller.eventsFile(f.cwd, f.seed.milestone);
+  fs.writeFileSync(events, fs.readFileSync(events, 'utf8').split('\n')
+    .filter(line => !line.trim() || JSON.parse(line).idempotency_key !== 'new-successor').join('\n'));
+  f.seed.expectedRecordSha256 = f.options.expectedRecordSha256;
+  f.options.lineage = { ...f.options.lineage, successors: [] };
+  f.options.inspectInterruption = ({ begin }) => ({ begin_key: begin.idempotency_key, begin_checksum: f.digest(begin),
+    invocation_status: 'not-invoked', receipt_path: null, saved_response: 'none-observed',
+    roots: [{ root_id: 'primary', path: f.cwd }], pending_questions: [],
+    observation_reference: 'disposable fixture: dispatch refused before any native window, zero provider calls' });
+  return f;
+}
+function testInterruptedSingleUninvokedBegin() {
+  const oldSession = process.env.CODEX_THREAD_ID;
+  try {
+    {
+      const f = singleUninvokedFixture();
+      try {
+        const original = controller.lookupRecord(f.cwd, 'transaction', 'old-complete-slice');
+        const originalBytes = fs.readFileSync(controller.transactionFile(f.cwd, 'old-complete-slice'));
+        assert.notStrictEqual(lease.observe(f.cwd, original.unit.key).lease, null, 'stale lease of the ended owner is present');
+        const result = f.settle();
+        assert.strictEqual(result.status, 'interrupted-and-transferred');
+        assert.strictEqual(result.record.session_id, 'fixture375-new');
+        assert.strictEqual(result.interruption.terminals.length, 1);
+        assert(fs.readFileSync(controller.transactionFile(f.cwd, 'old-complete-slice')).equals(originalBytes), 'original begin preserved');
+        assert.strictEqual(lease.observe(f.cwd, original.unit.key).lease, null, 'old generation lease released');
+        const tx = controller.lookupRecord(f.cwd, 'transaction', result.interruption.terminals[0].key);
+        assert.strictEqual(tx.action, 'expired-safe'); assert.strictEqual(tx.boundary.handoff_ready, true);
+        assert.strictEqual(tx.result.status, 'cancelled'); assert.strictEqual(tx.result.reason_code, 'owner-stopped-uninvoked-begin');
+        assert.strictEqual(tx.result.output.provider_called, false); assert.strictEqual(tx.result.output.worker_result, 'not-invoked');
+        assert.strictEqual(tx.result.output.artifacts_accepted, false);
+        assert(!Object.hasOwn(tx, 'terminal_failure'), 'no failure that would demand a linked entry');
+        assert.strictEqual(controller.failureProjection(f.cwd, f.seed.milestone).length, 0);
+        assert.strictEqual(controller.incompleteUnits(f.cwd, f.seed.milestone).length, 0, 'the old begin is closed');
+        assert.strictEqual(controller.pendingOwnerInterruptions(f.cwd).length, 0);
+        const before = f.monitored();
+        assert.strictEqual(f.settle().status, 'already-settled'); assert.deepStrictEqual(f.monitored(), before);
+        // An ordinary begin of the SAME unit by the new owner: new generation, new owner, no linked entry.
+        const again = controller.begin(f.cwd, { milestone: f.seed.milestone, unit: original.unit.key, host_runtime: 'codex',
+          owner_token: 'new550-owner-token', idempotency_key: 'new550-same-unit' }, { prefsReader });
+        assert.strictEqual(again.ok, true);
+        const begun = controller.lookupRecord(f.cwd, 'transaction', 'new550-same-unit');
+        assert.strictEqual(begun.action, 'begin'); assert.strictEqual(begun.linked_entry, undefined);
+        assert.notStrictEqual(begun.lease_generation, original.lease_generation);
+        assert.notStrictEqual(begun.owner_digest, original.owner_digest);
+      } finally { cleanup(f.cwd); }
+    }
+    const negatives = [
+      ['single invoked original keeps the #375 contract', f => { const old = f.options.inspectInterruption;
+        f.options.inspectInterruption = q => ({ ...old(q), invocation_status: 'invoked-unverified' }); }, 'owner-interruption-invocation-unknown'],
+      ['single unknown invocation', f => { const old = f.options.inspectInterruption;
+        f.options.inspectInterruption = q => ({ ...old(q), invocation_status: 'unknown' }); }, 'owner-interruption-invocation-unknown'],
+      ['single with a saved response', f => { const old = f.options.inspectInterruption;
+        f.options.inspectInterruption = q => ({ ...old(q), saved_response: 'present' }); }, 'saved-response-replay-required'],
+      ['single with active process', f => { f.options.processProbe = () => 'unknown'; }, 'process-not-stopped'],
+      ['single without live attestation', f => { f.options.attestOwnerInterruption = () => ({ approved: true }); }, 'owner-interruption-attestation-required'],
+    ];
+    for (const [label, change, code] of negatives) {
+      const f = singleUninvokedFixture();
+      try { change(f); const before = f.monitored(); assert.throws(f.settle, error => error.code === code, label);
+        assert.deepStrictEqual(f.monitored(), before, label + ': no run/begin/lease/event/state effect');
+        assert(!fs.existsSync(path.join(f.cwd, '.gsd/forge/owner-interruptions')), label + ': no administrative intent');
+      } finally { cleanup(f.cwd); }
+    }
+  } finally { if (oldSession === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = oldSession; }
+}
 function testInterruptedOwnerLineage() {
   const oldSession = process.env.CODEX_THREAD_ID;
   try {
@@ -2334,6 +2408,7 @@ function main() {
   test('378: superseded blocked receipt, live native-partial attestation, evidence retention and replay refusals', testSupersededInterruptedOwner);
   test('interrupted owner review R1/R2/R3: successor questions, cleanup archive and prepublication capacity', testInterruptedOwnerReviewGuards);
   test('receiptless interrupted-owner lineage: actor separation, failure-only settlement, zero-effect negatives and eleven fresh-process crashes', testInterruptedOwnerLineage);
+  test('issue 550: lone never-invoked begin of an ended owner closes expired-safe and the unit begins again normally', testInterruptedSingleUninvokedBegin);
   console.log(`forge-unit-controller tests on ${process.platform}`);
   test('fresh enrolled milestone CLI matches API before OPTIONS and selection is read-only', testEnrolledCliSelectionParity);
   test('S02 review R60: scoped completed slice proof survives another milestone boundary', testScopedSliceProofSurvivesOtherMilestone);
@@ -2393,6 +2468,8 @@ if (process.argv[2] === '--discovery-reads-only') {
     }
     fs.rmSync(discoveryPrivateHome, { recursive: true, force: true });
   }
+} else if (process.argv[2] === '--single-uninvoked-interruption-only') {
+  testInterruptedSingleUninvokedBegin();
 } else if (process.argv[2] === '--superseded-interruption-only') {
   testSupersededInterruptedOwner();
 } else if (process.argv[2] === '--selection-phases-only') {

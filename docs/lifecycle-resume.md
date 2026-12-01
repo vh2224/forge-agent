@@ -195,6 +195,27 @@ administrativa e a entrada nova não são delivery: só a entrega real da unidad
 nova permite seu fechamento normal.
 
 
+### Begin único nunca invocado (#550)
+
+Quando o owner encerrou com **um só** begin aberto e o despacho dele nunca começou
+(por exemplo, o bridge nativo recusou antes do `Agent`, sem janela nativa, receipt
+ou resposta salva), a mesma operação aceita a linhagem sem sucessores
+(`lineage.successors: []`). Nesse caso o `inspectInterruption` vivo precisa
+observar o original como `not-invoked`, com `receipt_path:null` e
+`saved_response:'none-observed'`; `processProbe`, `reconcileRoots`, a atestação
+viva e as perguntas continuam exigidos exatamente como acima. Original
+`invoked-unverified` sem sucessor, status desconhecido ou resposta salva continuam
+recusados sem efeito.
+
+Como não houve worker, o terminal administrativo é `expired-safe` (resultado
+`cancelled`, `reason_code: owner-stopped-uninvoked-begin`, `provider_called:false`,
+`artifacts_accepted:false`), sem `terminal_failure`. A lease da geração antiga é
+liberada, o claim retido e as perguntas pendentes do run ficam como estavam, e a
+unidade volta à seleção ordinária: o novo owner abre um begin **normal** da mesma
+unidade (geração e owner novos, sem `linked_entry`), que segue o caminho de despacho
+comum, inclusive o bridge nativo. O witness no histórico do run continua obrigatório
+para que esse terminal feche o begin antigo.
+
 ### Perguntas, retenção e capacidade da interrupção
 
 A falha original e o run preservam a união das perguntas observadas em todos os

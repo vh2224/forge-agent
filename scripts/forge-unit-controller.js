@@ -1013,7 +1013,7 @@ function incompleteUnitsFromRecords(cwd, milestone, transactionRecords) {
     || row.action === 'pause' && row.result?.output?.decomposition_attempt
       && !records.some(next => next.action === 'begin' && next.phase === 'committed'
         && next.decomposition_entry?.pause_key === row.idempotency_key && validDecompositionEntry(cwd, next))
-    || row.owner_interruption?.role === 'original' && witnessedOwnerInterruption(cwd, row)
+    || row.action === 'fail' && row.owner_interruption?.role === 'original' && witnessedOwnerInterruption(cwd, row)
       && !records.some(next => next.action === 'begin' && next.phase === 'committed'
         && next.linked_entry?.failure_key === row.idempotency_key && next.linked_entry.failure_checksum === sha(row))));
 }
@@ -2105,8 +2105,14 @@ function archiveOwnerInterruptionWitnesses(cwd, milestone) {
   for (const entry of entries) if (!fs.existsSync(entry.file)) writeAtomic(entry.file, entry.content);
 }
 
+// Issue 550: one target only, positively observed by the live host as never invoked.
+function uninvokedSingleInterruption(basis) {
+  return Array.isArray(basis?.targets) && basis.targets.length === 1 && Array.isArray(basis.safety)
+    && basis.safety.length === 1 && basis.safety[0]?.invocation_status === 'not-invoked';
+}
 function verifyOwnerInterruption(cwd, witness) {
   const basis = readRecordJson(interruptionFile(cwd, witness.operation_id));
+  const uninvoked = uninvokedSingleInterruption(basis);
   if (!basis || sha(basis) !== witness.manifest_sha256 || basis.run_before_sha256 !== witness.previous_record_sha256
     || basis.milestone !== witness.milestone || !Array.isArray(witness.terminals)
     || witness.terminals.length !== basis.targets.length) throw new ControllerError('owner-interruption-witness-invalid', 'interruption manifest differs');
@@ -2117,14 +2123,15 @@ function verifyOwnerInterruption(cwd, witness) {
     const event = terminal && readEvents(eventsFile(cwd, basis.milestone)).find(row => row.idempotency_key === target.terminal_key);
     const content = event && { ...event }; if (content) delete content.sequence;
     if (!begin || sha(begin) !== target.begin_checksum || !terminal || pin.key !== target.terminal_key
-      || pin.sha256 !== sha(terminal) || terminal.phase !== 'committed' || terminal.action !== 'fail'
+      || pin.sha256 !== sha(terminal) || terminal.phase !== 'committed' || terminal.action !== (uninvoked ? 'expired-safe' : 'fail')
       || terminal.owner_interruption?.operation_id !== witness.operation_id || terminal.owner_interruption.target_begin !== target.begin_key
       || terminal.owner_interruption.manifest_sha256 !== sha(basis)
       || terminal.owner_interruption.role !== (i === 0 ? 'original' : 'successor')
-      || i === 0 && sha(terminal.terminal_failure?.safety.pending_questions) !== sha(ownerInterruptionQuestions(basis))
+      || i === 0 && !uninvoked && sha(terminal.terminal_failure?.safety.pending_questions) !== sha(ownerInterruptionQuestions(basis))
+      || uninvoked && Object.hasOwn(terminal, 'terminal_failure')
       || terminal.owner_digest !== begin.owner_digest || terminal.lease_generation !== begin.lease_generation
       || terminal.unit.key !== begin.unit.key || terminal.milestone !== begin.milestone
-      || !terminal.boundary?.handoff_ready || terminal.result?.status !== 'failed'
+      || !terminal.boundary?.handoff_ready || terminal.result?.status !== (uninvoked ? 'cancelled' : 'failed')
       || terminal.result?.output?.artifacts_accepted !== false || !result || sha(result) !== sha(terminal.result)
       || !content || sha(content) !== sha(terminal.event)) throw new ControllerError('owner-interruption-witness-invalid', 'administrative terminal differs');
   }
@@ -2274,10 +2281,16 @@ function inspectInterruptionTargets(cwd, handle, basis, options) {
       role: i === 0 ? 'original' : 'successor', operation_id: basis.operation_id });
     if (!context || context.begin_key !== target.begin_key || context.begin_checksum !== target.begin_checksum
       || typeof context.observation_reference !== 'string' || !context.observation_reference.trim()) throw new ControllerError('owner-interruption-evidence-missing', 'positive begin-bound host observation required');
-    if (context.invocation_status !== (i === 0 ? 'invoked-unverified' : 'not-invoked')) throw new ControllerError('owner-interruption-invocation-unknown', 'original unverified / successor not-invoked required');
+    // A lone original (no successor) is admitted only when the live host positively observed
+    // that its dispatch never started: there is no unverified worker output to retire.
+    const single = basis.targets.length === 1;
+    const expected = i === 0 && !single ? 'invoked-unverified' : 'not-invoked';
+    if (context.invocation_status !== expected) throw new ControllerError('owner-interruption-invocation-unknown', single
+      ? 'single original begin requires a positively not-invoked dispatch'
+      : 'original unverified / successor not-invoked required');
     let superseded = null;
     if (context.receipt_path !== null || context.saved_response !== 'none-observed') {
-      if (i !== 0) throw new ControllerError('saved-response-replay-required', 'successors must remain positively uninvoked and receiptless');
+      if (i !== 0 || single) throw new ControllerError('saved-response-replay-required', 'successors must remain positively uninvoked and receiptless');
       superseded = inspectSupersededInterruption(cwd, begin, context, basis, held, options);
     }
     if (!Array.isArray(context.pending_questions)) throw new ControllerError('questions-invalid', 'explicit question inventory required');
@@ -2296,7 +2309,7 @@ function inspectInterruptionTargets(cwd, handle, basis, options) {
     proofs.push({ roots, pending_questions: pending, invocation_status: context.invocation_status,
       observation_reference: context.observation_reference, receipt_sha256: superseded?.evidence.receipt.sha256 || null,
       ...(superseded ? { superseded_attempt: superseded.evidence } : {}),
-      historical_reason: 'owner-stopped-unverified-lineage', provenance_gaps: ['receiptless-legacy-native'],
+      historical_reason: 'owner-stopped-unverified-lineage', provenance_gaps: [single ? 'dispatch-not-started' : 'receiptless-legacy-native'],
       process_stopped: true, roots_reconciled: true });
   }
   const challenge = { operation_id: basis.operation_id, record_sha256: held.expectedRecordSha256,
@@ -2334,7 +2347,7 @@ function settleInterruptedLineage(cwd, handle, options) {
       if (!name.endsWith('.json') || !entry.isFile() || entry.isSymbolicLink()) throw new ControllerError('owner-resume-transactions-unknown', 'unknown transaction debris');
     }
   }
-  if (roster.length < 2 || sha(input.successors) !== sha(roster.slice(1).map(row => ({ key: row.idempotency_key, checksum: sha(row) })))) throw new ControllerError('owner-interruption-lineage-invalid', 'ordered successor roster differs');
+  if (sha(input.successors) !== sha(roster.slice(1).map(row => ({ key: row.idempotency_key, checksum: sha(row) })))) throw new ControllerError('owner-interruption-lineage-invalid', 'ordered successor roster differs');
   if (new Set(roster.map(row => row.unit.key)).size !== roster.length) throw new ControllerError('owner-interruption-lineage-invalid', 'repeated unit targets unsupported');
   const terminalKeys = roster.map(row => 'owner-interruption:' + sha({ operation_id: operationId, begin_key: row.idempotency_key }));
   const unrelated = pendingTransactions(cwd).filter(row => !terminalKeys.includes(row.idempotency_key));
@@ -2395,7 +2408,18 @@ function settleInterruptedLineage(cwd, handle, options) {
       };
       check();
       if (!tx) {
-        tx = makeTransaction(cwd, { milestone: basis.milestone,
+        // Issue 550: a lone begin whose dispatch never started produced no worker
+        // output. It is released as expired-safe (not a failure needing a linked
+        // entry), so the unit returns to ordinary selection with a normal begin.
+        const uninvoked = uninvokedSingleInterruption(basis);
+        tx = uninvoked ? makeTransaction(cwd, { milestone: basis.milestone,
+          result: { status: 'cancelled', reason_code: 'owner-stopped-uninvoked-begin', output: {
+            administrative_interruption: true, worker_result: 'not-invoked', artifacts_accepted: false, provider_called: false } },
+          state_patch: { active_slice: first.after.state.active_slice,
+            active_task: begin.unit.type === 'execute-task' ? begin.unit.id : '\u2014', owner: null } },
+        'expired-safe', begin.unit, target.terminal_key, 'administrative-interruption-not-an-old-owner-token',
+        begin.lease_generation, begin.host_runtime, nowOf(options))
+          : makeTransaction(cwd, { milestone: basis.milestone,
           result: { status: 'failed', reason_code: 'owner-stopped-unverified-lineage', output: {
             administrative_interruption: true, worker_result: 'unverified', artifacts_accepted: false, provider_called: 'unknown' } },
           state_patch: { phase: 'blocked', active_slice: first.after.state.active_slice, active_task: '\u2014', owner: null } },
@@ -2406,7 +2430,7 @@ function settleInterruptedLineage(cwd, handle, options) {
         tx.owner_digest = begin.owner_digest;
         tx.owner_interruption = { operation_id: operationId, target_begin: begin.idempotency_key,
           manifest_sha256: sha(basis), role: i === 0 ? 'original' : 'successor', actor: clone(basis.actor) };
-        if (i === 0) tx.terminal_failure = { kind: 'owner-interruption', begin_key: begin.idempotency_key,
+        if (i === 0 && !uninvoked) tx.terminal_failure = { kind: 'owner-interruption', begin_key: begin.idempotency_key,
           begin_checksum: sha(begin), slice: begin.after.state.active_slice,
           safety: { ...basis.safety[i], pending_questions: ownerInterruptionQuestions(basis) } };
         saveTransaction(cwd, tx, nowOf(options), options); fail(options, 'owner-interruption-after-intent');
