@@ -341,10 +341,107 @@ console.log('\nCase 7: never-steal — unknown session, run of other session sta
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-console.log(`\n${passed + failed} assertions: ${passed} passed, ${failed} failed`);
-if (failed > 0) {
-  console.error('FAIL');
-  process.exit(1);
-} else {
-  console.log('OK');
+// native-live Stop continuation escape + foreign-session refusal name.
+// Incident: an orphaned Native window refused every Stop of every new session in
+// the owner project. The native-live branch is fail-closed and ignored
+// stop_hook_active, so each refusal blocked the turn again until Claude Code's
+// consecutive-block cap. A Stop refusal guards no tool call; on the continuation
+// the turn must end while the refusal code stays visible on stderr.
+async function nativeLiveStopSection() {
+  console.log('\nnative-live Stop continuation escape');
+  const vm = require('vm');
+  const lab = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-native-live-stop-'));
+  try {
+    // The installed projection lives outside a `scripts/` dir, so loadCoreModule
+    // resolves core modules through FORGE_HOME/scripts/forge-home.js. A fake home
+    // lets each case choose the relay behaviour without a real Native window.
+    const fakeHome = (name, relayBody) => {
+      const home = path.join(lab, name), scripts = path.join(home, 'scripts');
+      fs.mkdirSync(scripts, { recursive: true });
+      if (relayBody !== null) {
+        fs.writeFileSync(path.join(scripts, 'forge-home.js'), 'module.exports={resolveForgePaths:()=>({shared:{scripts:__dirname}})};\n');
+        fs.writeFileSync(path.join(scripts, 'forge-owner-transport-window.js'), 'module.exports={observed:()=>null};\n');
+        fs.writeFileSync(path.join(scripts, 'forge-native-host-bridge.js'), 'module.exports={relayCurrentHostHook:async()=>{' + relayBody + '}};\n');
+      }
+      return home;
+    };
+    const hookDir = path.join(lab, 'claude'); fs.mkdirSync(hookDir);
+    const hook = path.join(hookDir, 'forge-hook.js'); fs.copyFileSync(HOOK_PATH, hook);
+    const homes = {
+      missing: fakeHome('missing', null),
+      refuse: fakeHome('refuse', "throw Object.assign(new Error('x'),{code:'native-host-live-hook-binding'});"),
+      block: fakeHome('block', "return{exit_code:2,hook_output:{decision:'block',reason:'DATA'}};"),
+      jsonBlock: fakeHome('json-block', "return{exit_code:0,hook_output:{decision:'block',reason:'DATA'}};"),
+      allow: fakeHome('allow', "return{exit_code:0,hook_output:{DATA:true}};"),
+    };
+    const events = { stop: 'Stop', 'subagent-stop': 'SubagentStop', pre: 'PreToolUse' };
+    const fire = (phase, home, extra = {}) => {
+      const input = JSON.stringify({ hook_event_name: events[phase], cwd: lab, session_id: 'fixture-session', ...extra });
+      const env = { ...process.env, FORGE_HOME: home }; delete env.NODE_OPTIONS;
+      const r = spawnSync(process.execPath, [hook, 'native-live', phase], { input, env, encoding: 'utf8', windowsHide: true });
+      return { status: r.status, stdout: (r.stdout || '').trim(), codes: (r.stderr || '').split(/\r?\n/).filter(Boolean) };
+    };
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const parsed = t => { try { return JSON.parse(t); } catch { return null; } };
+    for (const phase of ['stop', 'subagent-stop']) {
+      let r = fire(phase, homes.refuse);
+      assert(r.status === 2 && r.stdout === '{}' && same(r.codes, ['native-host-live-hook-binding']), phase + ': first refusal still blocks (fail-closed)');
+      r = fire(phase, homes.refuse, { stop_hook_active: true });
+      assert(r.status === 0 && r.stdout === '{}' && same(r.codes, ['native-host-live-hook-binding', 'native-host-live-stop-escape']), phase + ': refusal on continuation ends the turn, code kept');
+      r = fire(phase, homes.missing, { stop_hook_active: true });
+      assert(r.status === 0 && same(r.codes, ['native-host-hook-window-unavailable', 'native-host-live-stop-escape']), phase + ': unavailable core on continuation also escapes');
+      r = fire(phase, homes.block);
+      assert(r.status === 2 && same(parsed(r.stdout), { decision: 'block', reason: 'DATA' }), phase + ': relay exit-2 block passes through first');
+      r = fire(phase, homes.block, { stop_hook_active: true });
+      assert(r.status === 0 && r.stdout === '{}' && same(r.codes, ['native-host-live-stop-escape']), phase + ': relay exit-2 block on continuation emits no decision');
+      r = fire(phase, homes.jsonBlock, { stop_hook_active: true });
+      assert(r.status === 0 && r.stdout === '{}' && same(r.codes, ['native-host-live-stop-escape']), phase + ': JSON decision:block at exit 0 on continuation is dropped');
+      r = fire(phase, homes.allow, { stop_hook_active: true });
+      assert(r.status === 0 && same(parsed(r.stdout), { DATA: true }) && r.codes.length === 0, phase + ': allowed relay output passes through unchanged');
+    }
+    let r = fire('stop', homes.refuse, { stop_hook_active: 'true' });
+    assert(r.status === 2, 'native-live: non-boolean stop_hook_active does not escape');
+    r = fire('pre', homes.refuse, { stop_hook_active: true, tool_name: 'Read', tool_input: {} });
+    assert(r.status === 2 && same(r.codes, ['native-host-live-hook-binding']), 'native-live: PreToolUse never escapes, even with a forged stop_hook_active');
+    r = fire('stop', homes.refuse, { stop_hook_active: true, hook_event_name: 'PreToolUse' });
+    assert(r.status === 2 && same(r.codes, ['native-host-hook-routing']), 'native-live: routing failure is refused before any escape can apply');
+
+    console.log('relayCurrentHostHook foreign-session refusal');
+    const source = fs.readFileSync(path.join(__dirname, 'forge-native-host-bridge.js'), 'utf8');
+    const start = source.indexOf('async function relayCurrentHostHook(');
+    assert(start >= 0, 'bridge: relayCurrentHostHook present');
+    const end = source.indexOf('\n', source.indexOf('\n}', start) + 1);
+    const relaySource = source.slice(start, end).replace(/^async function relayCurrentHostHook/, 'async function');
+    const ref = { host_session_sha256: 'digest:owner-session', profile_id: 'fixture-profile', endpoint: 'DATA-pipe', directory: 'DATA-dir' };
+    const outcome = async id => {
+      const calls = [];
+      const relay = vm.runInNewContext('(' + relaySource + ')', {
+        Buffer, LIMIT: { body: 4096 }, LIVE_PHASES: ['pre', 'post', 'stop', 'subagent-stop'], AGENT_WIRE_PREFIX: 'forge-native-agent-input:v1:',
+        api: () => ({ observed: () => ({ sha256: 'DATA-window', binding: { native_host_relay: ref } }) }),
+        parse: b => JSON.parse(b.toString('utf8')), nativeDigest: v => 'digest:' + v,
+        fail: code => { throw Object.assign(new Error(code), { code }); },
+        originalHook: () => { calls.push('originalHook'); throw Object.assign(new Error('sentinel'), { code: 'fixture-authentication-reached' }); },
+      });
+      const capture = JSON.stringify({ hook_event_name: 'Stop', cwd: lab, session_id: id });
+      try { await relay({ owner: 'DATA-owner', phase: 'stop', capture, hookSource: 'DATA-hook' }); return { code: null, calls }; }
+      catch (error) { return { code: error.code, calls }; }
+    };
+    const foreign = await outcome('other-session');
+    assert(foreign.code === 'native-host-live-foreign-session' && foreign.calls.length === 0, 'bridge: another session gets native-host-live-foreign-session before process authentication');
+    const own = await outcome('owner-session');
+    assert(own.code === 'fixture-authentication-reached' && same(own.calls, ['originalHook']), 'bridge: the window owner session proceeds to authentication unchanged');
+  } finally {
+    fs.rmSync(lab, { recursive: true, force: true });
+  }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+nativeLiveStopSection().catch(error => { console.error('  FAIL: native-live section threw: ' + (error && error.stack || error)); failed++; }).then(() => {
+  console.log(`\n${passed + failed} assertions: ${passed} passed, ${failed} failed`);
+  if (failed > 0) {
+    console.error('FAIL');
+    process.exit(1);
+  } else {
+    console.log('OK');
+  }
+});
