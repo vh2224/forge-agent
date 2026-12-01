@@ -271,6 +271,43 @@ try {
   const noWork = orchestrate.next({ cwd: done, milestone, owner_token: 'owner-neutral', prefsReader, inventory: { roadmap_exists: true, context_exists: true, research_exists: true, slices: [{ id: 'S01', checked: true, plan_exists: true, research_exists: true, tasks: [] }], milestone_complete: true } });
   assert.strictEqual(noWork.outcome, 'no_work');
   assert.strictEqual(noWork.reason_code, 'no-next-unit');
+  // Issue 550: the derived key of an administratively released (never invoked) begin is not replayed.
+  {
+    const runs = require('./forge-runs'), controller = require('./forge-unit-controller'), crypto = require('crypto');
+    const sort = v => Array.isArray(v) ? v.map(sort) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sort(v[k])])) : v;
+    const digest = v => crypto.createHash('sha256').update(typeof v === 'string' ? v : JSON.stringify(sort(v))).digest('hex');
+    const previous = process.env.CODEX_THREAD_ID;
+    try {
+      const released = nextInput(setup(), 'codex');
+      delete released.idempotency_key; released.owner_token = 'owner-550-old';
+      const first = orchestrate.next(released);
+      const oldKey = first.details.transaction.idempotency_key;
+      assert.strictEqual(oldKey, `forge-orchestrate-next:${milestone}:execute-task/T01:S01`);
+      process.env.CODEX_THREAD_ID = 'issue550-old';
+      runs.add(released.cwd, { id: milestone, kind: 'milestone', session_id: 'issue550-old', host_runtime: 'codex', owner_session_source: 'CODEX_THREAD_ID', pending_decisions: [] });
+      const begin = controller.lookupRecord(released.cwd, 'transaction', oldKey);
+      process.env.CODEX_THREAD_ID = 'issue550-new';
+      const settled = runs.settleInterruptedOwner(released.cwd, milestone, { hostRuntime: 'codex', expectedSession: 'issue550-new', prefsReader,
+        expectedRecordSha256: digest(fs.readFileSync(runs.runFile(released.cwd, milestone)).toString('utf8')),
+        lineage: { begin_key: oldKey, begin_checksum: digest(begin), successors: [] },
+        inspectInterruption: ({ begin: b }) => ({ begin_key: b.idempotency_key, begin_checksum: digest(b), invocation_status: 'not-invoked',
+          receipt_path: null, saved_response: 'none-observed', roots: [{ root_id: 'primary', path: released.cwd }], pending_questions: [],
+          observation_reference: 'disposable fixture: dispatch never started, zero provider calls' }),
+        processProbe: () => 'stopped', reconcileRoots: ({ root }) => ({ root_id: root.root_id, process_stopped: true, reconciled: true }),
+        attestOwnerInterruption: challenge => ({ challenge_sha256: digest(challenge), previous_owner_stopped: true, workspace_quiescent: true,
+          reference: 'disposable fixture trusted-host attestation' }) });
+      assert.strictEqual(settled.status, 'interrupted-and-transferred');
+      released.owner_token = 'owner-550-new';
+      const fresh = orchestrate.next(released);
+      const freshKey = fresh.details.transaction.idempotency_key;
+      assert.strictEqual(freshKey, `${oldKey}:released-${digest(begin).slice(0, 16)}`, 'deterministic successor key');
+      const freshBegin = controller.lookupRecord(released.cwd, 'transaction', freshKey);
+      assert.strictEqual(freshBegin.action, 'begin'); assert.strictEqual(freshBegin.unit.key, 'execute-task/T01');
+      assert.notStrictEqual(freshBegin.owner_digest, begin.owner_digest); assert.notStrictEqual(freshBegin.lease_generation, begin.lease_generation);
+      assert.strictEqual(orchestrate.next(released).details.transaction.idempotency_key, freshKey, 'retry replays the successor begin');
+    } finally { if (previous === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = previous; }
+  }
+
   console.log('forge-orchestrate tests passed');
 } finally {
   for (const cwd of roots) fs.rmSync(cwd, { recursive: true, force: true });

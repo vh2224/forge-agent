@@ -762,6 +762,17 @@ function nextInside(inputValue, options) {
       if (prior && prior.action === 'begin' && prior.milestone === input.milestone
         && prior.unit.key === selectedUnit.key && prior.after.state.active_slice === selection.slice) key = legacyKey;
     }
+    // Issue 550: a derived key whose committed begin was administratively released (never
+    // invoked, witnessed expired-safe) is never replayed; the new begin gets a deterministic
+    // successor key bound to the released begin's checksum.
+    if (!input.idempotency_key) {
+      for (let hops = 0, prior = forgeController.lookupRecord(input.cwd, 'transaction', key);
+        prior && forgeController.administrativelyReleasedBegin(input.cwd, key, checksum(prior));
+        prior = forgeController.lookupRecord(input.cwd, 'transaction', key)) {
+        if (++hops > 32) throw error('record-conflict', 'too many released begins for one unit');
+        key = `${key}:released-${checksum(prior).slice(0, 16)}`;
+      }
+    }
     const oldCompletion = selectedUnit.type === 'execute-task' && forgeController.lookupRecord(input.cwd, 'transaction', key + ':complete');
     if (oldCompletion?.phase === 'committed' && oldCompletion.unit?.key === selectedUnit.key
         && oldCompletion.milestone === input.milestone && oldCompletion.after?.state?.active_slice === selection.slice) {

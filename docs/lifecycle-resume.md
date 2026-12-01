@@ -232,6 +232,11 @@ dono) e responde `pending-begin-released`; só com esse veredito o `next` descar
 decisão vencida e pede uma seleção nova ao controller. Qualquer outra recusa de
 `validatePending` continua bloqueando.
 
+A seleção nova não reaproveita a chave derivada do begin liberado: quando a chave
+padrão `forge-orchestrate-next:…` aponta para um begin fechado assim, o orchestrate
+usa a chave sucessora determinística `<chave>:released-<16 hex do checksum do begin
+liberado>`, e a repetição do `next` reencontra o mesmo begin novo.
+
 ### Perguntas, retenção e capacidade da interrupção
 
 A falha original e o run preservam a união das perguntas observadas em todos os
