@@ -1,5 +1,35 @@
 # Owner recovery and standalone task retirement
 
+## Measured Native execution orphan coordination
+
+Claude `native-host-profile-v1` execution windows use the separate
+`native-execution-orphan-coordination-v1` recovery measurement. The original
+full request digest, relay directory identity, attempt, agent-input pointer and
+sealed invocation must agree with the retained run, session, claim, committed
+BEGIN, lease and physical roots. Every bounded ordinary channel file is measured;
+linked, replaced, missing or incomplete legacy evidence refuses by name.
+
+The same genuine same-host recovery adapter must observe actual joins of the
+previous host PID/start identity, the Node relay owner, and every possible detached
+writer or descendant. Its live writer result supplies `native_host_process`
+(`pid`, `started`, `state: 'joined'`, `reference`),
+`native_relay_process` (`pid`, observed `started`,
+`lock_generation`, `state: 'joined'`, `reference`) and
+`native_descendants_joined: true`, in addition to the existing complete writer
+census and challenge binding. These are results from the genuine adapter's live
+functions, never imported JSON, a new admission capability or proof from a dead
+PID/expired TTL alone. Unknown or active writers refuse.
+
+Recovery remeasures the exact owner, roots, index, channels and binding after
+callbacks and under the original fenced CAS. It releases only external window
+coordination: it does not transfer the run, renew/release the unit lease or claim,
+complete BEGIN, accept/publish a result, change settings, or repair a fatal
+profile. The existing generic sidecar profile remains separate and still refuses
+a Native-route substitution against a sidecar window. `forge-doctor --owner-window`
+can recognize a Native window without a request, but recovery still requires the
+exact original request and all current live proofs.
+
+
 ## Measured milestone execution coordination
 
 New sidecar `unit-execution` owner windows include the observed host/session,
