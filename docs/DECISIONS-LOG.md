@@ -1076,3 +1076,11 @@ Validation: scoped fixture regressions (positive CODE333 snapshot on Windows, ex
 ### 2026-12-01 — Session pin conflict requires a fresh-session diagnostic (#551)
 
 Only native-host-session-pin-conflict now explains that bootstrap pins disagree and, after an update, directs the operator to a NEW session without --resume or --fork-session. It does not assert the cause, delete or rewrite a carrier, rotate authority or change any source/process/version pin. Hooks/settings repair cannot update the old session pins; all other bootstrap guidance remains unchanged. Validation: existing Hook whole and552 declared selector pending; no operator settings, Native LIVE or provider call.
+
+### 2026-12-01 — Claude Code 2.1.333 live hook payloads and the sealed Agent mode (#554)
+
+Problem: on Claude Code 2.1.333 a prepared native execute-task never reached the Agent. The first parent PostToolUse carried a new common field `scratchpad_dir`, which the closed live schema refused (`native-host-live-schema-unknown`); the same event reported the owner session's own `effort.level` (medium) while `liveCommon` required the worker route effort (high) on every event; and the bridge sealed `run_in_background:false`, a parameter the 2.1.333 Agent schema does not expose, so the original host could never reproduce the sealed wire digest (`native-host-agent-input-arguments`).
+
+Decision: `scratchpad_dir` joins the common live fields as bounded text. Parent-session events (no `agent_id`) pin the owner effort on first observation and must keep it; worker events accept the route effort or that pinned owner effort; the worker effort itself remains proved by the sealed effective-argument digest. The native host intent no longer seals `run_in_background` (foreground is the Agent default), and the sealed-argument closed set excludes it; digests stay exact.
+
+Validation: focused profile regression with a 2.1.333-shaped payload (positive; unknown key, non-text `scratchpad_dir`, extra effort key, drifting owner effort and foreign worker effort refused), bridge wire regression (a string `"false"` mode and a legacy boolean seal refused; genuine prepare seals no mode). GitHub CI and independent review pending; no Native LIVE or provider invocation in CI.

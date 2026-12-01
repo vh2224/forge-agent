@@ -684,7 +684,7 @@ async function assertAgentMaterializationData(){
  copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
  copy._compile(source.replace(/^#![^\n]*(?:\n|$)/,'')+`\nmodule.exports.__agentData={issueAgentWire,clientAgentInput,checkedAgentProjection,materializedAgentReply,agentInputOutputLimit,validateInitialPreparePost,macLive,checkLiveMac,endpoint,configure(f){reference=f.reference;currentChannel=f.currentChannel;liveOS=f.liveOS;livePair=f.livePair;liveACL=f.liveACL;api=f.api;}};\n`,filename);
  const a=copy.exports.__agentData,root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-agent-input-data-'))),marker=crypto.randomBytes(16).toString('hex');put(path.join(root,'OWNED'),marker);
- let aclRefused=false,windowSHA='1'.repeat(64),protectCalls=0;const full={description:'fixture',subagent_type:'forge-native-files',prompt:'mandatory '+ 'x'.repeat(41467),model:'sonnet',effort:'medium',run_in_background:false};
+ let aclRefused=false,windowSHA='1'.repeat(64),protectCalls=0;const full={description:'fixture',subagent_type:'forge-native-files',prompt:'mandatory '+ 'x'.repeat(41467),model:'sonnet',effort:'medium'};
  const row={directory:path.join(root,'spool'),attempt:'attempt-data',dispatch:'dispatch-data',reservations:new Set(),sealed:{schema_version:1,dispatch_id:'dispatch-data',tool:'Agent',arguments:full,invocation_sha256:'2'.repeat(64),binding:{}},enrollment:{bootstrap:{pid:101,started:'1000'},liveSources:{fixture:'3'.repeat(64)}}};fs.mkdirSync(row.directory);
  const ref={schema_version:1,attempt_id:row.attempt,directory:row.directory,endpoint:path.join(row.directory,'channel.sock'),owner_identity_sha256:'4'.repeat(64),execution_contract_sha256:'5'.repeat(64),run_id:'run-data',claim_generation:'claim-data',begin_checksum:'6'.repeat(64),lease_generation:'lease-data',host_session_sha256:'7'.repeat(64),dispatch_id:row.dispatch,invocation_sha256:'2'.repeat(64),channel_identity_sha256:'8'.repeat(64),request_sha256:'9'.repeat(64)};
  const failACL=()=>{if(aclRefused)throw Object.assign(Error('TEST_ACL'),{code:'TEST_ACL'});};
@@ -694,6 +694,9 @@ async function assertAgentMaterializationData(){
   const wire=a.issueAgentWire(row,full),raw={tool_name:'Agent',tool_use_id:'agent-data-id',tool_input:wire},who={parent:{pid:101,started:'1000'}};
   assert(wire.prompt.length<128);assert.equal(full.prompt.length,41477);assert.equal(protectCalls,0);assert.equal(hash(fs.readFileSync(sealedFile)),row.agentWire.pointer.sealed_sha256);
   const projection=a.clientAgentInput(ref,raw,who);assert.deepEqual(projection.effective_arguments,full);assert.notEqual(projection.raw_arguments_sha256,projection.effective_arguments_sha256);assert.deepEqual(a.checkedAgentProjection(row,'pre',raw,projection),projection);
+  assert.equal(Object.hasOwn(wire,'run_in_background'),false,'foreground default is never sealed: Claude Code 2.1.333 Agent has no run_in_background parameter');
+  assert.throws(()=>a.clientAgentInput(ref,{...raw,tool_input:{...wire,run_in_background:'false'}},who),e=>e.code==='native-host-agent-input-arguments','a host-coerced string mode never matches the sealed wire');
+  {const legacy={...row.sealed,arguments:{...full,run_in_background:false}},bytes=fs.readFileSync(sealedFile);put(sealedFile,legacy);assert.throws(()=>a.clientAgentInput(ref,raw,who),e=>e.code==='native-host-agent-input-file-changed'||e.code==='native-host-agent-input-arguments');fs.writeFileSync(sealedFile,bytes);}
   const ack={exit_code:0,hook_output:{hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',permissionDecisionReason:'Native files profile admitted'}}};assert(Buffer.byteLength(JSON.stringify(ack))<2048);
   const output=a.materializedAgentReply(ack,projection,root,{sha256:windowSHA},ref,raw,who);assert.deepEqual(output.hook_output.hookSpecificOutput.updatedInput,full);assert(Buffer.byteLength(JSON.stringify(output.hook_output))>16384);assert.equal(a.agentInputOutputLimit(output),1048576);
   assert.throws(()=>copy.exports.agentInputOutputLimit(JSON.parse(JSON.stringify(output))));assert.throws(()=>copy.exports.agentInputOutputLimit({...output}));
@@ -1065,7 +1068,7 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
     const capturedPrompt=sealed.arguments.prompt;assert(capturedPrompt.includes('File-only captured-original-tool-return:')&&capturedPrompt.includes('ORIGINAL Agent tool response')&&capturedPrompt.includes('the owner runs plan checks after the original tool return.'),'genuine original CLI sealed prompt uses captured return and owner checks');
     assert(!capturedPrompt.includes('Write the response only to this validated TEMP result path:'),'genuine captured worker is never ordered to Write the external spool');
     assert.equal(sealed.tool,'Agent');assert.equal(sealed.arguments.model,'sonnet');assert.equal(sealed.arguments.effort,'high');
-    assert.notEqual(sealed.arguments.run_in_background,true);assert.equal(sealed.arguments.subagent_type,'forge-executor');
+    assert.equal(Object.hasOwn(sealed.arguments,'run_in_background'),false,'genuine prepare seals no run_in_background (absent from the 2.1.333 Agent schema)');assert.equal(sealed.arguments.subagent_type,'forge-executor');
     const saved=JSON.parse(fs.readFileSync(path.join(ref.directory,'native-result.manifest.json'),'utf8')),request=saved.request;
     assertLiveDataRegressions(ref,request);
     assert.equal(request.scope,'milestone');assert.equal(request.unitType,'execute-task');assert.equal(request.workflowId,f.workflow);
