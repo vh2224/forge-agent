@@ -1150,6 +1150,7 @@ function canonicalPrepareSessionExports(actor,bootstrap){
  const quote=value=>{if(typeof value!=='string'||!value||Buffer.byteLength(value)>4096||/[\r\n\0]/.test(value))fail('native-host-prepare-session-exports');return "'"+value.replace(/'/g,"'\"'\"'")+"'";};
  return values.map(([key,value])=>'export '+key+'='+quote(value)).join('\n')+'\n:';
 }
+const MAX_LEGACY_OWNER_BLOCKS=16;
 function parseObservedPrepareBody(body,proof){
  if(typeof body!=='string'||Buffer.byteLength(body)>16384)fail('native-host-prepare-shell-wrapper-unsupported');
  // Only the exact observed canonical SessionStart block at this one position.
@@ -1165,10 +1166,12 @@ function parseObservedPrepareBody(body,proof){
    // The session carrier file is append-only. Before the native bootstrap
    // worked (#545), each SessionStart appended the owner-only block that the
    // canonical forge-hook.js writer produces. Only exact copies of THIS
-   // session's owner lines may precede the canonical block; anything else refuses.
+   // session's owner lines may precede the canonical block, at most
+   // MAX_LEGACY_OWNER_BLOCKS of them (9 observed on the real host); anything
+   // else, or one more copy, refuses. The full canonical block stays mandatory.
    const lines=proof.session_exports.split('\n'),legacy=lines[0]+'\n'+lines[1]+'\n\n';
    let prefix=body.slice(head[0].length,position);if(!prefix.startsWith(' && '))fail('native-host-prepare-shell-wrapper-unsupported');prefix=prefix.slice(4);
-   while(prefix.startsWith(legacy))prefix=prefix.slice(legacy.length);
+   for(let count=0;prefix.startsWith(legacy);count++){if(count===MAX_LEGACY_OWNER_BLOCKS)fail('native-host-prepare-shell-wrapper-unsupported');prefix=prefix.slice(legacy.length);}
    if(prefix!=='')fail('native-host-prepare-shell-wrapper-unsupported');
    body=body.slice(0,head[0].length)+tail+body.slice(position+marker.length);sessionExports=true;break;
   }
@@ -1218,10 +1221,25 @@ function validateObservedPrepareSnapshot(bytes,profile='claude-2.1.322-git-bash-
  observedMSYSPath(matches[0][0]);
  return Object.freeze({sha256:hash(bytes),bytes:bytes.length,code_profile:'claude-2.1.322-bash-rg-pkill-path-v1'});
 }
-// Windows TEMP may be an 8.3 alias (C:\Users\ABCDEF~1\...). Resolve such a
-// directory to its long physical form before the strict physical() checks;
-// symlinks and junctions still refuse there.
-function longDirectory(value){let real;try{real=fs.realpathSync.native(value);}catch{fail('native-host-prepare-wrapper-path');}return physical(path.resolve(real),true);}
+// Windows TEMP may carry 8.3 aliases (C:\Users\ABCDEF~1\...). Walk the ORIGINAL
+// components first: each must be a real directory, so a symlink or junction
+// refuses before anything is resolved. Only a component in 8.3 shape may then
+// change name, and only to an entry of the already-verified long parent with
+// the same file identity. physical() rechecks the long result; it is not relaxed.
+const SHORT_NAME_COMPONENT=/^[^~\\/]{1,6}~[0-9]{1,6}(?:\.[^.\\/]{1,3})?$/;
+function longDirectory(value){
+ if(typeof value!=='string'||!path.isAbsolute(value)||Buffer.byteLength(value)>4096)fail('native-host-prepare-wrapper-path');
+ const absolute=path.resolve(value),root=path.parse(absolute).root;let cursor=root;
+ for(const part of absolute.slice(root.length).split(path.sep).filter(Boolean)){
+  const original=path.join(cursor,part);let st;try{st=fs.lstatSync(original);}catch{fail('native-host-prepare-wrapper-path');}
+  if(st.isSymbolicLink()||!st.isDirectory())fail('native-host-prepare-wrapper-path');
+  if(!SHORT_NAME_COMPONENT.test(part)){cursor=original;continue;}
+  let real,resolved;try{real=path.resolve(fs.realpathSync.native(original));resolved=fs.lstatSync(real);}catch{fail('native-host-prepare-wrapper-path');}
+  if(initialPathKey(path.dirname(real))!==initialPathKey(cursor)||resolved.isSymbolicLink()||!resolved.isDirectory()||resolved.dev!==st.dev||resolved.ino!==st.ino)fail('native-host-prepare-wrapper-path');
+  cursor=path.join(cursor,path.basename(real));
+ }
+ return physical(cursor,true);
+}
 function measureObservedPrepareFiles(selected,enrollment){
  const snapshots=physical(path.join(liveRuntimeHome(),'shell-snapshots'),true),temp=longDirectory(os.tmpdir()),selectedTemp=longDirectory(selected.temp),cwdFile=path.join(longDirectory(path.dirname(selected.cwd_file)),path.basename(selected.cwd_file));
  if(initialPathKey(path.dirname(selected.snapshot))!==initialPathKey(snapshots)||initialPathKey(selectedTemp)!==initialPathKey(temp)||rootList(contextFacts(enrollment.context)).some(root=>inside(root,selected.snapshot)||inside(root,cwdFile)))fail('native-host-prepare-wrapper-path');
