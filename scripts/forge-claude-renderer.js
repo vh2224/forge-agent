@@ -282,7 +282,7 @@ function render(options = {}) {
     throw new Error('procedure-inventory-missing: current source requires the procedures surface');
   }
   const sourceProcedures = declaresProcedures ? loadAllProcedureContexts({ cwd: root.repo, forgeHome: root.repo }) : [];
-  const procedureContext = declaresProcedures
+  const procedureContext = declaresProcedures && !options.globalOnly
     ? loadAllProcedureContexts({ cwd: root.projectRoot, forgeHome: root.repo,
       requiredPhases: sourceProcedures.map(procedure => procedure.phase) }).find(context => context.phase === 'distribution') : null;
   const artifacts = [];
@@ -290,9 +290,10 @@ function render(options = {}) {
     if (!selected(source)) continue;
     const targets = source.render_targets || [];
     source.inputs.forEach((input, index) => {
-      const files = inputFiles(root.repo, input);
       const target = targets[index] || targets[0];
       if (!target) fail(REASON.INVALID_OPTIONS, `render target ausente: ${source.source_id}`);
+      if (options.globalOnly && String(target.path).split('/')[0] === 'project') return;
+      const files = inputFiles(root.repo, input);
       for (const file of files) {
         const relativeInput = path.relative(root.repo, file).replace(/\\/g, '/');
         const destination = targetFor(source, input, file, target, root);

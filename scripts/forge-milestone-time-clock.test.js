@@ -81,16 +81,18 @@ function fixtureCurrentHash(cwd, relative) {
   const bytes = fs.readFileSync(path.join(cwd, relative));
   return { ok: true, hash: crypto.createHash('sha1').update(Buffer.from(`blob ${bytes.length}\0`)).update(bytes).digest('hex') };
 }
-function deliveredFixture() {
+function deliveredFixture({ sources = ['scripts/result.js'], dirtyMetadata = [] } = {}) {
   const f = setup(), cwd = f.cwd;
   const source = write(cwd, 'scripts/result.js', 'module.exports = 1;\n');
+  for (const relative of sources.filter(p => p !== 'scripts/result.js')) write(cwd, relative, 'module.exports = 1;\n');
   const planRef = '.gsd/milestones/M001/slices/S01/S01-PLAN.md';
-  const plan = '---\nid: S01\nwrites:\n  - scripts/result.js\nmust_haves:\n  truths:\n    - observable fixture behavior\n  artifacts:\n    - path: scripts/result.js\n      provides: result\n      min_lines: 1\n  key_links: []\nexpected_output:\n  - scripts/result.js\n---\n';
+  let plan = '---\nid: S01\nwrites:\n  - scripts/result.js\nmust_haves:\n  truths:\n    - observable fixture behavior\n  artifacts:\n    - path: scripts/result.js\n      provides: result\n      min_lines: 1\n  key_links: []\nexpected_output:\n  - scripts/result.js\n---\n';
+  plan = plan.replace('writes:\n  - scripts/result.js', 'writes:\n' + sources.map(p => '  - ' + p).join('\n'));
   write(cwd, planRef, plan);
   const unit = { type: 'slice', id: 'S01', milestone: M };
   const contents = fs.readFileSync(source), blob = crypto.createHash('sha1').update(Buffer.from(`blob ${contents.length}\0`)).update(contents).digest('hex');
   const envelope = { schema_version: 1, kind: 'verification', unit, plan_fingerprint: hash(plan), code_dir: cwd,
-    revision: 'fixture-revision', workspace: [{ path: 'scripts/result.js', hash: blob }], environment: 'hermetic-fixture', captured_at: iso(1),
+    revision: 'fixture-revision', workspace: [...sources.map(p => ({ path: p, hash: p === 'scripts/result.js' ? blob : fixtureCurrentHash(cwd, p).hash })), ...dirtyMetadata], environment: 'hermetic-fixture', captured_at: iso(1),
     result: { passed: true, checks: [{ command: 'fixture-observable-result', exit_code: 0 }] } };
   const envelopeRef = '.gsd/milestones/M001/slices/S01/verify.json'; write(cwd, envelopeRef, envelope);
   const input = { schema_version: 1, unit, plan: planRef, plan_fingerprint: hash(plan), bindings: [
@@ -286,6 +288,55 @@ try {
     assert.equal(clock.computeForecast({ contract: c, clock: { status: 'unknown' }, deliveries: proven }).reason, 'clock-unknown');
     assert.equal(clock.computeForecast({ contract: c, clock: measured, deliveries: { status: 'unknown' } }).reason, 'deliveries-unknown');
     assert.equal(forecast(10).status, 'exceeds');
+  });
+  test('delivery-large-workspace-metadata-small-declared-scope-and-replay', () => {
+    const sources = ['scripts/result.js', ...Array.from({ length: 4 }, (_, i) => `scripts/scoped-${i}.js`)];
+    const metadata = Array.from({ length: 755 }, (_, i) => ({ path: `preexisting/deleted-${i}.txt`, hash: null }));
+    const f = deliveredFixture({ sources, dirtyMetadata: metadata }), options = { ...f, slices: ['S01'] };
+    assert.equal(f.envelope.workspace.length, 760);
+    const originalPlan = fs.readFileSync(path.join(f.cwd, f.planRef), 'utf8');
+    const envelopeBytes = fs.readFileSync(path.join(f.cwd, f.envelopeRef)), before = snapshot(f.cwd);
+    for (const read of [clock.readDeliveries, clock.readHistoricalDeliveries, clock.readDeliveries]) {
+      const result = read(options); assert.equal(result.proven.length, 1, JSON.stringify(result));
+      const capture = result.proven[0].captures[0];
+      assert.equal(capture.workspace.length, 5); assert.equal(capture.source_bindings.length, 5);
+      assert.deepEqual(capture.source_bindings.map(row => row.path).sort(), sources.slice().sort());
+      assert.equal(capture.sha256, hash(envelopeBytes));
+    }
+    assert(fs.readFileSync(path.join(f.cwd, f.envelopeRef)).equals(envelopeBytes));
+    assert.deepEqual(snapshot(f.cwd), before, 'ordinary and replay readers never rewrite retained evidence');
+    const publish = (envelope, plan = originalPlan) => {
+      write(f.cwd, f.planRef, plan);
+      const input = { ...f.deliveryInput, plan_fingerprint: hash(plan) };
+      write(f.cwd, f.envelopeRef, { ...envelope, plan_fingerprint: hash(plan) });
+      write(f.cwd, f.deliveryRef.replace('-DELIVERY.json', '-DELIVERY-INPUT.json'), input);
+      write(f.cwd, f.deliveryRef, delivery.buildDelivery(input, { ownerRoot: f.cwd, codeDir: f.cwd }));
+    };
+    for (const [envelope, reason] of [
+      [{ ...f.envelope, workspace: [...f.envelope.workspace, metadata[0]] }, 'delivery-workspace-conflicting-path'],
+      [{ ...f.envelope, workspace: [...f.envelope.workspace, f.envelope.workspace[0]] }, 'delivery-workspace-conflicting-path'],
+      [{ ...f.envelope, workspace: [...f.envelope.workspace, { path: '../escape', hash: null }] }, 'clock-path-invalid'],
+      [{ ...f.envelope, workspace: f.envelope.workspace.map(row => row.path === sources[0] ? { ...row, hash: 'bad' } : row) }, 'delivery-current-source-binding-missing'],
+      [{ ...f.envelope, captured_at: iso(2) }, 'delivery-capture-time-invalid'],
+      [{ ...f.envelope, workspace: Array.from({ length: 65537 }, () => ({ path: 'x' })) }, 'delivery-current-source-binding-missing'],
+    ]) {
+      publish(envelope); const result = clock.readHistoricalDeliveries(options);
+      assert.equal(result.proven.length, 0); assert.equal(result.unproven[0].reason, reason);
+    }
+    publish({ ...f.envelope, padding: 'x'.repeat(1024 * 1024) });
+    assert.equal(clock.readHistoricalDeliveries(options).unproven[0].reason, 'clock-source-limit');
+    const tooMany = Array.from({ length: 257 }, (_, i) => `scripts/declared-${i}.js`);
+    const widePlan = originalPlan.replace('writes:\n' + sources.map(p => '  - ' + p).join('\n'),
+      'writes:\n' + tooMany.map(p => '  - ' + p).join('\n'));
+    assert.notEqual(widePlan, originalPlan); publish(f.envelope, widePlan);
+    assert.equal(clock.readHistoricalDeliveries(options).unproven[0].reason, 'delivery-current-source-binding-missing');
+    publish({ ...f.envelope, workspace: f.envelope.workspace.filter(row => sources.includes(row.path)) });
+    assert.equal(clock.readDeliveries(options).proven.length, 1, 'old small envelopes retain their behavior');
+    publish(f.envelope); const original = fs.readFileSync(f.source); write(f.cwd, sources[0], 'module.exports = 99;\n');
+    assert.equal(clock.readDeliveries(options).unproven[0].reason, 'delivery-current-source-changed');
+    assert.equal(clock.readHistoricalDeliveries(options).proven.length, 1, 'historical evidence never claims current acceptance');
+    fs.writeFileSync(f.source, original); publish({ ...f.envelope, code_dir: root() });
+    assert.equal(clock.readHistoricalDeliveries(options).proven.length, 0, 'foreign physical root remains refused');
   });
   test('canonical-delivery-revalidation-committed-completion-and-current-sources', () => {
     const f = deliveredFixture(), before = snapshot(f.cwd), result = clock.readDeliveries({ ...f, slices: ['S01'] });

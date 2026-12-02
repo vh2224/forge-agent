@@ -1507,4 +1507,72 @@ test('Claude update migrates only the recognized legacy statusline command with 
 });
 
 
+test('global-only preserves both project bindings and inventories real renderer operations', () => {
+  const data = fixture();
+  try {
+    const options = { ...data.options, runtime: 'both', provenance: null, deferVscodePanel: true };
+    assert.strictEqual(installer.parseArgs(['--global-only']).globalOnly, true);
+    const first = installer.install(options);
+    const other = path.join(data.root, 'Other Bound Project'), ignored = path.join(data.root, 'Ignored Cwd');
+    fs.mkdirSync(other); fs.mkdirSync(ignored);
+    fs.copyFileSync(path.join(data.projectRoot, 'AGENTS.md'), path.join(other, 'AGENTS.md'));
+    const manifestFile = path.join(data.forgeHome, 'manifest.json');
+    const prior = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    prior.adapters.codex.project_root = other;
+    prior.ownership[require('./forge-projection-ownership').keyFor(path.join(other, 'AGENTS.md'))] = 'a'.repeat(64);
+    fs.writeFileSync(manifestFile, JSON.stringify(prior, null, 2) + '\n');
+    const inventory = dir => {
+      const rows = {};
+      const visit = at => { for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+        const file = path.join(at, entry.name);
+        if (entry.isDirectory()) visit(file);
+        else rows[path.relative(dir, file)] = [fs.readFileSync(file).toString('hex'), fs.statSync(file).mtimeMs];
+      } }; visit(dir); return rows;
+    };
+    const before = [inventory(data.projectRoot), inventory(other)];
+    const projectKeys = Object.keys(prior.ownership).filter(file => [data.projectRoot, other].some(dir => { const relative = path.relative(dir, file); return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative); }));
+    const core = path.join(data.forgeHome, 'scripts', 'forge-update.js'); fs.writeFileSync(core, 'obsolete core\n');
+    const saved = new Map(), forbidden = file => typeof file === 'string' && [data.projectRoot, other, ignored].some(dir => path.resolve(file) === path.resolve(dir) || path.resolve(file).startsWith(path.resolve(dir) + path.sep));
+    for (const name of ['readFileSync', 'openSync', 'statSync', 'lstatSync', 'existsSync', 'readdirSync']) {
+      const original = fs[name]; saved.set(name, original);
+      fs[name] = function (file, ...args) { assert(!forbidden(file), 'global-only must not inspect project: ' + name); return original.call(this, file, ...args); };
+    }
+    let preview, applied;
+    try {
+      preview = installer.install({ ...options, update: true, globalOnly: true, projectRoot: ignored, cwd: ignored, dryRun: true });
+      applied = installer.install({ ...options, update: true, globalOnly: true, projectRoot: ignored, cwd: ignored });
+    } finally { for (const [name, fn] of saved) fs[name] = fn; }
+    for (const report of [preview, applied]) {
+      assert.strictEqual(report.scope, 'global-only');
+      for (const host of ['claude', 'codex']) {
+        assert.strictEqual(report.manifest.adapters[host].project_root, prior.adapters[host].project_root);
+        assert.deepStrictEqual(report.manifest.adapters[host].project_files, prior.adapters[host].project_files);
+      }
+      assert.strictEqual(report.manifest.project_root, prior.project_root);
+      for (const key of projectKeys) assert.strictEqual(report.manifest.ownership[key], prior.ownership[key]);
+      assert(report.projections.length > 0 && report.projections.every(row => row.stage === 'renderer'));
+      assert(report.projections.every(row => !Object.hasOwn(row, 'content') && !forbidden(row.destination)));
+      assert(!report.plan.some(row => row.destination && row.destination.startsWith(path.join(report.backup || '', 'project') + path.sep)));
+    }
+    assert.deepStrictEqual([inventory(data.projectRoot), inventory(other)], before, 'all project bytes and mtimes are retained');
+    assert.strictEqual(fs.readdirSync(ignored).length, 0, 'cwd must not create a replacement binding');
+    assert.strictEqual(fs.readFileSync(core, 'utf8'), fs.readFileSync(path.join(data.options.repo, 'scripts/forge-update.js'), 'utf8'));
+    assert.strictEqual(projectKeys.length > 0, true);
+    const freshProject = path.join(data.root, 'Default Project'); fs.mkdirSync(freshProject);
+    const normal = { ...options, update: true, projectRoot: freshProject };
+    const planned = installer.install({ ...normal, dryRun: true });
+    for (const filename of ['CLAUDE.md', 'AGENTS.md']) {
+      assert(planned.projections.some(row => row.op === 'write' && row.destination === path.join(freshProject, filename)));
+      assert(planned.plan.some(row => row.op === 'write' && row.stage === 'renderer' && row.destination === path.join(freshProject, filename)));
+    }
+    const installed = installer.install(normal); assert.strictEqual(installed.scope, 'project-and-global');
+    const destinations = new Set(planned.plan.filter(row => ['write', 'copy'].includes(row.op)).map(row => row.destination));
+    for (const relative of Object.keys(inventory(freshProject))) assert(destinations.has(path.join(freshProject, relative)), 'applied project file missing from preview');
+    const missingHome = path.join(data.root, 'Missing Binding');
+    assert.throws(() => installer.install({ ...options, forgeHome: missingHome, update: true, globalOnly: true }), error => error.code === 'installer-global-only-binding-required');
+    assert(!fs.existsSync(missingHome), 'binding refusal precedes core writes');
+    assert(first.manifest.adapters.claude.project_root === data.projectRoot);
+  } finally { data.cleanup(); }
+});
+
 process.stdout.write(`\n${passed} passed, 0 failed\n`);

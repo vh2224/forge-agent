@@ -344,4 +344,28 @@ test('a hung remote clone times out and removes its temporary checkout', () => {
   } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
+test('global-only remote bootstrap forwards scope and refuses unsupported sources before execution', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-global-bootstrap-'));
+  try {
+    for (const help of [LEGACY_HELP, MODERN_HELP]) {
+      let calls = 0;
+      assert.throws(() => remote.runBootstrappedUpdate(BOOTSTRAP_SOURCE, { globalOnly: true, runtime: 'both', forgeHome: root, cwd: root }, {
+        runner(command, args) { calls++; assert(args.includes('--help')); return { status: 0, stdout: help }; },
+      }), error => error.code === 'global-only-remote-unsupported');
+      assert.strictEqual(calls, 1, 'unsupported source must not reach updater or legacy installer');
+    }
+    const calls = [];
+    const report = remote.runBootstrappedUpdate(BOOTSTRAP_SOURCE, { globalOnly: true, runtime: 'both', apply: true, forgeHome: root, cwd: root }, {
+      runner(command, args, options) {
+        calls.push({ command, args, options });
+        if (args.includes('--help')) return { status: 0, stdout: MODERN_HELP + ' --global-only' };
+        assert(args.includes('--global-only')); assert.strictEqual(options.shell, false);
+        assert.strictEqual(args[args.indexOf('--runtime') + 1], 'both');
+        return { status: 0, stdout: JSON.stringify({ applied: true, installer: { scope: 'global-only' } }) };
+      },
+    });
+    assert.strictEqual(calls.length, 2); assert.strictEqual(report.installer.scope, 'global-only');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 process.stdout.write(`\n${passed} passed, 0 failed\n`);
