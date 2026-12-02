@@ -458,7 +458,7 @@ function render(options = {}) {
     throw new Error('procedure-inventory-missing: current source requires the procedures surface');
   }
   const sourceProcedures = declaresProcedures ? loadAllProcedureContexts({ cwd: root.repo, forgeHome: root.repo }) : [];
-  const procedureContext = declaresProcedures
+  const procedureContext = declaresProcedures && !options.globalOnly
     ? loadAllProcedureContexts({ cwd: root.projectRoot, forgeHome: root.repo,
       requiredPhases: sourceProcedures.map(procedure => procedure.phase) }).find(context => context.phase === 'distribution') : null;
   const add = (sourceId, source, destination, content, kind) => artifacts.push({ source_id: sourceId, source, destination, content: norm(content), newline: 'lf', kind });
@@ -475,7 +475,7 @@ function render(options = {}) {
   // managed block owns routing, personal, entry and communication together, so
   // the installer's later sync replaces that same span without duplicate prose.
   const standing = require('./forge-instructions');
-  add('codex-instructions', 'AGENTS.md', path.join(root.projectRoot, 'AGENTS.md'), interaction.sync(instructions + '\n' + standing.renderEntryBlock() + '\n', { compact: true }).content, 'instructions');
+  if (!options.globalOnly) add('codex-instructions', 'AGENTS.md', path.join(root.projectRoot, 'AGENTS.md'), interaction.sync(instructions + '\n' + standing.renderEntryBlock() + '\n', { compact: true }).content, 'instructions');
   for (const file of agentFiles) {
     const name = path.basename(file, '.md');
     const source = rewriteMarkdown(fs.readFileSync(file, 'utf8'));
