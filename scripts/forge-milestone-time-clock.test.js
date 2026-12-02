@@ -81,10 +81,10 @@ function fixtureCurrentHash(cwd, relative) {
   const bytes = fs.readFileSync(path.join(cwd, relative));
   return { ok: true, hash: crypto.createHash('sha1').update(Buffer.from(`blob ${bytes.length}\0`)).update(bytes).digest('hex') };
 }
-function deliveredFixture({ sources = ['scripts/result.js'], dirtyMetadata = [] } = {}) {
+function deliveredFixture({ sources = ['scripts/result.js'], dirtyMetadata = [], sourceContents = {} } = {}) {
   const f = setup(), cwd = f.cwd;
   const source = write(cwd, 'scripts/result.js', 'module.exports = 1;\n');
-  for (const relative of sources.filter(p => p !== 'scripts/result.js')) write(cwd, relative, 'module.exports = 1;\n');
+  for (const relative of sources.filter(p => p !== 'scripts/result.js')) write(cwd, relative, sourceContents[relative] ?? 'module.exports = 1;\n');
   const planRef = '.gsd/milestones/M001/slices/S01/S01-PLAN.md';
   let plan = '---\nid: S01\nwrites:\n  - scripts/result.js\nmust_haves:\n  truths:\n    - observable fixture behavior\n  artifacts:\n    - path: scripts/result.js\n      provides: result\n      min_lines: 1\n  key_links: []\nexpected_output:\n  - scripts/result.js\n---\n';
   plan = plan.replace('writes:\n  - scripts/result.js', 'writes:\n' + sources.map(p => '  - ' + p).join('\n'));
@@ -899,6 +899,41 @@ try {
     const load = (cache, cwd, file, limit = MB) => cacheApi.deliverySource({ deliveryCache: cache }, cwd, file, limit);
     const revalidate = cache => cacheApi.revalidateDeliveryCache({ deliveryCache: cache });
     const rejected = fn => assert.throws(fn, error => error.code === 'delivery-source-limit');
+    test('binary-declared-delivery-completes-and-current-source-drift-is-rejected', () => {
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX2kAAAAASUVORK5CYII=', 'base64');
+      const f = deliveredFixture({ sources: ['scripts/result.js', 'evidence/result.png'], sourceContents: { 'evidence/result.png': png } });
+      assert.equal(clock.readDeliveries(f).proven.length, 1, 'canonical completion and strict current proof accept binary bytes');
+      assert.deepEqual(fs.readFileSync(path.join(f.cwd, 'evidence/result.png')), png, 'proof is readonly');
+      write(f.cwd, 'evidence/result.png', Buffer.concat([png, Buffer.from([0xff])]));
+      assert.equal(clock.readDeliveries(f).unproven[0].reason, 'delivery-current-source-changed');
+    });
+    test('binary-cache-reread-and-text-upgrades-preserve-encoding-and-byte-limits', () => {
+      const cwd = fs.realpathSync.native(root()), cache = cacheApi.createEndpointDeliveryCaches().current;
+      const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const raw = (file, limit = MB) => cacheApi.deliverySource({ deliveryCache: cache }, cwd, file, limit, false, true);
+      write(cwd, 'image.png', bytes);
+      assert.equal(raw('image.png').sha256, hash(bytes)); revalidate(cache);
+      const counters = { ...cache.endpointBudget };
+      assert.throws(() => raw('image.png', bytes.length - 1), e => e.code === 'delivery-source-limit');
+      assert.deepEqual(cache.endpointBudget, counters);
+      write(cwd, 'image.png', Buffer.from([0xff, ...bytes.subarray(1)]));
+      assert.throws(() => revalidate(cache), e => e.code === 'clock-source-unstable');
+      write(cwd, 'image.png', bytes); revalidate(cache);
+      for (const json of [false, true]) {
+        const file = json ? 'invalid.json' : 'invalid.md';
+        write(cwd, file, Buffer.from([0x22, 0xff, 0x22])); raw(file);
+        assert.throws(() => cacheApi.deliverySource({ deliveryCache: cache }, cwd, file, MB, json), e => e.code === 'clock-source-encoding');
+        const fresh = cacheApi.createEndpointDeliveryCaches().history;
+        assert.throws(() => cacheApi.deliverySource({ deliveryCache: fresh }, cwd, file, MB, json), e => e.code === 'clock-source-encoding');
+      }
+      write(cwd, 'valid.json', '{"ok":true}\n'); raw('valid.json');
+      assert.deepEqual(cacheApi.deliverySource({ deliveryCache: cache }, cwd, 'valid.json', MB, true).value, { ok: true });
+      write(cwd, 'invalid-syntax.json', '{'); raw('invalid-syntax.json');
+      assert.throws(() => cacheApi.deliverySource({ deliveryCache: cache }, cwd, 'invalid-syntax.json', MB, true), e => e.code === 'clock-source-json-invalid');
+      write(cwd, 'large.bin', Buffer.alloc(MB + 1, 0xff));
+      assert.throws(() => raw('large.bin'), e => e.code === 'clock-source-limit');
+      assert.throws(() => raw('../outside'), e => e.code === 'clock-path-invalid');
+    });
     test('endpoint-split-cache-real-six-plus-six-MiB-and-cache-hits', () => {
       const cwd = fs.realpathSync.native(root()), pair = cacheApi.createEndpointDeliveryCaches();
       for (let i = 0; i < 6; i++) { const file = 'history/' + i; write(cwd, file, Buffer.alloc(MB, 120)); assert.equal(load(pair.history, cwd, file).bytes, MB); }

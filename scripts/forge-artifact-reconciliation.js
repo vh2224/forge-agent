@@ -45,7 +45,7 @@ function lock(manifest, acquisitionBudget) {
   const handle = require('./forge-lock').acquireProcessSync(directory, 'publication',
     { retries: 1, ...(acquisitionBudget ? { retries: acquisitionBudget.remaining_attempts || 1, acquisitionBudget } : {}) });
   const guard = Object.freeze({ release() { heldLocks.delete(guard); return handle.release(); } });
-  heldLocks.set(guard, manifest.owner);
+  heldLocks.set(guard, { owner: manifest.owner, handle });
   return guard;
 }
 function withOwnerLock(owner, callback, guard) {
@@ -53,7 +53,7 @@ function withOwnerLock(owner, callback, guard) {
   const windows = require('./forge-owner-transport-window');
   if (guard === undefined) guard = windows.currentPublicationGuard(owner, true);
   if (guard !== undefined) {
-    if (heldLocks.get(guard) !== owner) fail('reconciliation-lock-handle-required');
+    lock.assertHeld(owner, guard);
     windows.assertMutationAllowed(owner);
     return callback();
   }
@@ -64,8 +64,17 @@ function withOwnerLock(owner, callback, guard) {
 // A forged withPublicationContext handle is still rejected by this WeakMap.
 Object.defineProperty(lock, 'assertGuard', { value(owner, guard) {
   owner = roots.realDirectory(owner);
-  if (heldLocks.get(guard) !== owner) fail('reconciliation-lock-handle-required');
+  lock.assertHeld(owner, guard);
   require('./forge-owner-transport-window').assertMutationAllowed(owner);
+  return true;
+} });
+// Only liveness, for the narrow interval after acquiring the window lock and
+// before publishing binding.json. Full mutation policy remains at admission.
+Object.defineProperty(lock, 'assertHeld', { value(owner, guard) {
+  owner = roots.realDirectory(owner);
+  const held = guard && heldLocks.get(guard);
+  if (!held || held.owner !== owner || !require('./forge-lock').assertOwned(held.handle))
+    fail('reconciliation-lock-handle-required');
   return true;
 } });
 function verifyProof(manifest, proof) {
