@@ -211,6 +211,7 @@ function bootstrapArgs(source, input = {}, support = {}) {
   pushFlag(args, '--codex-home', input.codexHome);
   pushFlag(args, '--project-root', input.projectRoot);
   pushFlag(args, '--capability-timeout', input.capabilityTimeout);
+  if (input.globalOnly) args.push('--global-only');
   if (input.noModelProbe) args.push('--no-model-probe');
   if (input.migrateLegacy) args.push('--migrate-legacy');
   if (input.withApp) args.push('--with-app');
@@ -281,6 +282,7 @@ function compatInstallerArgs(source, input = {}, runtime) {
   pushFlag(args, '--codex-home', input.codexHome);
   pushFlag(args, '--project-root', input.projectRoot);
   pushFlag(args, '--capability-timeout', input.capabilityTimeout);
+  if (input.globalOnly) args.push('--global-only');
   if (input.noModelProbe) args.push('--no-model-probe');
   if (input.migrateLegacy) args.push('--migrate-legacy');
   if (input.withApp) args.push('--with-app');
@@ -343,6 +345,9 @@ function runBootstrappedUpdate(source, input = {}, dependencies = {}) {
   const provenance = { remote: source.remote, channel: source.channel, ref: source.ref, tag: source.tag, sha: source.sha, declared_version: source.declared_version, version_matches_ref: source.version_matches_ref };
   // One --help probe answers both questions: local mode and panel support.
   const help = probeHelp(source, runner);
+  if (input.globalOnly && (help === null || !/--global-only/.test(help))) {
+    throw Object.assign(new Error('global-only-remote-unsupported'), { code: 'global-only-remote-unsupported' });
+  }
   if (help === null || !/--source local/.test(help)) {
     return markPanelUnsupported(runCompatBootstrap(source, input, dependencies, provenance), input, 'compat-bootstrap');
   }

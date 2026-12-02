@@ -133,7 +133,7 @@ async function runNative(){
 
 // Private original-module DATA backend; it cannot mint a production witness.
 async function runBootData(){
- const Module=require('module'),crypto=require('crypto'),f=lab.fixture(),saved={...process.env},copies=new Map(),state={boot:7,uptime:'600000',machine:'1'.repeat(64),secret:Buffer.alloc(32,9)};let windowCap=null;
+ const Module=require('module'),crypto=require('crypto'),f=lab.fixture(),saved={...process.env},copies=new Map(),state={boot:7,uptime:'600000',machine:'1'.repeat(64),secret:Buffer.alloc(32,9),keyReads:0,revoked:false};let windowCap=null;
  const load=name=>{if(copies.has(name))return copies.get(name).exports;const file=path.join(__dirname,name+'.js'),m=new Module(file+'#private-boot-DATA',module);m.filename=file;m.paths=Module._nodeModulePaths(__dirname);copies.set(name,m);const realRequire=Module.createRequire(file);m.require=id=>id==='./forge-native-boot-recovery'?load('forge-native-boot-recovery'):id==='./forge-owner-window-recovery'?load('forge-owner-window-recovery'):id==='./forge-owner-transport-window'?load('forge-owner-transport-window'):id==='./forge-native-host-profile'?profileFacade:realRequire(id);let text=fs.readFileSync(file,'utf8');
   if(name==='forge-native-boot-recovery'){
    const replaceFunction=(begin,end,value)=>{const at=text.indexOf(begin),finish=text.indexOf(end,at);assert(at>=0&&finish>at);text=text.slice(0,at)+value+'\n'+text.slice(finish);};
@@ -142,12 +142,13 @@ async function runBootData(){
    text+='\nmodule.exports.__DATA={trustedWindowsRuntime,readAnchor};\n';m.__fixture={observe:scope=>({machine_sha256:state.machine,sid_sha256:'2'.repeat(64),boot_id:state.boot,uptime_ms:state.uptime,root_identity_sha256:roots.digest([scope.owner,...scope.code_states.map(r=>r.path)].map(p=>{const s=fs.lstatSync(p,{bigint:true});return{path:p,dev:String(s.dev),ino:String(s.ino),birth:String(s.birthtimeNs)};})),processes:[{pid:1001,started:'2001',sid:'fixture-user'},{pid:process.pid,started:'3001',sid:'fixture-user'}]}),key:()=>Buffer.from(state.secret)};
    // Preserve actual processFact and use its exact expected SID digest.
    m.__fixture.observe=(original=>scope=>({...original(scope),sid_sha256:roots.digest(Buffer.from('fixture-user'))}))(m.__fixture.observe);
+   m.__fixture.key=()=>{state.keyReads++;return Buffer.from(state.secret);};
   }
   m._compile(text,file);return m.exports;
  };
  // Like the real profile read prelude, admission re-enters the owner mutation guard: it must
  // never observe a window lock directory whose binding.json is not yet written.
- const profileToken=Object.freeze({}),profileFacade={assertActivityAdmission(handle,request){assert.strictEqual(handle,profileToken);assert.strictEqual(request.contextRoot,f.owner);copies.get('forge-owner-transport-window')?.exports.withMutation(f.owner,()=>true);return{profile_id:'claude-agent-files-foreground-v1',live_relay_reference:relay};}};let relay;
+ const profileToken=Object.freeze({}),profileFacade={assertCapabilityAdmission(handle){assert.strictEqual(handle,profileToken);assert(!state.revoked,'DATA profile revoked');return{profile_id:'claude-agent-files-foreground-v1'};},assertActivityAdmission(handle,request){this.assertCapabilityAdmission(handle);assert.strictEqual(request.contextRoot,f.owner);copies.get('forge-owner-transport-window')?.exports.withMutation(f.owner,()=>true);return{profile_id:'claude-agent-files-foreground-v1',live_relay_reference:relay};}};let relay;
  try{
   const home=path.join(f.dir,'home');fs.mkdirSync(home);Object.assign(process.env,{HOME:home,USERPROFILE:home,FORGE_HOME:path.resolve(__dirname,'..'),FORGE_NATIVE_HOST_PID:'1001',FORGE_NATIVE_HOST_STARTED:'2001'});
   const q=require('./forge-issues-429-432.test').activityRequest(f,'claude');q.route={...q.route,worker_mode:'native',resolved_worker_engine:'claude',model:'claude-opus-5-5',model_resolved:'claude-opus-5-5',host_runtime:'claude'};
@@ -157,7 +158,36 @@ async function runBootData(){
   put(q.resultFile+'.receipt.json',{phase:'failed',dispatch_id:q.dispatchId,fingerprint,recovery_identity_sha256:recoveryIdentity,failure:{provider_called:false}});put(path.join(directory,'retained.capture'),'unchanged private bytes');
   const boot=load('forge-native-boot-recovery'),w=load('forge-owner-transport-window'),r=load('forge-owner-window-recovery'),realBoot=require('./forge-native-boot-recovery');
   assert.throws(()=>realBoot.createEnrollment({},q),/native-host-profile-required/);assert.throws(()=>realBoot.sealEnrollment({},{}),/native-boot-enrollment-required/);assert.throws(()=>realBoot.consumeFencedWitness({},{}),/native-boot-witness-required/);
-  const enrollment=boot.createEnrollment(profileToken,q);assert.throws(()=>realBoot.sealEnrollment(enrollment,{}),/native-boot-enrollment-required/,'DATA enrollment is not a production capability');assert.throws(()=>boot.sealEnrollment(enrollment,{owner:f.owner,binding:{...binding,owner:f.owner},metadata:{generation:'g',owner_token:'t'}}),/native-boot-enrollment-required/,'an enrollment is sealed only after its admission');windowCap=w.open(f.owner,binding,enrollment);const seen=w.observed(f.owner),anchor=seen.binding.native_boot_anchor;assert(anchor&&anchor.mac.length===64);assert.throws(()=>w.open(f.owner,{...binding,native_boot_anchor:anchor}),/native-boot-anchor-input-forbidden/);
+  const locks=require('./forge-lock'),draft={...binding,owner:f.owner},newAdmission=()=>boot.admitEnrollment(boot.createEnrollment(profileToken,q),{owner:f.owner,binding:draft});
+  const noKey=(operation,pattern,label)=>{const before=state.keyReads;assert.throws(operation,pattern,label);assert.equal(state.keyReads,before,label+' refuses before key/MAC');};
+  noKey(()=>newAdmission(),/reconciliation-lock-handle-required/,'admission requires actual mutation guard');
+  let stale;w.withMutation(f.owner,()=>{stale=newAdmission();});
+  w.withMutation(f.owner,()=>noKey(()=>boot.sealEnrollment(stale,{owner:f.owner,binding:draft}),/native-boot-enrollment-guard/,'released and reacquired guard'));
+  noKey(()=>boot.sealEnrollment(stale,{owner:f.owner,binding:draft}),/native-boot-enrollment-required/,'failed consume invalidates admission');
+  w.withMutation(f.owner,guard=>{
+   const revoked=newAdmission();guard.release();
+   noKey(()=>boot.sealEnrollment(revoked,{owner:f.owner,binding:draft}),/reconciliation-lock-handle-required/,'revoked current guard');
+  });
+  w.withMutation(f.owner,()=>{
+   for(const options of [undefined,null]){const missing=newAdmission();noKey(()=>boot.sealEnrollment(missing,options),/native-boot-enrollment-required/,'missing consume options');noKey(()=>boot.sealEnrollment(missing,{owner:f.owner,binding:draft}),/native-boot-enrollment-required/,'missing-options consume invalidates admission');}
+   const changed=newAdmission();noKey(()=>boot.sealEnrollment(changed,{owner:f.owner,binding:{...draft,dispatch_id:'different'}}),/native-boot-enrollment-required/,'changed request binding');
+   noKey(()=>boot.sealEnrollment(changed,{owner:f.owner,binding:draft}),/native-boot-enrollment-required/,'request mismatch consumes admission');
+   const cloned=newAdmission();noKey(()=>boot.sealEnrollment({...cloned},{owner:f.owner,binding:draft}),/native-boot-enrollment-required/,'copied admission');
+   const wrongOwner=newAdmission();noKey(()=>boot.sealEnrollment(wrongOwner,{owner:f.a,binding:draft}),/native-boot-enrollment-required/,'different owner');
+   const metadataOnly=newAdmission();noKey(()=>boot.sealEnrollment(metadataOnly,{owner:f.owner,binding:draft,metadata:{generation:'g',owner_token:'t'}}),/lock-owned-handle-required/,'caller metadata is not owned lock');
+   const copiedLock=newAdmission(),revokedProfile=newAdmission(),positive=newAdmission(),releasedLock=newAdmission();
+   const lock=locks.acquireSync(w.controlRoot(f.owner),'owner-transport-window',{allowStaleRecovery:false,retries:1});
+   try{
+    // No profile read prelude or nested withMutation is permitted in this interval.
+    noKey(()=>boot.sealEnrollment(copiedLock,{owner:f.owner,binding:draft,lock:{...lock}}),/lock-owned-handle-required/,'copied genuine lock metadata');
+    noKey(()=>boot.sealEnrollment(copiedLock,{owner:f.owner,binding:draft,lock}),/native-boot-enrollment-required/,'copied-lock failure consumes admission');
+    state.revoked=true;try{noKey(()=>boot.sealEnrollment(revokedProfile,{owner:f.owner,binding:draft,lock}),/DATA profile revoked/,'revoked profile');}finally{state.revoked=false;}
+    const before=state.keyReads;assert.equal(boot.sealEnrollment(positive,{owner:f.owner,binding:draft,lock}).mac.length,64);assert.equal(state.keyReads,before+1,'same live guard and real lock can seal');
+    noKey(()=>boot.sealEnrollment(positive,{owner:f.owner,binding:draft,lock}),/native-boot-enrollment-required/,'successful admission replay');
+   }finally{lock.release();}
+   noKey(()=>boot.sealEnrollment(releasedLock,{owner:f.owner,binding:draft,lock}),/lock-owned-handle-required/,'released window lock');
+  });
+  const enrollment=boot.createEnrollment(profileToken,q);assert.throws(()=>realBoot.sealEnrollment(enrollment,{}),/native-boot-enrollment-required/,'DATA enrollment is not a production capability');assert.throws(()=>boot.sealEnrollment(enrollment,{owner:f.owner,binding:draft,metadata:{generation:'g',owner_token:'t'}}),/native-boot-enrollment-required/,'an enrollment is sealed only after its admission');windowCap=w.open(f.owner,binding,enrollment);const seen=w.observed(f.owner),anchor=seen.binding.native_boot_anchor;assert(anchor&&anchor.mac.length===64);assert.throws(()=>w.open(f.owner,{...binding,native_boot_anchor:anchor}),/native-boot-anchor-input-forbidden/);
   assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-later-epoch-required/,'same boot cannot release');state.boot=8;state.uptime='600000';assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-uptime-not-regressed/,'late verification fails even after simulated restart');state.uptime='1000';state.machine='9'.repeat(64);assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-machine-or-roots-changed/);state.machine='1'.repeat(64);
   const key=Buffer.from(state.secret);state.secret=Buffer.alloc(32,7);assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-anchor-authentication/,'copied data without original private key fails');state.secret=key;
   const file=path.join(require('./forge-lock').lockPath(w.controlRoot(f.owner),'owner-transport-window'),'binding.json'),original=fs.readFileSync(file);const corrupt=JSON.parse(original);corrupt.native_boot_anchor.payload.uptime_ms='900000';put(file,corrupt);assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-anchor-authentication/);fs.writeFileSync(file,original);

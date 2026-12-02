@@ -17,6 +17,8 @@ const CLOCK_POLICY = Object.freeze({ id: 'forge-milestone-time-clock', version: 
 const FORECAST_POLICY = Object.freeze({ id: 'forge-milestone-time-forecast', version: 1 });
 const DELIVERY_PROOF_MODES = Object.freeze(['current-source-strict', 'historical-delivery']);
 const MAX_JSON = 1024 * 1024;
+// Full dirty metadata is distinct from positive declared-source evidence.
+const MAX_CAPTURE_WORKSPACE_ROWS = 65536, MAX_CAPTURE_SOURCES = 256;
 function fail(code) { throw Object.assign(new Error(code), { code }); }
 function hash(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex'); }
 function instant(value) {
@@ -214,7 +216,8 @@ function validateCurrentSources(options, envelope, fullScope) {
 function historicalCapture(options, reference, read, fullScope, expected) {
   const envelope = read.value;
   const { codeRoot, scope, globs } = captureScope(options, envelope, fullScope);
-  if (!Array.isArray(envelope?.workspace) || envelope.workspace.length > 256
+  if (!Array.isArray(envelope?.workspace) || envelope.workspace.length > MAX_CAPTURE_WORKSPACE_ROWS
+      || scope.length > MAX_CAPTURE_SOURCES
       || !sameRoot(envelope.code_dir, codeRoot)) fail('delivery-current-source-binding-missing');
   const capturedAt = instant(envelope.captured_at);
   if (!Number.isFinite(capturedAt) || capturedAt > options.completionAt) fail('delivery-capture-time-invalid');

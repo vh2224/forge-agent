@@ -31,6 +31,7 @@ function parseArgs(argv = process.argv.slice(2), env = process.env) {
     else if (arg === '--claude-home') options.claudeHome = path.resolve(argv[++i] || '');
     else if (arg === '--codex-home') options.codexHome = path.resolve(argv[++i] || '');
     else if (arg === '--project-root') options.projectRoot = path.resolve(argv[++i] || '');
+    else if (arg === '--global-only') options.globalOnly = true;
     else if (arg === '--apply') options.apply = true;
     else if (arg === '--dry-run') options.apply = false;
     else if (arg === '--json') options.json = true;
@@ -261,6 +262,7 @@ function update(input = {}, dependencies = {}) {
     claudeHome: input.claudeHome,
     codexHome: input.codexHome,
     projectRoot: input.projectRoot,
+    globalOnly: input.globalOnly,
     platform: input.platform,
     env: input.env,
     binaries: input.binaries,
@@ -290,6 +292,9 @@ function update(input = {}, dependencies = {}) {
   // detached refresh from republishing the superseded verdict.
   let cache_invalidation;
   try {
+    if (input.globalOnly) {
+      cache_invalidation = { invalidated: false, reason: 'global-only-project-context-preserved' };
+    } else {
     const invalidate = dependencies.invalidateUpdateCache
       || updateCheck.invalidateCache;
     const resolveContext = dependencies.resolveUpdateContext
@@ -302,6 +307,7 @@ function update(input = {}, dependencies = {}) {
       readPrefs: dependencies.readPrefs,
     });
     cache_invalidation = invalidate(consumerContext);
+    }
   } catch (_) {
     cache_invalidation = { invalidated: false, reason: 'invalidation-failed' };
   }
@@ -399,7 +405,7 @@ function run(argv = process.argv.slice(2), write = process.stdout.write.bind(pro
   try {
     const options = parseArgs(argv);
     if (options.help) {
-      write('Usage: forge-update.js [--runtime claude|codex|both] [--apply|--dry-run] [--channel stable|master] [--remote HTTPS_URL] [--json] [--no-model-probe] [--capability-timeout MS] [--migrate-legacy] [--with-app] [--with-vscode-panel|--without-vscode-panel]\n       forge-update.js --source local --repo DIR [demais opções]\n');
+      write('Usage: forge-update.js [--runtime claude|codex|both] [--apply|--dry-run] [--global-only] [--channel stable|master] [--remote HTTPS_URL] [--json] [--no-model-probe] [--capability-timeout MS] [--migrate-legacy] [--with-app] [--with-vscode-panel|--without-vscode-panel]\n       forge-update.js --source local --repo DIR [demais opções]\n');
       return 0;
     }
     borrowLoginPath({ runtime: options.runtime });

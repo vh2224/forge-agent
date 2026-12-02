@@ -663,4 +663,21 @@ test('cache invalidation failure does not mask a successful applied update', () 
   } finally { data.cleanup(); }
 });
 
+test('global-only update flag reaches installer without adopting consumer context', () => {
+  const data = fixture();
+  try {
+    assert.strictEqual(updater.parseArgs(['--global-only', '--apply']).globalOnly, true);
+    let calls = 0, contextReads = 0, invalidations = 0;
+    const dependencies = {
+      install(options) { calls++; assert.strictEqual(options.globalOnly, true); assert.strictEqual(options.runtime, 'both'); return { ok: true, changed: true, backup: null, scope: 'global-only', plan: [], manifest: {} }; },
+      resolveUpdateContext() { contextReads++; throw Error('project context forbidden'); },
+      invalidateUpdateCache() { invalidations++; throw Error('project cache forbidden'); },
+    };
+    const report = updater.update({ ...data, runtime: 'both', globalOnly: true, apply: true }, dependencies);
+    assert.strictEqual(report.applied, true); assert.strictEqual(calls, 1);
+    assert.strictEqual(contextReads, 0); assert.strictEqual(invalidations, 0);
+    assert.deepStrictEqual(report.cache_invalidation, { invalidated: false, reason: 'global-only-project-context-preserved' });
+  } finally { data.cleanup(); }
+});
+
 process.stdout.write(`\n${passed} passed, 0 failed\n`);

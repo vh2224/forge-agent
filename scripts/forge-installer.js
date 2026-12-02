@@ -27,6 +27,7 @@ function parseArgs(argv = process.argv.slice(2)) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--runtime') result.runtime = argv[++i] || '';
+    else if (arg === '--global-only') result.globalOnly = true;
     else if (arg === '--update') result.update = true;
     else if (arg === '--dry-run') result.dryRun = true;
     else if (arg === '--no-model-probe') result.noModelProbe = true;
@@ -142,13 +143,13 @@ function readJsonIfPresent(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return null; }
 }
 
-function projectionComplete(paths, host, projectRoot) {
+function projectionComplete(paths, host, projectRoot, globalOnly = false) {
   const manifestFile = path.join(paths.adapters[host], 'manifest.json');
   const manifest = readJsonIfPresent(manifestFile);
   if (!manifest || manifest.runtime !== host || !Array.isArray(manifest.files)) return false;
   if (Array.isArray(manifest.conflicts) && manifest.conflicts.length > 0) return false;
   const homeComplete = manifest.files.every((relative) => exists(path.join(paths.runtimeHomes[host], relative)));
-  const projectComplete = !Array.isArray(manifest.project_files)
+  const projectComplete = globalOnly || !Array.isArray(manifest.project_files)
     || manifest.project_files.every((relative) => exists(path.join(projectRoot, relative)));
   return homeComplete && projectComplete;
 }
@@ -433,8 +434,18 @@ function install(input = {}) {
   const plan = [];
   let panelStateBackupFailure = null;
   const selected = selectedRuntimes(runtime);
-  const projectRoot = path.resolve(options.projectRoot || options.cwd || process.cwd());
-  if (declaresProcedures) {
+  const priorManifest = readJsonIfPresent(paths.shared.manifest) || {};
+  if (options.globalOnly !== undefined && typeof options.globalOnly !== 'boolean') {
+    throw Object.assign(new Error('installer-global-only-invalid'), { code: 'installer-global-only-invalid' });
+  }
+  if (options.globalOnly && selected.some(host => typeof priorManifest.adapters?.[host]?.project_root !== 'string'
+      || !path.isAbsolute(priorManifest.adapters[host].project_root) || !Array.isArray(priorManifest.adapters[host].project_files))) {
+    throw Object.assign(new Error('installer-global-only-binding-required'), { code: 'installer-global-only-binding-required' });
+  }
+  const projectRoot = path.resolve(options.globalOnly
+    ? priorManifest.project_root || priorManifest.adapters[selected[0]].project_root
+    : options.projectRoot || options.cwd || process.cwd());
+  if (declaresProcedures && !options.globalOnly) {
     // A later host's oversize file must not leave an earlier host compacted.
     // Preflight before backups, core copying or generated project projections.
     const instructionSource = require('./forge-instructions');
@@ -446,7 +457,7 @@ function install(input = {}) {
       }
     }
   }
-  if (declaresProcedures) loadAllProcedureContexts({ cwd: projectRoot, forgeHome: repo,
+  if (declaresProcedures && !options.globalOnly) loadAllProcedureContexts({ cwd: projectRoot, forgeHome: repo,
     requiredPhases: procedures.map(procedure => procedure.phase) });
   const capabilities = capabilityReport(repo, runtime, options);
   if (capabilities && !capabilities.ok && !options.dryRun) {
@@ -462,7 +473,7 @@ function install(input = {}) {
   }
   const coreAlready = exists(paths.forgeHome) && coreFiles.length > 0 && coreFiles.every((item) => exists(path.join(paths.forgeHome, item)));
   const installComplete = coreAlready && exists(paths.shared.version) && exists(paths.shared.prefs)
-    && selected.every((host) => projectionComplete(paths, host, projectRoot));
+    && selected.every((host) => projectionComplete(paths, host, projectRoot, options.globalOnly));
   // An explicit panel flag bypasses the shortcut exactly like --with-app; a
   // recorded opt-in alone is reported as deferred without touching the CLI.
   if (installComplete && !options.update && !options.dryRun && !options.withApp && !options.vscodePanel) {
@@ -513,10 +524,12 @@ function install(input = {}) {
       path.join(paths.claudeHome, 'settings.local.json'),
     ].map((file) => path.resolve(file)))];
     retireLegacyScripts(legacyScripts, backupRoot, plan, options, { inventory: scriptInventory, settingsFiles, repo });
-    const projectFiles = [];
-    if (selected.includes('claude')) projectFiles.push(path.join(projectRoot, 'CLAUDE.md'));
-    if (selected.includes('codex')) projectFiles.push(path.join(projectRoot, 'AGENTS.md'));
-    backupExisting(projectFiles, path.join(backupRoot, 'project'), plan, options);
+    if (!options.globalOnly) {
+      const projectFiles = [];
+      if (selected.includes('claude')) projectFiles.push(path.join(projectRoot, 'CLAUDE.md'));
+      if (selected.includes('codex')) projectFiles.push(path.join(projectRoot, 'AGENTS.md'));
+      backupExisting(projectFiles, path.join(backupRoot, 'project'), plan, options);
+    }
   }
 
   // Shared core is copied exactly once into Forge home. Existing prefs are
@@ -561,12 +574,12 @@ function install(input = {}) {
   // The ownership record is read BEFORE rendering and written back after: it is
   // the only proof of ownership a format without comment syntax can have, so a
   // run that forgets to carry it forward re-freezes every JSON projection.
-  const priorManifest = readJsonIfPresent(paths.shared.manifest) || {};
   const priorOwnership = priorManifest.ownership && typeof priorManifest.ownership === 'object' ? priorManifest.ownership : {};
   const generated = generateProjections({
     repo,
     runtime,
     projectRoot,
+    globalOnly: options.globalOnly,
     claudeHome: paths.runtimeHomes.claude,
     codexHome: paths.runtimeHomes.codex,
     forgeHome: paths.forgeHome,
@@ -581,6 +594,23 @@ function install(input = {}) {
     // null disables the release rung; an object is an injected resolver (tests).
     provenance: options.provenance,
   });
+  const projections = [];
+  for (const host of selected) {
+    const report = generated.reports[host], conflicts = report.conflicts || [];
+    const conflictPaths = new Set(conflicts.map(row => path.resolve(row.destination)));
+    const record = (entry, op, reason) => {
+      const operation = { op, stage: 'renderer', runtime: host, destination: entry.destination, reason,
+        ...(typeof entry.source === 'string' ? { source: entry.source } : {}),
+        ...(typeof entry.source_id === 'string' ? { source_id: entry.source_id } : {}),
+        ...(typeof entry.kind === 'string' ? { kind: entry.kind } : {}),
+        ...(options.dryRun ? { dry_run: true } : {}) };
+      projections.push(operation); plan.push(operation);
+    };
+    for (const row of report.written || []) record(row, 'write', row.reason || 'renderer-generated');
+    for (const row of report.preserved || []) if (!conflictPaths.has(path.resolve(row.destination))) record(row, 'preserve', row.reason || 'renderer-preserved');
+    for (const row of report.self_sourced || []) record(row, 'skip', row.reason || 'renderer-self-source');
+    for (const row of conflicts) record(row, 'conflict', row.reason || 'renderer-conflict');
+  }
   // Observe only after host projection. This report is deliberately separate
   // from every persisted manifest and never changes the operator's selection.
   const presentation = require('./forge-presentation-prefs').inspectPresentationPrefs({ ...options, runtimes: selected });
@@ -588,7 +618,7 @@ function install(input = {}) {
   // This owns only its separate marker span; self-sourced repo files stay intact.
   const interaction = require('./forge-interaction');
   const instructionFiles = [];
-  for (const host of selected) {
+  for (const host of options.globalOnly ? [] : selected) {
     const file = path.join(projectRoot, host === 'codex' ? 'AGENTS.md' : 'CLAUDE.md');
     const report = generated.reports[host];
     if ((report.self_sourced || []).some((entry) => entry.destination === file)) continue;
@@ -629,14 +659,15 @@ function install(input = {}) {
     const conflictDestinations = new Set(conflicts.map((item) => path.resolve(item.destination)));
     const managed = artifacts.filter((item) => !conflictDestinations.has(path.resolve(item.destination)));
     const files = [...new Set(managed.filter((item) => inside(home, item.destination)).map((item) => path.relative(home, item.destination).replace(/\\/g, '/')))].sort();
-    const projectFiles = [...new Set(managed.filter((item) => inside(projectRoot, item.destination)).map((item) => path.relative(projectRoot, item.destination).replace(/\\/g, '/')))].sort();
+    const projectFiles = options.globalOnly ? priorManifest.adapters[host].project_files
+      : [...new Set(managed.filter((item) => inside(projectRoot, item.destination)).map((item) => path.relative(projectRoot, item.destination).replace(/\\/g, '/')))].sort();
     // Destinations that were a permanent `user_owned` conflict until repo history
     // proved the bytes were ours. Recorded so the transition is visible in the
     // manifest and not only in one run's stdout.
     const adopted = report ? (report.written || []).filter((item) => item.reason === 'release-adopted').map((item) => item.destination) : [];
     const selfSourced = report ? (report.self_sourced || []).map((item) => item.destination) : [];
     const questionConfig = artifacts.find(item => item.kind === 'config');
-    adapterManifest[host] = { home, project_root: projectRoot, files, project_files: projectFiles, conflicts, adopted, self_sourced: selfSourced,
+    adapterManifest[host] = { home, project_root: options.globalOnly ? priorManifest.adapters[host].project_root : projectRoot, files, project_files: projectFiles, conflicts, adopted, self_sourced: selfSourced,
       ...(host === 'codex' ? { questions: { ...report.question_capability, setting_reason: questionConfig && questionConfig.question_reason } } : {}),
     };
     writeText(path.join(root, 'manifest.json'), JSON.stringify({ runtime: host, version: VERSION, files, project_files: projectFiles, conflicts, adopted, self_sourced: selfSourced }, null, 2) + '\n', plan, options);
@@ -683,7 +714,7 @@ function install(input = {}) {
   const manifest = {
     version: VERSION,
     runtime: installedHosts.length === 2 ? 'both' : (installedHosts[0] || runtime),
-    project_root: projectRoot,
+    project_root: options.globalOnly ? priorManifest.project_root : projectRoot,
     ...(sourceProvenance ? { source_remote: sourceProvenance } : { source_repo: repo }),
     core: coreFiles.concat(['VERSION', 'forge-agent-prefs.jsonc']).sort(),
     procedures: procedures.map(({ content, ...metadata }) => metadata),
@@ -702,7 +733,7 @@ function install(input = {}) {
   }));
   const backupPath = path.resolve(backupRoot);
   const hasBackup = options.update && plan.some((entry) => entry.destination && (path.resolve(entry.destination) === backupPath || path.resolve(entry.destination).startsWith(`${backupPath}${path.sep}`)));
-  return { ok: true, changed: plan.some((entry) => entry.op === 'copy' || entry.op === 'write' || entry.op === 'app-build' || entry.op === 'vscode-panel-install'), dry_run: Boolean(options.dryRun), runtime, selected, forge_home: paths.forgeHome, runtime_homes: Object.fromEntries(selected.map((host) => [host, paths.runtimeHomes[host]])), backup: hasBackup ? backupRoot : null, capabilities, presentation, statusline_migration: statuslineMigration, plan, manifest, app, vscode_panel: panel };
+  return { ok: true, changed: plan.some((entry) => entry.op === 'copy' || entry.op === 'write' || entry.op === 'app-build' || entry.op === 'vscode-panel-install'), dry_run: Boolean(options.dryRun), runtime, selected, forge_home: paths.forgeHome, runtime_homes: Object.fromEntries(selected.map((host) => [host, paths.runtimeHomes[host]])), backup: hasBackup ? backupRoot : null, capabilities, presentation, statusline_migration: statuslineMigration, scope: options.globalOnly ? 'global-only' : 'project-and-global', projections, plan, manifest, app, vscode_panel: panel };
 }
 
 /**
@@ -810,7 +841,7 @@ function render(report) {
 function run(argv = process.argv.slice(2), write = process.stdout.write.bind(process.stdout), errorWrite = process.stderr.write.bind(process.stderr)) {
   let options;
   try { options = parseArgs(argv); } catch (error) { errorWrite(`forge-installer: ${error.message}\n`); return 2; }
-  if (options.help) { write('Usage: install.{sh,ps1} --runtime claude|codex|both [--project-root DIR] [--update] [--dry-run] [--no-model-probe] [--capability-timeout MS] [--migrate-legacy] [--with-app] [--with-vscode-panel|--without-vscode-panel]\n'); return 0; }
+  if (options.help) { write('Usage: install.{sh,ps1} --runtime claude|codex|both [--project-root DIR] [--update] [--dry-run] [--global-only] [--no-model-probe] [--capability-timeout MS] [--migrate-legacy] [--with-app] [--with-vscode-panel|--without-vscode-panel]\n'); return 0; }
   try { const report = install(options); if (options.dryRun || report.ok) write(render(report)); return report.ok ? 0 : 1; }
   catch (error) { errorWrite(`forge-installer: ${error.message}\n`); return 1; }
 }

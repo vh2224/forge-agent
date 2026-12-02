@@ -78,14 +78,24 @@ function createEnrollment(profileHandle,request){
 // without its binding.json is an unmeasured window. Sealing after the lock is pure.
 function admitEnrollment(handle,{owner,binding}){
  const entry=enrollments.get(handle);check(entry&&entry.owner===roots.realDirectory(owner),'native-boot-enrollment-required');enrollments.delete(handle);
+ const guard=require('./forge-owner-transport-window').currentPublicationGuard(owner,true);
+ require('./forge-artifact-reconciliation').lock.assertGuard(owner,guard);
  const admitted=require('./forge-native-host-profile').assertActivityAdmission(entry.profileHandle,entry.request);
  check(digest(admitted.live_relay_reference)===digest(entry.relay)&&binding.kind==='unit-execution'&&binding.coordination==='native-host-profile-v1'&&binding.request_sha256===digest(entry.request)&&binding.dispatch_id===entry.request.dispatchId&&digest(binding.native_host_relay)===digest(entry.relay),'native-boot-enrollment-binding');
  const facts=observe(entry.scope,entry.host.pid),host=processFact(facts,entry.host.pid),self=processFact(facts,process.pid);
  check(facts.boot_id===entry.facts.boot_id&&facts.machine_sha256===entry.facts.machine_sha256&&facts.root_identity_sha256===entry.facts.root_identity_sha256&&host.started===entry.host.started&&self.started===entry.self.started,'native-boot-enrollment-changed');
- const admission=Object.freeze({});admissions.set(admission,{entry,facts,host,self,binding_sha256:digest(binding)});return admission;
+ const admission=Object.freeze({});admissions.set(admission,{entry,facts,host,self,guard,binding_sha256:digest(binding)});return admission;
 }
-function sealEnrollment(handle,{owner,binding,metadata}){
- const row=admissions.get(handle);check(row&&row.entry.owner===roots.realDirectory(owner)&&row.binding_sha256===digest(binding)&&metadata&&typeof metadata.generation==='string'&&typeof metadata.owner_token==='string','native-boot-enrollment-required');admissions.delete(handle);
+function sealEnrollment(handle,options){
+ const row=admissions.get(handle);admissions.delete(handle);
+ check(row&&options&&typeof options==='object'&&!Array.isArray(options),'native-boot-enrollment-required');
+ const {owner,binding,lock}=options;
+ check(row&&row.entry.owner===roots.realDirectory(owner)&&row.binding_sha256===digest(binding),'native-boot-enrollment-required');
+ const windows=require('./forge-owner-transport-window'),guard=windows.currentPublicationGuard(owner,true);
+ check(guard&&guard===row.guard,'native-boot-enrollment-guard');
+ require('./forge-artifact-reconciliation').lock.assertHeld(owner,guard);
+ const metadata=require('./forge-lock').ownedMetadata(lock,windows.controlRoot(owner),'owner-transport-window');
+ check(require('./forge-native-host-profile').assertCapabilityAdmission(row.entry.profileHandle).profile_id==='claude-agent-files-foreground-v1','native-boot-enrollment-required');
  const {entry,facts,host,self}=row;
  const payload={domain:DOMAIN,nonce:crypto.randomBytes(32).toString('hex'),owner:entry.owner,machine_sha256:facts.machine_sha256,sid_sha256:facts.sid_sha256,boot_id:facts.boot_id,uptime_ms:facts.uptime_ms,root_identity_sha256:facts.root_identity_sha256,host_pid:host.pid,host_started:host.started,relay_pid:self.pid,relay_started:self.started,window_generation:metadata.generation,window_owner_token_sha256:sha(metadata.owner_token),binding_sha256:digest(binding),request_sha256:digest(entry.request),source_sha256:sha(fs.readFileSync(__filename))};
  const secret=key(true,facts.sid_sha256);try{return{schema_version:1,kind:DOMAIN,key_id:sha(secret),payload,mac:mac(secret,payload)};}finally{secret.fill(0);}
