@@ -138,8 +138,8 @@ function resolveVersion(cwd = process.cwd()) {
   const top = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', shell: false });
   const sameDirectory = (left, right) => {
     try {
-      const a = fs.statSync(path.resolve(String(left || '').trim()));
-      const b = fs.statSync(path.resolve(String(right || '').trim()));
+      const a = fs.statSync(path.resolve(String(left || '').trim()), { bigint: true });
+      const b = fs.statSync(path.resolve(String(right || '').trim()), { bigint: true });
       return a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino;
     } catch (_) { return false; }
   };

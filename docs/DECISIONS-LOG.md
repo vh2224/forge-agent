@@ -1124,3 +1124,10 @@ This deliberately refuses ambiguous/late verification even after an actual resta
 The opaque witness is revalidated and consumed under the existing reconciliation guard/CAS, releasing only external coordination. historical_join stays not-observed; run, BEGIN, unit lease, claim, receipts/channels and acceptance/publication gates remain unchanged. Sidecar and genuine-join paths are preserved. Project copies, same boot, tampering, foreign roots and JSON capabilities refuse; arbitrary same-SID key access/admin/full-machine clones are outside the existing threat boundary.
 
 Validation: three existing scoped checks passed (private DATA original boot/doctor frame, Doctor whole and HookStop whole), plus one real READONLY OS observe smoke. No real reboot, between-boot recovery, key enrollment/ACL mutation, Native LIVE, provider or consumer session was tested. Independent core security review passed; final provenance/union/CI remain separate. Technical evidence: issue562-boot-producer-research-20261201-r1 REPORT f534a22b18f076894838c0eba88b72fbaa2c3c58f84700589f97c37b7a458a82 and BOOT-GUID-ADDENDUM; security checklist 2cacdc6a…187cbdd and final functional review116ee313…de91a0e. Microsoft BootId and GetTickCount64 references and the availability limitation are documented in shared/forge-owner-recovery.md.
+
+
+## 2026-12-01 — Exact filesystem identity at the release root
+
+Problem: Number-valued stat dev/ino can merge distinct identities above2^53. Decision: only the release resolver sameDirectory reads both stats with bigint:true; physical directory equality, alias support and ancestor-repository refusal remain unchanged. The deterministic existing nested-archive case supplies adjacent64-bit inodes that alias as Number, restores its scoped fs wrapper in finally and preserves the same-identity path positive.
+
+Evidence: independent static precision proof; targeted RED/GREEN and existing version suite pending. The observed PR563 Windows CI failure did not record filesystem identities, so its cause remains UNKNOWN. No boot-recovery policy, release gate, timeout or broad filesystem refactor is changed.
