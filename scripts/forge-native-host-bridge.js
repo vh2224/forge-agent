@@ -1195,7 +1195,12 @@ function parseObservedPrepareBody(body,proof){
 // PATH exports close the file. Both executable spellings are parameterized out
 // of the pinned CODE digest and returned so the owner binds them to the
 // measured host binary. PATH lines stay data, as in the 2.1.322 profile.
-const CLAUDE_2133_SNAPSHOT_CODE_SHA256='a18a65f4b23918365fd494fe1f879be0056b8bd1878b17cb13b414a79c6af902';
+// Claude 2.1.334 writes the same 41-line shape; only line 6 quotes the two
+// builtins (`'hash'`, `'typeset'`), so it gets its own pinned CODE digest.
+const CLAUDE_RG_EXE_SNAPSHOT_CODE=Object.freeze({__proto__:null,
+ 'claude-2.1.333-git-bash-three-shell-v1':Object.freeze({sha256:'a18a65f4b23918365fd494fe1f879be0056b8bd1878b17cb13b414a79c6af902',code_profile:'claude-2.1.333-bash-rg-claude-exe-pkill-path-v1'}),
+ 'claude-2.1.334-git-bash-three-shell-v1':Object.freeze({sha256:'3dfdcf92dd2fbf63d2a44cdf6be7c93c7897fcdf75b12be4c6747b6f0f8f7014',code_profile:'claude-2.1.334-bash-rg-claude-exe-pkill-path-v1'}),
+});
 const CLAUDE_2133_WIN_EXE=/'([A-Za-z]:\\[^'\r\n\x00-\x1f\x7f`$]*)'/g,CLAUDE_2133_MSYS_EXE=/(?<=(?:-x |ARGV0=rg ))\/[A-Za-z]\/[A-Za-z0-9_.@/+~-]+(?=[ \n])/g;
 function claude2133SnapshotCode(lines){
  const code=lines.slice(0,38).join('\n')+'\n',win=[...code.matchAll(CLAUDE_2133_WIN_EXE)].map(v=>v[1]),msys=[...code.matchAll(CLAUDE_2133_MSYS_EXE)].map(v=>v[0]);
@@ -1205,15 +1210,16 @@ function validateObservedPrepareSnapshot(bytes,profile='claude-2.1.322-git-bash-
  if(!Buffer.isBuffer(bytes)||bytes.length>65536||bytes.length===0)fail('native-host-prepare-snapshot-unsupported');
  const text=bytes.toString('utf8');if(!Buffer.from(text).equals(bytes)||text.includes('\r'))fail('native-host-prepare-snapshot-unsupported');
  const lines=text.split('\n'),PATH_LINE=/^export PATH='[^'\r\n\x00-\x1f\x7f`$]*'$/;
- if(profile==='claude-2.1.333-git-bash-three-shell-v1'){
+ if(Object.hasOwn(CLAUDE_RG_EXE_SNAPSHOT_CODE,profile)){
+  const reviewed=CLAUDE_RG_EXE_SNAPSHOT_CODE[profile];
   // The first PATH export is written unquoted with backslash-escaped spaces and
   // parentheses only; no expansion, separator or quote character is admitted.
   const ESCAPED_PATH_LINE=/^export PATH=(?:[A-Za-z0-9_./:~+@,-]|\\[ ()])+$/;
   if(lines.length!==41||lines[40]!==''||!(ESCAPED_PATH_LINE.test(lines[38])||PATH_LINE.test(lines[38]))||!PATH_LINE.test(lines[39]))fail('native-host-prepare-snapshot-unsupported');
   const facts=claude2133SnapshotCode(lines);
-  if(facts.win.length!==2||facts.msys.length!==2||new Set(facts.win).size!==1||new Set(facts.msys).size!==1||hash(Buffer.from(facts.parameterized))!==CLAUDE_2133_SNAPSHOT_CODE_SHA256)fail('native-host-prepare-snapshot-unsupported');
+  if(facts.win.length!==2||facts.msys.length!==2||new Set(facts.win).size!==1||new Set(facts.msys).size!==1||hash(Buffer.from(facts.parameterized))!==reviewed.sha256)fail('native-host-prepare-snapshot-unsupported');
   const exe=path.resolve(facts.win[0]);if(!path.isAbsolute(facts.win[0])||initialPathKey(observedMSYSPath(facts.msys[0]))!==initialPathKey(exe))fail('native-host-prepare-snapshot-unsupported');
-  return Object.freeze({sha256:hash(bytes),bytes:bytes.length,code_profile:'claude-2.1.333-bash-rg-claude-exe-pkill-path-v1',rg_fallback_exe:exe});
+  return Object.freeze({sha256:hash(bytes),bytes:bytes.length,code_profile:reviewed.code_profile,rg_fallback_exe:exe});
  }
  if(profile!=='claude-2.1.322-git-bash-three-shell-v1')fail('native-host-prepare-snapshot-unsupported');
  if(lines.length!==45||lines[44]!==''||!PATH_LINE.test(lines[43]))fail('native-host-prepare-snapshot-unsupported');
@@ -1272,7 +1278,10 @@ function calculatePrepareBudget(unitCeilingMs,env){
 }
 function prepareBudgetForFacts(facts){return calculatePrepareBudget(api('worker-timeout').ceilingFromRoute(facts.route).ms,process.env);}
 // Each reviewed host version maps to exactly one wrapper/snapshot profile.
-const REVIEWED_PREPARE_PROFILES=Object.freeze({__proto__:null,'2.1.322':'claude-2.1.322-git-bash-three-shell-v1','2.1.333':'claude-2.1.333-git-bash-three-shell-v1'});
+const REVIEWED_PREPARE_PROFILES=Object.freeze({__proto__:null,'2.1.322':'claude-2.1.322-git-bash-three-shell-v1','2.1.333':'claude-2.1.333-git-bash-three-shell-v1','2.1.334':'claude-2.1.334-git-bash-three-shell-v1'});
+// The Bash wrapper shape each reviewed profile observes. Claude 2.1.334 kept
+// the 2.1.333 wrapper byte-for-byte; only its shell snapshot CODE changed.
+const REVIEWED_PREPARE_WRAPPERS=Object.freeze({__proto__:null,'claude-2.1.322-git-bash-three-shell-v1':'claude-2.1.322-git-bash-three-shell-v1','claude-2.1.333-git-bash-three-shell-v1':'claude-2.1.333-git-bash-three-shell-v1','claude-2.1.334-git-bash-three-shell-v1':'claude-2.1.333-git-bash-three-shell-v1'});
 // A version hint can only deny early. It is never host observation/admission.
 function assertReviewedPrepareVersion(version) {
  if(version===undefined||version==='')fail('native-host-prepare-version-missing');
@@ -1298,15 +1307,16 @@ function measureOriginalPrepare(enrollment,inputFile){
  const proof={context:enrollment.context,input:physical(inputFile),input_sha256:hash(read(inputFile)),node_exe:physical(parent.exe),node_pid:parent.pid,node_started:parent.started,argv_sha256:nativeDigest(expected),source_sha256:hash(read(__filename)),binding_sha256:originalPrepareBinding(facts),prepare_timeout_ms:prepareBudgetForFacts(facts).prepare_timeout_ms,session_exports:canonicalPrepareSessionExports(facts.actor,enrollment.bootstrap),consumed:false};
  // Measure every still-live shell between the original prepare and Claude.
  // Only the original direct literal, or exactly an observed three-shell
- // Claude 2.1.322/2.1.333 Git-Bash wrapper, is supported. Unknown wrappers still refuse.
+ // Claude 2.1.322/2.1.333/2.1.334 Git-Bash wrapper, is supported. Unknown wrappers still refuse.
  const shells=[];let cursor=parent.ppid;while(cursor!==enrollment.bootstrap.pid&&shells.length<4){const shell=liveProcess(cursor);if(!['bash.exe','sh.exe'].includes(path.basename(shell.exe).toLowerCase())||hash(shell.sid)!==enrollment.bootstrap.sid_sha256)fail('native-host-prepare-shell-wrapper-unsupported');shells.push(shell);cursor=shell.ppid;}
  if(cursor!==enrollment.bootstrap.pid||![1,3].includes(shells.length))fail('native-host-prepare-shell-wrapper-unsupported');
  let snapshot=null;if(shells.length===1){assertClosedPrepareShell(shells[0].command_line,proof);}else{
   if(process.platform!=='win32')fail('native-host-prepare-shell-wrapper-unsupported');const gitRoot=path.resolve(path.dirname(shells[2].exe),'..'),outer=path.join(gitRoot,'bin','bash.exe'),inner=path.join(gitRoot,'usr','bin','bash.exe');
   let selected=null;for(let i=0;i<shells.length;i++){const shell=shells[i],args=liveArgv(shell.command_line);if(initialPathKey(shell.exe)!==initialPathKey(i===2?outer:inner)||args.length!==3||initialPathKey(args[0])!==initialPathKey(shell.exe)||args[1]!=='-c')fail('native-host-prepare-shell-wrapper-unsupported');const current=parseObservedPrepareBody(args[2],proof);if(selected&&nativeDigest(current)!==nativeDigest(selected))fail('native-host-prepare-shell-wrapper-unsupported');selected=current;}
   // The observed wrapper must be the profile reviewed for the measured host version.
-  if(selected.profile!==reviewedPrepare.profile)fail('native-host-prepare-shell-wrapper-unsupported');
-  snapshot=measureObservedPrepareFiles(selected,enrollment);proof.wrapper={profile:selected.profile,snapshot_sha256:snapshot.sha256,snapshot_bytes:snapshot.bytes};
+  if(!Object.hasOwn(REVIEWED_PREPARE_WRAPPERS,reviewedPrepare.profile)||selected.profile!==REVIEWED_PREPARE_WRAPPERS[reviewedPrepare.profile])fail('native-host-prepare-shell-wrapper-unsupported');
+  // The snapshot CODE is checked under the version's own profile, not the wrapper's.
+  snapshot=measureObservedPrepareFiles({...selected,profile:reviewedPrepare.profile},enrollment);proof.wrapper={profile:reviewedPrepare.profile,snapshot_sha256:snapshot.sha256,snapshot_bytes:snapshot.bytes};
  }
  const host=liveProcess(cursor);if(host.started!==enrollment.bootstrap.started||hash(host.sid)!==enrollment.bootstrap.sid_sha256)fail('native-host-original-prepare-ancestry');binaryPin(host.exe,enrollment.bootstrap.exe_sha256);
  for(const shell of shells){const now=liveProcess(shell.pid);if(now.started!==shell.started||now.ppid!==shell.ppid||now.sid!==shell.sid||now.exe!==shell.exe||now.command_line!==shell.command_line)fail('native-host-original-prepare-ancestry');}

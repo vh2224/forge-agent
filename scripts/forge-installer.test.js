@@ -1347,7 +1347,12 @@ test('Codex instruction ownership records final synchronized bytes across update
     assert.strictEqual(content.split(instructions.renderCommunicationContract()).length - 1, 0);
     assert(content.includes('`communication` no boot'));
     assert.strictEqual(instructions.readContext('communication').content, instructions.renderCommunicationContract());
-    assert(!first.plan.some(row => row.op === 'write' && row.destination === file), 'sync gerou escrita redundante');
+    const instructionWrites = first.plan.filter(row => row.op === 'write' && row.destination === file);
+    assert.strictEqual(instructionWrites.length, 1, 'expected exactly one renderer write and no redundant sync');
+    assert.strictEqual(instructionWrites[0].stage, 'renderer', 'sync gerou escrita redundante');
+    assert.strictEqual(instructionWrites[0].runtime, 'codex');
+    assert.strictEqual(instructionWrites[0].source, generatedInstruction.source);
+    assert.strictEqual(instructionWrites[0].source_id, generatedInstruction.source_id);
     assert.strictEqual(instructions.syncFile(file, { host: 'codex' }).outcome, 'unchanged');
     assert.strictEqual(fs.readFileSync(file, 'utf8'), content);
     assert.strictEqual(first.manifest.ownership[key], ownership.digest(fs.readFileSync(file, 'utf8')), 'digest anterior ao sync não representa os bytes finais');
