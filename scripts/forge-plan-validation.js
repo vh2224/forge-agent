@@ -129,6 +129,8 @@ const CODES = Object.freeze([
   'plan-mutation-slice-exists', 'plan-mutation-task-exists', 'plan-mutation-parent-invalid', 'plan-mutation-ref-invalid',
   'plan-mutation-ref-stale', 'plan-mutation-base-changed', 'plan-mutation-known-changed', 'plan-mutation-parent-altered',
   'plan-mutation-substitution-invalid', 'plan-mutation-delta-mismatch', 'plan-mutation-evidence-invalid',
+  // amend-writes: the owner amends the writes of an admitted task that has not completed.
+  'plan-mutation-task-unknown', 'plan-mutation-task-completed',
 ]);
 const SOURCE_REFUSALS = Object.freeze({ missing: 'plan-source-missing', link: 'plan-source-link', 'not-regular': 'plan-source-not-regular',
   unreadable: 'plan-source-unreadable', 'too-large': 'plan-source-too-large', unstable: 'plan-source-unstable',
@@ -792,7 +794,7 @@ function codeOf(error) { return error && typeof error.code === 'string' && error
  * read as a fallback), the committed begin it names carries plan_generation, both are
  * one lineage of this owner, and the current owner plan, admitted again, keeps the
  * admitted semantic digest: the plan_validation digest, or the digest of the last owner
- * amendment (add-task, decompose: U0e) admitted over exactly this generation. An open
+ * amendment (add-task, decompose, amend-writes: U0e) admitted over exactly this generation. An open
  * amendment of this generation refuses (plan-mutation-pending) until it is admitted.
  * Writes nothing. A storage-level conflict (checksum or identity) is
  * plan-generation-evidence-invalid with cause_code record-conflict; evidence that is
@@ -1049,7 +1051,9 @@ function assertSliceGeneration(cwd, scope) {
 // ── Owner plan mutations: the direct creators (U0e) ───────────────────────────
 //
 // add-task, add-slice and decompose write owner plan bytes directly, outside any planner
-// transport or controller completion. Each one is a closed two-step owner amendment:
+// transport or controller completion; amend-writes lets the owner amend the writes of known
+// tasks of an admitted generation that have not completed (a task paused after a partial
+// whose plan forgot a file). Each one is a closed two-step owner amendment:
 //
 //   beginOwnerPlanMutation  publishes the intent BEFORE the creator writes a plan byte:
 //                           the operation, the declared new task IDs (and the decompose
@@ -1074,7 +1078,7 @@ function assertSliceGeneration(cwd, scope) {
 // then the owner publication lock (forge-artifact-reconciliation withOwnerLock), the order
 // the other owner writers use.
 
-const MUTATION_OPERATIONS = Object.freeze(['add-task', 'add-slice', 'decompose']);
+const MUTATION_OPERATIONS = Object.freeze(['add-task', 'add-slice', 'decompose', 'amend-writes']);
 const MUTATION_SCHEMA = 'forge-plan-mutation-v1';
 const MUTATION_SEGMENTS = Object.freeze(['.gsd', 'forge', 'plan-validations']);
 const MUTATION_STAGING = '.staging';
@@ -1090,6 +1094,12 @@ const MUTATION_KEYS = Object.freeze({
   admission: Object.freeze(['schema', 'kind', 'sequence', 'previous_sha256', 'operation', 'requirement', 'requirement_sha256', 'owner',
     'milestone', 'slice', 'base', 'evidence', 'admitted_at', 'record_sha256']),
 });
+// An amend-writes intent also keeps the admitted declarations of the tasks it amends, so the
+// chain alone proves that only their writes changed.
+const AMEND_INTENT_KEYS = Object.freeze([...MUTATION_KEYS.intent, 'amended_declarations']);
+function mutationKeysOf(record) {
+  return record.kind === 'intent' && record.operation === 'amend-writes' ? AMEND_INTENT_KEYS : MUTATION_KEYS[record.kind];
+}
 const MUTATION_BASE_KEYS = Object.freeze(['kind', 'generation_key', 'validation_key', 'semantic_sha256']);
 const MUTATION_EVIDENCE_KEYS = Object.freeze(['kind', 'source', 'task_ids', 'declarations', 'edges', 'graph_status', 'graph_sha256',
   'legacy_task_ids', 'added_task_ids', 'semantic_sha256']);
@@ -1202,7 +1212,7 @@ function readMutationChain(owner, milestone, slice) {
 function verifyMutationRecord(record, prior, owner, milestone, slice) {
   const index = prior.length, label = `${milestone}/${slice} record ${pad(index + 1)}`;
   if (!isObject(record) || record.schema !== MUTATION_SCHEMA || !own(MUTATION_KEYS, record.kind)) invalidChain(`${label} is not a plan mutation record`);
-  exactKeys(record, MUTATION_KEYS[record.kind], 'plan-mutation-evidence-invalid', label);
+  exactKeys(record, mutationKeysOf(record), 'plan-mutation-evidence-invalid', label);
   if (record.sequence !== index + 1) invalidChain(`${label} carries another sequence`, 'sequence');
   const previous = index ? prior[index - 1] : null;
   if (record.previous_sha256 !== (previous ? previous.record_sha256 : null)) invalidChain(`${label} does not follow its predecessor`, 'sequence');
@@ -1229,6 +1239,7 @@ function checkMutationBase(base, operation, label) {
   exactKeys(base, MUTATION_BASE_KEYS, 'plan-mutation-evidence-invalid', `${label} base`);
   if (base.kind === 'unenrolled') {
     if (base.generation_key !== null || base.validation_key !== null) invalidChain(`${label} unenrolled base carries a generation`);
+    if (operation === 'amend-writes') invalidChain(`${label} amend-writes amends only an enrolled, completed generation`);
   } else if (base.kind === 'completed') {
     if (operation === 'add-slice' || typeof base.generation_key !== 'string' || !SHA256_HEX.test(base.generation_key) || !opaqueKey(base.validation_key)) {
       invalidChain(`${label} completed base is invalid`);
@@ -1278,8 +1289,28 @@ function verifyIntentRecord(record, label) {
       invalidChain(`${label} before.task_plans[${index}] is invalid`);
     }
   });
+  if (record.operation === 'amend-writes') {
+    // The amended tasks are known, listed tasks; their admitted declarations are explicit and
+    // bound to the before inventory.
+    const amended = record.amended_declarations;
+    if (record.changed_task_ids.some(id => !listed.includes(id))) invalidChain(`${label} amends a task that is not listed`);
+    if (!Array.isArray(amended) || amended.length !== record.changed_task_ids.length) invalidChain(`${label} amended_declarations do not follow the amended tasks`);
+    record.changed_task_ids.forEach((id, index) => {
+      checkDeclaration(amended[index], id, 'plan-mutation-evidence-invalid');
+      const known = before.task_plans.find(entry => entry.id === id);
+      if (amended[index].declaration_sha256 !== known.declaration_sha256) invalidChain(`${label} amended_declarations[${id}] is not its before declaration`);
+    });
+    return;
+  }
   if (record.changed_task_ids.some(id => listed.includes(id))) invalidChain(`${label} declares a known task as new`);
   if (record.operation === 'decompose' && !listed.includes(record.parent_task_id)) invalidChain(`${label} decomposes an unknown parent`);
+}
+// amend-writes: an amended task keeps its depends and roots; only its writes change (and must).
+function writesOnlyChange(before, after) {
+  const fixed = entry => ({ depends: entry.depends, roots_schema: entry.roots_schema, primary_root_id: entry.primary_root_id,
+    declared_roots: entry.declared_roots });
+  if (digestOf(fixed(before)) !== digestOf(fixed(after))) return 'fixed';
+  return digestOf(before.writes) === digestOf(after.writes) ? 'unchanged' : null;
 }
 // An admission is verified by recomputation: canonical paths, aligned declarations each
 // re-admitted, the graph recomputed under the operation's legacy policy, the declared delta
@@ -1289,8 +1320,8 @@ function verifyAdmissionRecord(record, intent, label) {
   const evidence = record.evidence, code = 'plan-mutation-evidence-invalid';
   if (!isObject(evidence)) invalidChain(`${label} evidence must be an object`);
   exactKeys(evidence, MUTATION_EVIDENCE_KEYS, code, `${label} evidence`);
-  const complete = record.operation === 'add-slice';
-  if (evidence.kind !== (complete ? 'complete' : 'addition')) invalidChain(`${label} evidence kind does not follow the operation`);
+  const complete = record.operation === 'add-slice', amend = record.operation === 'amend-writes';
+  if (evidence.kind !== (complete ? 'complete' : amend ? 'amendment' : 'addition')) invalidChain(`${label} evidence kind does not follow the operation`);
   const ids = evidence.task_ids, scope = { milestone: record.milestone, slice: record.slice };
   if (!Array.isArray(ids) || !ids.length || ids.some(id => !taskId(id)) || new Set(ids).size !== ids.length) invalidChain(`${label} task_ids are invalid`);
   if (!isObject(evidence.source)) invalidChain(`${label} source must be an object`);
@@ -1305,7 +1336,7 @@ function verifyAdmissionRecord(record, intent, label) {
   const legacyAllowed = !complete && intent.base.kind === 'unenrolled';
   const added = evidence.added_task_ids;
   if (!Array.isArray(added) || new Set(added).size !== added.length || added.some(id => !ids.includes(id))) invalidChain(`${label} added_task_ids are invalid`);
-  if (sortedIds(added) !== sortedIds(intent.changed_task_ids)) invalidChain(`${label} admits another task set than its intent`);
+  if (amend ? added.length !== 0 : sortedIds(added) !== sortedIds(intent.changed_task_ids)) invalidChain(`${label} admits another task set than its intent`);
   if (!Array.isArray(evidence.declarations) || evidence.declarations.length !== ids.length) invalidChain(`${label} declarations do not follow task_ids`);
   evidence.declarations.forEach((entry, index) => {
     if (entry === null) {
@@ -1321,13 +1352,22 @@ function verifyAdmissionRecord(record, intent, label) {
       const at = ids.indexOf(intent.parent_task_id);
       if (sortedIds(ids.slice(at + 1, at + 1 + added.length)) !== sortedIds(added)) invalidChain(`${label} sub-tasks do not follow their container`);
     }
+    if (amend) {
+      // Every other task keeps its declarations; each amended task changes only its writes.
+      ids.forEach((id, index) => {
+        const entry = evidence.declarations[index], at = intent.changed_task_ids.indexOf(id);
+        if (at < 0) {
+          if (entry.declaration_sha256 !== intent.before.task_plans[index].declaration_sha256) invalidChain(`${label} changes the declarations of ${id}`);
+        } else if (writesOnlyChange(intent.amended_declarations[at], entry) !== null) invalidChain(`${label} does not amend only the writes of ${id}`);
+      });
+    }
   }
   const rows = ids.map((id, index) => {
     const entry = evidence.declarations[index];
     return declarationRow(id, entry);
   });
   const dag = parallel().validateTaskDag(rows, { scopeTaskIds: [...ids], legacyPolicy: legacyAllowed ? 'sequential' : 'refuse' });
-  if (dag.status === 'invalid' || dag.status !== evidence.graph_status || digestOf(dag.edges) !== digestOf(evidence.edges)
+  if (dag.status === 'invalid' || (amend && dag.status !== 'valid') || dag.status !== evidence.graph_status || digestOf(dag.edges) !== digestOf(evidence.edges)
       || dag.graph_sha256 !== evidence.graph_sha256 || digestOf(dag.legacy_task_ids) !== digestOf(evidence.legacy_task_ids)) {
     invalidChain(`${label} declarations do not form its admitted graph`);
   }
@@ -1533,6 +1573,20 @@ function prepareTaskAmendment(owner, input, base) {
   const collected = collectOwnerSlicePlan(owner.real, { milestone: input.milestone, slice: input.slice });
   const known = inspectKnownPlan(collected, scope);
   const semantic = current ? current.semantic_sha256 : known.semantic_sha256;
+  if (input.operation === 'amend-writes') {
+    // Only an admitted (enrolled, completed) generation has writes to amend; an unenrolled
+    // slice has no admitted semantic state and its plan is never compared for drift.
+    if (base.kind !== 'completed') refuse('plan-mutation-invalid', `amend-writes amends only an enrolled, completed plan-slice generation of ${input.slice}`);
+    const amended = [];
+    for (const id of input.changed) {
+      const at = known.listed.indexOf(id);
+      if (at < 0) refuse('plan-mutation-task-unknown', `${id} is not listed in ${input.slice}`, { task_id: id });
+      if (!known.declarations[at]) refuse('plan-known-invalid', `${id} has no explicit declarations to amend`, { task_id: id });
+      assertTaskNotCompleted(owner.real, collected, input, id);
+      amended.push(copy(known.declarations[at]));
+    }
+    return { semantic_sha256: semantic, before: beforeInventory(collected, known), amended_declarations: amended };
+  }
   for (const id of input.changed) {
     if (known.listed.includes(id)) refuse('plan-mutation-task-exists', `${id} is already listed in ${input.slice}`, { task_id: id });
     assertTaskAbsent(owner, input, id);
@@ -1544,12 +1598,26 @@ function prepareTaskAmendment(owner, input, base) {
     if (frontmatter === null) refuse('plan-mutation-parent-invalid', `${input.parent} has no frontmatter block to mark DECOMPOSED`, { task_id: input.parent });
     if (/^status\s*:/m.test(frontmatter)) refuse('plan-mutation-parent-invalid', `${input.parent} already carries a status`, { task_id: input.parent });
   }
-  return { semantic_sha256: semantic, before: {
+  return { semantic_sha256: semantic, before: beforeInventory(collected, known) };
+}
+function beforeInventory(collected, known) {
+  return {
     slice_plan: { path: collected.slice_plan.path, sha256: collected.slice_plan.sha256, bytes: collected.slice_plan.bytes,
       content: collected.slice_plan.content },
     task_plans: collected.task_plans.map((task, index) => ({ id: task.id, path: task.path, sha256: task.sha256, bytes: task.bytes,
       declaration_sha256: known.declarations[index] ? known.declarations[index].declaration_sha256 : null })),
-  } };
+  };
+}
+// amend-writes never rewrites delivered work: a task checked in the S-plan, or with a committed
+// successful execute-task completion of this slice (or of an unattributable slice: fail closed),
+// is completed. A paused, partial or failed attempt is not a completion.
+function assertTaskNotCompleted(cwd, collected, scope, id) {
+  const line = listedTaskLines(collected.slice_plan.content).find(row => row.id === id);
+  const completed = (line && line.checked) || milestoneTransactions(cwd, scope.milestone).some(record => record.action === 'complete'
+    && record.phase === 'committed' && record.unit.key === `execute-task/${id}` && isObject(record.result) && record.result.status === 'succeeded'
+    && !(isObject(record.after) && isObject(record.after.state) && safeId(record.after.state.active_slice) && /^S\d{2,}$/.test(record.after.state.active_slice)
+      && record.after.state.active_slice !== scope.slice));
+  if (completed) refuse('plan-mutation-task-completed', `${id} is completed; amend-writes amends only a task that has not completed`, { task_id: id });
 }
 // add-slice creates a slice: an existing milestone, no slice plan yet, the new IDs absent.
 function prepareSliceCreation(owner, input) {
@@ -1578,8 +1646,9 @@ function describeIntent(record, status) {
 /**
  * Publishes the owner intent of one direct creator BEFORE it writes any plan byte.
  *
- * request: exactly { operation: 'add-task'|'add-slice'|'decompose', milestone, slice,
- * changedTaskIds: [new task ids], parentTaskId? (decompose only: the plain parent whose
+ * request: exactly { operation: 'add-task'|'add-slice'|'decompose'|'amend-writes', milestone, slice,
+ * changedTaskIds: [new task ids; for amend-writes the known, not completed tasks whose writes
+ * change], parentTaskId? (decompose only: the plain parent whose
  * decimal sub-tasks are changedTaskIds), ownerBinding: { owner } } — the binding must name
  * the physical owner of cwd. Runs only at the owner safe boundary of the milestone (pending
  * transactions, open begins and held leases defer it: plan-mutation-boundary-deferred).
@@ -1618,6 +1687,7 @@ function beginOwnerPlanMutation(cwd, request) {
       owner_identity_sha256: owner.identity_sha256, milestone: input.milestone, slice: input.slice, changed_task_ids: [...input.changed],
       parent_task_id: input.parent, base: { ...base, semantic_sha256: prepared.semantic_sha256 }, before: prepared.before,
       begun_at: new Date().toISOString(),
+      ...(input.operation === 'amend-writes' ? { amended_declarations: prepared.amended_declarations } : {}),
     };
     record.record_sha256 = recordDigestOf(record);
     // The record verifies exactly as every reader will read it, before it exists.
@@ -1694,6 +1764,7 @@ function admitOwnerMutation(owner, intent) {
     return mutationEvidence(evidence);
   }
   const listed = collected.task_plans.map(task => task.id), knownIds = intent.before.task_plans.map(entry => entry.id);
+  if (intent.operation === 'amend-writes') return admitWritesAmendment(owner, intent, collected, scope, listed, knownIds);
   const removed = knownIds.filter(id => !listed.includes(id));
   if (removed.length) refuse('plan-addition-task-removed', `an addition keeps every known task listed (removed: ${removed.join(', ')})`, { removed });
   const missing = intent.changed_task_ids.filter(id => !listed.includes(id));
@@ -1717,6 +1788,30 @@ function admitOwnerMutation(owner, intent) {
   if (intent.base.kind === 'completed' && evidence.graph_status !== 'valid') refuse('plan-dag-invalid', `the amended graph is ${evidence.graph_status}`);
   if (intent.operation === 'decompose') assertSubstitution(collected, intent);
   return mutationEvidence(evidence);
+}
+// amend-writes: the same membership in the same order, the whole slice admitted strictly as a
+// complete valid generation (the very check of verifyCompletedGeneration), every other task
+// with its exact declarations and each amended task, still not completed, with new writes and
+// its depends and roots unchanged.
+function admitWritesAmendment(owner, intent, collected, scope, listed, knownIds) {
+  if (listed.join('\n') !== knownIds.join('\n')) {
+    refuse('plan-mutation-delta-mismatch', `amend-writes keeps the membership [${knownIds.join(', ')}]; the slice lists [${listed.join(', ')}]`);
+  }
+  for (const id of intent.changed_task_ids) assertTaskNotCompleted(owner.real, collected, scope, id);
+  const evidence = validateNewSlicePlan(collected, scope);
+  evidence.task_ids.forEach((id, index) => {
+    const entry = evidence.declarations[index], at = intent.changed_task_ids.indexOf(id);
+    if (at < 0) {
+      if (entry.declaration_sha256 !== intent.before.task_plans[index].declaration_sha256) {
+        refuse('plan-mutation-known-changed', `${id} changed its declarations outside the mutation`, { task_id: id });
+      }
+      return;
+    }
+    const change = writesOnlyChange(intent.amended_declarations[at], entry);
+    if (change === 'fixed') refuse('plan-mutation-known-changed', `${id}: amend-writes changes only writes (depends and roots stay as admitted)`, { task_id: id });
+    if (change === 'unchanged') refuse('plan-mutation-delta-mismatch', `${id}: the amended writes are unchanged`, { task_id: id });
+  });
+  return { ...mutationEvidence(evidence), kind: 'amendment', added_task_ids: [] };
 }
 function describeAdmission(record, status) {
   return deepFreeze({
@@ -1842,13 +1937,14 @@ const USAGE = [
   'Usage:',
   '  node scripts/forge-plan-validation.js --check --milestone <M> --slice <S> [--cwd <owner>]',
   '  node scripts/forge-plan-validation.js --current --milestone <M> --slice <S> --validation-key <key> [--cwd <owner>]',
-  '  node scripts/forge-plan-validation.js begin-mutation --operation <add-task|add-slice|decompose> --milestone <M> --slice <S>',
+  '  node scripts/forge-plan-validation.js begin-mutation --operation <add-task|add-slice|decompose|amend-writes> --milestone <M> --slice <S>',
   '      --task <T> [--task <T> ...] [--parent <T>] --owner <owner> [--cwd <owner>]',
   '  node scripts/forge-plan-validation.js finish-mutation --ref <mutation_ref> [--cwd <owner>]',
   '  node scripts/forge-plan-validation.js check --milestone <M> --slice <S> [--cwd <owner>]',
   'Read-only: --check admits the owner plan, --current rechecks an enrolled generation and check reports the',
   'execute readiness of a slice with its owner mutation chain. begin-mutation publishes the owner intent before the',
-  'creator writes plan bytes; finish-mutation admits them strictly.',
+  'creator writes plan bytes; finish-mutation admits them strictly. amend-writes names known, not completed tasks whose',
+  'writes the owner amends (depends and roots unchanged).',
   'Output: one JSON line. Exit codes: 0 ok, 1 named refusal ({ "ok": false, "code", "detail" }), 2 usage.',
 ].join('\n');
 // The owner mutation subcommands (the surface U6 connects to the creator skills): closed
