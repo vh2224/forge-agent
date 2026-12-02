@@ -1131,3 +1131,10 @@ Validation: three existing scoped checks passed (private DATA original boot/doct
 Problem: Number-valued stat dev/ino can merge distinct identities above2^53. Decision: only the release resolver sameDirectory reads both stats with bigint:true; physical directory equality, alias support and ancestor-repository refusal remain unchanged. The deterministic existing nested-archive case supplies adjacent64-bit inodes that alias as Number, restores its scoped fs wrapper in finally and preserves the same-identity path positive.
 
 Evidence: independent static precision proof; targeted RED/GREEN and existing version suite pending. The observed PR563 Windows CI failure did not record filesystem identities, so its cause remains UNKNOWN. No boot-recovery policy, release gate, timeout or broad filesystem refactor is changed.
+
+
+## 2026-12-02 — Exact private-leaf creation identity (#564)
+
+Decision: restrict the same precision repair to six identity reads inside writeFreshLiveFile. BigInt dev/ino, nlink1n and BigInt byte-length comparisons preserve the existing physical path, ACL, exclusive-create and byte-readback guards. The existing real parent rename/mkdir regression uses adjacent64-bit inode identities that collide as Number; refusal must occur before any open. Four existing private-role positives retain exact payload/ACL and no-repair checks.
+
+Validation: bounded original-case RED/GREEN and four-role positive verification pending; no whole Bridge, real OS ACL, boot or version rerun. Static Number identity aliasing is confirmed independently; the previous Windows CI parent-drift occurrence did not retain filesystem identities and its cause remains UNKNOWN.

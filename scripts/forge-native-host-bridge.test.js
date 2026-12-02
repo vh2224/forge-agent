@@ -782,7 +782,15 @@ function assertEmptyChannelProtectionContract(){
  ok(()=>{refuse(()=>api.liveOS({action:'protect-file',file:parent}));refuse(()=>api.liveOS({action:'protect-file',file:path.join(parent,'absent')}));const file=path.join(parent,'oversize');fs.writeFileSync(file,Buffer.alloc(api.LIMIT.body+1));refuse(()=>api.liveOS({action:'protect-file',file}));});
  ok(()=>{const file=path.join(parent,'ingress.key'),link=path.join(parent,'hardlink');fs.linkSync(file,link);try{refuse(()=>api.liveACL(file));refuse(()=>api.writeFreshLiveFile(file,Buffer.alloc(32),'ingress-key'));}finally{fs.unlinkSync(link);}});
  ok(()=>{const dir=protectedDir('mutation'),file=path.join(dir,'owner.json');api.setMutation(()=>fs.writeFileSync(file,Buffer.from('changed')));try{refuse(()=>api.writeFreshLiveFile(file,Buffer.from('original'),'owner-locator'));}finally{api.restoreOS();}});
- ok(()=>{const dir=path.join(lab,'parent-drift'),prior=dir+'-prior',file=path.join(dir,'owner.json');fs.mkdirSync(dir);const realOpen=fs.openSync;let opens=0;fs.openSync=function(...args){opens++;return realOpen.apply(this,args);};try{refuse(()=>api.testParentDrift(file,Buffer.from('DATA'),'owner-locator',()=>{fs.renameSync(dir,prior);fs.mkdirSync(dir);}));assert.equal(opens,0);assert(!fs.existsSync(file));assert(!fs.existsSync(path.join(prior,'owner.json')));}finally{fs.openSync=realOpen;}});
+ ok(()=>{
+  const dir=path.join(lab,'parent-drift'),prior=dir+'-prior',file=path.join(dir,'owner.json');fs.mkdirSync(dir);
+  const realOpen=fs.openSync,realStat=fs.statSync,originalInode=9007199254740992n,replacementInode=9007199254740993n;let opens=0,changed=false;
+  assert.equal(Number(originalInode),Number(replacementInode));
+  fs.statSync=function(...args){const stat=realStat.apply(this,args);if(path.resolve(String(args[0]))===path.resolve(dir)){const ino=changed?replacementInode:originalInode;stat.ino=args[1]?.bigint?ino:Number(ino);}return stat;};
+  fs.openSync=function(...args){opens++;return realOpen.apply(this,args);};
+  try{refuse(()=>api.testParentDrift(file,Buffer.from('DATA'),'owner-locator',()=>{fs.renameSync(dir,prior);fs.mkdirSync(dir);changed=true;}));assert.equal(opens,0);assert(!fs.existsSync(file));assert(!fs.existsSync(path.join(prior,'owner.json')));}
+  finally{fs.openSync=realOpen;fs.statSync=realStat;}
+ });
 
    assert.equal(passed,11);console.log(JSON.stringify({fresh_private_leaf_FileSecurity:true,cases:passed,roles:4,existing_never_repaired:true,parent_before_create:true,SDK:false,I6:false}));}
 
