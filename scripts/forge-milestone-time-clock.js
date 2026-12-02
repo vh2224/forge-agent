@@ -41,7 +41,16 @@ function safeFile(root, reference) {
   }
   return file;
 }
-function readSource(root, reference, limit = MAX_JSON, json = false) {
+function decodeSource(source, json) {
+  if (source.status !== 'valid') return source;
+  let text; try { text = new TextDecoder('utf-8', { fatal: true }).decode(source.buffer); }
+  catch { fail('clock-source-encoding'); }
+  source.records = json ? 1 : text.split(/\r?\n/).filter(x => x.trim()).length;
+  if (json) { try { source.value = JSON.parse(text); } catch { fail('clock-source-json-invalid'); } }
+  return source;
+}
+// Declared code/artifact sources are opaque bytes; structured evidence remains strict UTF-8.
+function readSource(root, reference, limit = MAX_JSON, json = false, bytesOnly = false) {
   const file = safeFile(root, reference);
   let stat; try { stat = fs.lstatSync(file); }
   catch (e) { if (e.code === 'ENOENT') return { status: 'absent', path: reference, sha256: null, bytes: 0, records: 0 }; throw e; }
@@ -49,12 +58,9 @@ function readSource(root, reference, limit = MAX_JSON, json = false) {
   const read = readBoundedStableFile(file, limit, { expectedReal: fs.realpathSync.native(file) });
   if (read.error) fail(read.error === 'source_too_large' ? 'clock-source-limit'
     : read.error === 'source_unreadable' ? 'clock-source-unreadable' : 'clock-source-unstable');
-  let text; try { text = new TextDecoder('utf-8', { fatal: true }).decode(read.buffer); }
-  catch { fail('clock-source-encoding'); }
   const result = { status: 'valid', path: reference, sha256: hash(read.buffer), bytes: read.buffer.length,
-    records: json ? 1 : text.split(/\r?\n/).filter(x => x.trim()).length, buffer: read.buffer };
-  if (json) { try { result.value = JSON.parse(text); } catch { fail('clock-source-json-invalid'); } }
-  return result;
+    records: 0, buffer: read.buffer };
+  return bytesOnly && !json ? result : decodeSource(result, json);
 }
 function publicSource(source) { const { buffer, value, ...metadata } = source; return metadata; }
 function createEndpointDeliveryCache(endpointBudget) {
@@ -66,30 +72,33 @@ function createEndpointDeliveryCaches() {
   const budget = { existing: 0, absent: 0, bytes: 0 };
   return { history: createEndpointDeliveryCache(budget), current: createEndpointDeliveryCache(budget) };
 }
-function deliverySource(options, root, reference, limit = MAX_JSON, json = false) {
+function deliverySource(options, root, reference, limit = MAX_JSON, json = false, bytesOnly = false) {
+  bytesOnly = bytesOnly && !json;
   const key = path.resolve(root) + '\0' + reference, cache = options.deliveryCache;
   cache.absent ||= new Map();
   let result = cache.files.get(key) || cache.absent.get(key);
   if (!result) {
-    const source = readSource(root, reference, limit, json);
+    const source = readSource(root, reference, limit, json, bytesOnly);
     if (source.status === 'absent') {
       // An optional absent candidate is only a revalidated observation: it holds no bytes and
       // never takes one of the 1024 slots reserved for existing delivery source files.
       if (cache.absent.size >= 1024 || cache.endpointBudget?.absent >= 1024) fail('delivery-source-limit');
-      result = { root, reference, limit, source }; cache.absent.set(key, result);
+      result = { root, reference, limit, json, bytesOnly, source }; cache.absent.set(key, result);
       if (cache.endpointBudget) cache.endpointBudget.absent++;
     } else {
       const bytes = cache.bytes + source.bytes, budget = cache.endpointBudget;
       if (cache.files.size >= 1024 || bytes > 8 * MAX_JSON
           || budget && (budget.existing >= 1024 || budget.bytes + source.bytes > 16 * MAX_JSON)) fail('delivery-source-limit');
-      result = { root, reference, limit, source }; cache.files.set(key, result);
+      result = { root, reference, limit, json, bytesOnly, source }; cache.files.set(key, result);
       cache.bytes = bytes;
       if (budget) { budget.existing++; budget.bytes += source.bytes; }
     }
   }
   if (result.source.bytes > limit) fail('delivery-source-limit');
-  if (json && result.source.value === undefined && result.source.buffer) {
-    try { result.source.value = JSON.parse(result.source.buffer.toString('utf8')); } catch { fail('clock-source-json-invalid'); }
+  // A cache hit may strengthen a raw-byte read to text/JSON, never relax its validation.
+  if (json && !result.json || !bytesOnly && result.bytesOnly) {
+    decodeSource(result.source, json);
+    result.json ||= json; result.bytesOnly = false;
   }
   return result.source;
 }
@@ -97,7 +106,7 @@ function deliverySource(options, root, reference, limit = MAX_JSON, json = false
 // appeared (or changed) since the first read makes the whole proof unstable.
 function revalidateDeliveryCache(options) {
   for (const read of [...options.deliveryCache.files.values(), ...(options.deliveryCache.absent?.values() || [])]) {
-    if (readSource(read.root, read.reference, read.limit).sha256 !== read.source.sha256) fail('clock-source-unstable');
+    if (readSource(read.root, read.reference, read.limit, read.json, read.bytesOnly).sha256 !== read.source.sha256) fail('clock-source-unstable');
   }
 }
 function revisionBlobHash(cwd, revision, relative) {
@@ -196,7 +205,7 @@ function validateCurrentSources(options, envelope, fullScope) {
   if (!envelope || !Array.isArray(envelope.workspace) || !scope.length) fail('delivery-current-source-binding-missing');
   if (!sameRoot(envelope.code_dir, codeRoot)) fail('delivery-code-root-mismatch');
   for (const relative of scope) {
-    const source = deliverySource(options, codeRoot, relative, sourceLimit);
+    const source = deliverySource(options, codeRoot, relative, sourceLimit, false, true);
     if (source.status !== 'valid') fail('delivery-current-source-changed');
     const expected = capturedSourceHash(options, envelope, relative, codeRoot);
     const key = codeRoot + '\0' + relative;
@@ -205,7 +214,7 @@ function validateCurrentSources(options, envelope, fullScope) {
       const read = (options.currentHashReader || ((cwd, file) => require('./forge-vcs').hashPath(cwd, file,
         { vcs: 'git', maxBuffer: 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1' } })))(codeRoot, relative);
       if (!read?.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(read.hash)) fail('delivery-current-source-unreadable');
-      if (readSource(codeRoot, relative, sourceLimit).sha256 !== source.sha256) fail('clock-source-unstable');
+      if (readSource(codeRoot, relative, sourceLimit, false, true).sha256 !== source.sha256) fail('clock-source-unstable');
       cache.hashes.set(key, read.hash);
     }
     if (cache.hashes.get(key) !== expected) fail('delivery-current-source-changed');
@@ -873,7 +882,7 @@ function readEndpointProof(options = {}) {
       try { scope = captureScope(scopeOptions, e, [...union]).scope; } catch { refuse('endpoint-scope-missing', { root_id: root.id, detail: 'scope-root-unresolved' }); }
       if (scope.length > 256) refuse('endpoint-scope-limit', { root_id: root.id });
       for (const relative of scope) {
-        if (deliverySource(scopeOptions, root.path, relative, 8 * MAX_JSON).status !== 'valid') refuse('endpoint-scope-missing', { root_id: root.id, path: relative });
+        if (deliverySource(scopeOptions, root.path, relative, 8 * MAX_JSON, false, true).status !== 'valid') refuse('endpoint-scope-missing', { root_id: root.id, path: relative });
       }
       if (scope.length) {
         try { validateCurrentSources(scopeOptions, e, [...union]); }

@@ -269,6 +269,7 @@ function readDeclaredPaths(text) {
 
 function collectUnitDeclaredPaths(unitDir, cwd) {
   const out = [];
+  let qualified = false, currentRootFound = false;
   const walk = (dir, depth) => {
     if (depth > 4) return;
     let entries = [];
@@ -280,6 +281,7 @@ function collectUnitDeclaredPaths(unitDir, cwd) {
         const content = fs.readFileSync(full, 'utf8');
         const declared = readDeclaredPaths(content);
         if (declared.some(p => p.includes('::'))) {
+          qualified = true;
           if (!cwd) throw new Error('review-root-context-required');
           const fields = require('./forge-must-haves').parseExecutionFields(content);
           const roots = require('./forge-code-roots');
@@ -287,16 +289,20 @@ function collectUnitDeclaredPaths(unitDir, cwd) {
             primary_root_id: fields.primary_root_id, code_roots: fields.code_roots });
           const physical = fs.realpathSync.native(cwd);
           const current = contract.code_roots.find(r => roots.key(r.path) === roots.key(physical));
-          if (!current) throw new Error('review-root-context-mismatch');
+          // Validate foreign task paths too, before filtering this physical root.
+          // A slice may contain valid single-root tasks for several code roots.
+          if (current) currentRootFound = true;
           for (const p of declared) {
             const resolved = roots.resolvePath(contract, p);
-            if (resolved.root_id === current.id) out.push(resolved.path);
+            if (current && resolved.root_id === current.id) out.push(resolved.path);
           }
         } else out.push(...declared);
       }
     }
   };
   walk(unitDir, 0);
+  // Never turn a wholly foreign unit into the caller's unscoped working-copy diff.
+  if (qualified && !currentRootFound) throw new Error('review-root-context-mismatch');
   return out;
 }
 

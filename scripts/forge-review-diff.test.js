@@ -295,6 +295,46 @@ test('manifest reader tolerates the plan shapes actually on disk', () => {
   assert.deepStrictEqual(engine.readDeclaredPaths(''), []);
 });
 
+test('mixed-root unit manifest validates foreign paths and selects only the physical root', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-rd-roots-'));
+  try {
+    const unit = path.join(root, 'unit'), a = path.join(root, 'a'), b = path.join(root, 'b'), other = path.join(root, 'other');
+    fs.mkdirSync(unit);
+    for (const cwd of [a, b, other]) {
+      fs.mkdirSync(cwd);
+      assert.equal(spawnSync('git', ['init', '-q'], { cwd, windowsHide: true }).status, 0);
+    }
+    const plan = (id, cwd, declared) => [
+      '---', 'roots_schema: 2', `primary_root_id: ${id}`, 'code_roots:',
+      `  - id: ${id}`, `    path: '${cwd.replace(/\\/g, '/')}'`, '    vcs: git',
+      'writes:', ...declared.map(p => `  - '${p}'`), '---',
+    ].join('\n');
+    const alpha = path.join(unit, 'T01-PLAN.md'), beta = path.join(unit, 'T02-PLAN.md');
+    fs.writeFileSync(alpha, plan('alpha', a, ['alpha::src/a.js']));
+    fs.writeFileSync(beta, plan('beta', b, ['beta::src/b.js']));
+    assert.deepEqual(engine.collectUnitDeclaredPaths(unit, a), ['src/a.js']);
+    assert.deepEqual(engine.collectUnitDeclaredPaths(unit, b), ['src/b.js']);
+    assert.throws(() => engine.collectUnitDeclaredPaths(unit, other), /review-root-context-mismatch/,
+      'a wholly foreign unit cannot fall back to the whole working copy');
+    assert.throws(() => engine.collectUnitDeclaredPaths(unit), /review-root-context-required/);
+    for (const invalid of ['missing::src/b.js', 'beta::../outside.js']) {
+      fs.writeFileSync(beta, plan('beta', b, [invalid]));
+      assert.throws(() => engine.collectUnitDeclaredPaths(unit, a), /root|path/,
+        'invalid foreign paths must be resolved before ignoring a foreign task');
+    }
+    fs.writeFileSync(beta, plan('missing', b, ['beta::src/b.js']));
+    assert.throws(() => engine.collectUnitDeclaredPaths(unit, a), /root|path/);
+    fs.writeFileSync(beta, plan('beta', b, ['beta::src/b.js']));
+    const scope = engine.computeScope({ versioned: ['src/a.js', 'other/owner.js'], untracked: [],
+      manifest: new Set(engine.collectUnitDeclaredPaths(unit, a)) });
+    assert.deepEqual(scope.versioned, ['src/a.js']);
+    assert.deepEqual(scope.excluded, ['other/owner.js']);
+  } finally {
+    assert(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('manifest reader reads the object form of must_haves.artifacts, whole', () => {
   // The shape every T##-PLAN.md in this repo writes. The nested keys of an
   // entry used to end the list at the first one — so `artifacts` contributed
