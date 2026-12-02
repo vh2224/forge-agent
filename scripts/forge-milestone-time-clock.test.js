@@ -907,6 +907,17 @@ try {
       write(f.cwd, 'evidence/result.png', Buffer.concat([png, Buffer.from([0xff])]));
       assert.equal(clock.readDeliveries(f).unproven[0].reason, 'delivery-current-source-changed');
     });
+    test('declared-current-source-over-two-mib-completes-within-the-eight-mib-bound', () => {
+      // A generated product file (e.g. a reader snapshot) passes the 2 MiB evidence bound; the task proof keeps the 8 MiB one.
+      const big = Buffer.alloc(3 * MB, 0x61);
+      const f = deliveredFixture({ sources: ['scripts/result.js', 'manifest/snapshot.json'], sourceContents: { 'manifest/snapshot.json': big } });
+      assert.equal(clock.readDeliveries(f).proven.length, 1, 'a 3 MiB declared source is proven');
+      write(f.cwd, 'manifest/snapshot.json', Buffer.concat([big, Buffer.from('b')]));
+      assert.equal(clock.readDeliveries(f).unproven[0].reason, 'delivery-current-source-changed', 'drift is still rejected');
+      const cwd = fs.realpathSync.native(root()), cache = { files: new Map(), hashes: new Map(), blobs: new Map(), bytes: 0 };
+      write(cwd, 'huge.bin', Buffer.alloc(8 * MB + 1, 0x61));
+      assert.throws(() => cacheApi.deliverySource({ deliveryCache: cache }, cwd, 'huge.bin', 8 * MB, false, true), e => e.code === 'clock-source-limit');
+    });
     test('binary-cache-reread-and-text-upgrades-preserve-encoding-and-byte-limits', () => {
       const cwd = fs.realpathSync.native(root()), cache = cacheApi.createEndpointDeliveryCaches().current;
       const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
