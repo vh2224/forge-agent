@@ -1138,3 +1138,11 @@ Evidence: independent static precision proof; targeted RED/GREEN and existing ve
 Decision: restrict the same precision repair to six identity reads inside writeFreshLiveFile. BigInt dev/ino, nlink1n and BigInt byte-length comparisons preserve the existing physical path, ACL, exclusive-create and byte-readback guards. The existing real parent rename/mkdir regression uses adjacent64-bit inode identities that collide as Number; refusal must occur before any open. Four existing private-role positives retain exact payload/ACL and no-repair checks.
 
 Validation: bounded original-case RED/GREEN and four-role positive verification pending; no whole Bridge, real OS ACL, boot or version rerun. Static Number identity aliasing is confirmed independently; the previous Windows CI parent-drift occurrence did not retain filesystem identities and its cause remains UNKNOWN.
+
+## 2026-12-02 — Reviewed Claude 2.1.334 prepare profile
+
+Problem: after Claude Code updated to 2.1.334, `prepare-budget` refused with `native-host-prepare-version-unsupported` before any owner context; native execute-task dispatch could not start on the consumer host.
+
+Decision: add 2.1.334 to the reviewed version table with its own profile. Measured on the Windows Git-Bash host, the Bash tool wrapper is byte-identical in shape to 2.1.333 (`\builtin shopt`, braced `eval`, quoted cwd file), so a new `REVIEWED_PREPARE_WRAPPERS` table maps each reviewed profile to the wrapper shape it observes (2.1.334 → the 2.1.333 wrapper). The snapshot CODE is then checked under the version's own profile. The 2.1.334 snapshot keeps the 41-line shape and executable bindings; only line 6 quotes the `hash`/`typeset` builtins, so its parameterized CODE gets its own pinned digest (`3dfdcf92…`, identical across two independent session snapshots). CODE333 is refused under 2.1.334 and vice versa; any other version still refuses before OwnerContext.
+
+Validation: focused fixture regressions (CODE334 preimage digest, only-line-6 delta, cross-profile refusals, wrapper table, version table) and the two live 2.1.334 snapshots of the consumer host accepted under the new profile; GitHub CI pending; no Native LIVE or provider invocation in CI.
