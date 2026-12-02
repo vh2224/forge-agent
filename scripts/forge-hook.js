@@ -547,6 +547,7 @@ if (phase === 'native-live') {
     if (done) return; done = true;
     const code = /^[a-z0-9-]{1,100}$/.test(error?.code || '') ? error.code : 'native-host-hook-refused';
     process.stdout.write('{}\n'); process.stderr.write(code + '\n'); process.exitCode = 2;
+    if(code==='native-host-live-foreign-session')process.stderr.write(JSON.stringify({schema_version:1,kind:'forge-native-boot-recovery-guidance',code,message:'A janela permanece retida. Em terminal externo ao Claude, use node <FORGE_SCRIPTS_DIR>/forge-doctor.js --owner-window --cwd <OWNER> --request <ORIGINAL_REQUEST.json> --apply --json. Recuperação de boot só atende novas janelas com âncora autenticada, BootId posterior e uptime regressiva; legado ou verificação tardia recusam. Nenhum reboot é executado.'})+'\n');
     if (stopEscape) { process.stderr.write('native-host-live-stop-escape\n'); process.exitCode = 0; }
     // Optional client-local observation only. Own data descriptors avoid getters;
     // malformed diagnostics never change the original code/stdout/exit refusal.

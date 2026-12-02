@@ -743,13 +743,13 @@ function liveACL(file,directory=false){physical(file,directory);return checkedAC
 function writeFreshLiveFile(file,bytes,role){
  const roles={'ingress-key':['ingress.key',32],'owner-locator':['owner.json',8192],sealed:['sealed-invocation.json',LIMIT.body],'agent-input-pointer':['agent-input-pointer.json',LIMIT.header]},spec=Object.hasOwn(roles,role)?roles[role]:null;
  if(!spec||!Buffer.isBuffer(bytes)||bytes.length<1||bytes.length>spec[1]||path.basename(file)!==spec[0])fail('native-host-private-file-bound');
- const directory=physical(path.dirname(file),true),parent=fs.statSync(directory);liveACL(directory,true);const checkedParent=fs.statSync(physical(directory,true));if(checkedParent.dev!==parent.dev||checkedParent.ino!==parent.ino)fail('native-host-private-file-changed');
- let fd,created;try{fd=fs.openSync(file,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|(fs.constants.O_NOFOLLOW||0),0o600);created=fs.fstatSync(fd);if(!created.isFile()||created.nlink!==1)fail('native-host-physical-type');fs.writeFileSync(fd,bytes);}finally{if(fd!==undefined)fs.closeSync(fd);}
- physical(file);const observed=fs.statSync(file);if(observed.dev!==created.dev||observed.ino!==created.ino||observed.size!==bytes.length)fail('native-host-private-file-changed');
+ const directory=physical(path.dirname(file),true),parent=fs.statSync(directory,{bigint:true});liveACL(directory,true);const checkedParent=fs.statSync(physical(directory,true),{bigint:true});if(checkedParent.dev!==parent.dev||checkedParent.ino!==parent.ino)fail('native-host-private-file-changed');
+ let fd,created;try{fd=fs.openSync(file,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|(fs.constants.O_NOFOLLOW||0),0o600);created=fs.fstatSync(fd,{bigint:true});if(!created.isFile()||created.nlink!==1n)fail('native-host-physical-type');fs.writeFileSync(fd,bytes);}finally{if(fd!==undefined)fs.closeSync(fd);}
+ physical(file);const observed=fs.statSync(file,{bigint:true});if(observed.dev!==created.dev||observed.ino!==created.ino||observed.size!==BigInt(bytes.length))fail('native-host-private-file-changed');
  const acl=checkedACL(file,false,liveOS({action:'protect-file',file}));if(acl.protected!==true)fail('native-host-key-acl');
  const pair=livePair([{action:'acl',file:directory,directory:true},{action:'acl',file}]);if(pair[1].protected!==true)fail('native-host-key-acl');
- const after=fs.statSync(physical(file)),parentAfter=fs.statSync(physical(directory,true));
- if(after.dev!==created.dev||after.ino!==created.ino||after.size!==bytes.length||parentAfter.dev!==parent.dev||parentAfter.ino!==parent.ino||!read(file,spec[1]).equals(bytes))fail('native-host-private-file-changed');
+ const after=fs.statSync(physical(file),{bigint:true}),parentAfter=fs.statSync(physical(directory,true),{bigint:true});
+ if(after.dev!==created.dev||after.ino!==created.ino||after.size!==BigInt(bytes.length)||parentAfter.dev!==parent.dev||parentAfter.ino!==parent.ino||!read(file,spec[1]).equals(bytes))fail('native-host-private-file-changed');
 }
 const ORIGINAL_HOOK_CARRIER_KEYS=Object.freeze(["FORGE_CLAUDE_OWNER_SESSION_ID","FORGE_CLAUDE_OWNER_SOURCE","FORGE_NATIVE_HOST_PID","FORGE_NATIVE_HOST_STARTED","FORGE_NATIVE_HOST_EXE","FORGE_NATIVE_HOST_EXE_SHA256","FORGE_NATIVE_HOST_EXE_VERSION","FORGE_NATIVE_HOST_HOOK","FORGE_NATIVE_HOST_HOOK_SHA256","FORGE_NATIVE_HOST_CONFIG_DIR","FORGE_NATIVE_HOST_BOOTSTRAP_SOURCE"]);
 function originalHook(phase,hookSource,ordinaryFileLock=false){
@@ -847,7 +847,7 @@ function liveSources(facts,bootstrap){
  const agent=physical(unique[0]),raw=read(agent),text=raw.toString('utf8');
  if(!/^---\r?\n[\s\S]+?\r?\n---\r?\n/.test(text)||!/^name:\s*forge-native-files\s*$/m.test(text)||!/^tools:\s*Read,\s*Write\s*$/m.test(text)||!/^background:\s*false\s*$/m.test(text)||!/^maxTurns:\s*100\s*$/m.test(text))fail('native-host-files-profile-definition');
  const settings=[path.join(bootstrap.config,'settings.json'),path.join(bootstrap.config,'settings.local.json'),...[facts.owner,...facts.execution_contract.code_roots.map(r=>r.path)].flatMap(p=>[path.join(p,'.claude','settings.json'),path.join(p,'.claude','settings.local.json')])];
- const files=[bootstrap.hook,__filename,agent,...[...new Set(settings)].filter(p=>fs.existsSync(p))];
+ const files=[bootstrap.hook,__filename,path.join(__dirname,'forge-native-boot-recovery.js'),agent,...[...new Set(settings)].filter(p=>fs.existsSync(p))];
  assertNativePreSettings([...new Set(settings)],bootstrap);assertNativePostSettings([...new Set(settings)],bootstrap);
  return{agent,agent_sha256:hash(raw),pins:files.map(file=>({file:physical(file),sha256:hash(read(file))}))};
 }

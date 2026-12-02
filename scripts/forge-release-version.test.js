@@ -59,7 +59,23 @@ try {
   assert.strictEqual(api.resolveVersion(repo).new_tag, 'v2.0.0');
   const nestedArchive = path.join(repo, 'vendor', 'forge-agent-4.20.7');
   fs.mkdirSync(nestedArchive, { recursive: true });
-  assert.throws(() => api.resolveVersion(nestedArchive), error => error.code === 'version-not-git');
+  const originalStat = fs.statSync;
+  const repoInode = 9007199254740992n, nestedInode = 9007199254740993n;
+  assert.strictEqual(Number(repoInode), Number(nestedInode));
+  fs.statSync = function (file, options) {
+    const stats = originalStat.call(fs, file, options), resolved = path.resolve(String(file));
+    if (resolved === path.resolve(repo) || resolved === path.resolve(nestedArchive)) {
+      const inode = resolved === path.resolve(repo) ? repoInode : nestedInode;
+      stats.dev = options && options.bigint ? 17n : 17;
+      stats.ino = options && options.bigint ? inode : Number(inode);
+    }
+    return stats;
+  };
+  try {
+    assert.throws(() => api.resolveVersion(nestedArchive), error => error.code === 'version-not-git');
+    const repoAlias = path.join(repo, '..', path.basename(repo));
+    assert.strictEqual(api.resolveVersion(repoAlias).new_tag, 'v2.0.0');
+  } finally { fs.statSync = originalStat; }
   assert.strictEqual(product.archiveVersion(nestedArchive), '4.20.7');
   const shallow = `${repo}-shallow`;
   const cloned = spawnSync('git', ['clone', '-q', '--depth', '1', '--no-tags', `file:///${repo.replace(/\\/g, '/')}`, shallow],

@@ -1114,3 +1114,27 @@ Problem: since #550 the controller derives a successor begin key per administrat
 Decision: only `begin_key` strips trailing `:released-[a-f0-9]{16}` segments (at most 32) and then requires the unchanged ordinary id grammar on the remaining base. Every other id keeps the plain 128-character bound. Existing begin records keep their keys; nothing is renamed or compressed, so committed successor begins stay idempotent.
 
 Validation: focused request regression (0, 1, 2, 3 and 32 hops admitted, including a maximal 128-character base; 33 hops, foreign or uppercase suffixes and over-long bases refused; run/milestone/dispatch ids still refuse the long form). GitHub CI pending; no Native LIVE or provider invocation.
+
+## 2026-12-01 — Future Native windows: authenticated conservative Windows boot recovery (#562)
+
+Decision: replace plain-JSON/dead-PID/polling release with an ORIGINAL anchor enrolled only through genuine Native LIVE admission. Bind complete request, host/relay PID/start, generation/token, machine/SID and physical roots; authenticate it using a private external HMAC key with OS ACL/DPAPI checks. A later recovery requires real stable BootId strictly greater and GetTickCount64 strictly regressed by more than two seconds on the same machine. No undocumented boot-GUID ABI, auto reboot, provider call or new background framework is introduced.
+
+This deliberately refuses ambiguous/late verification even after an actual restart: a window opened 10 seconds after boot may not recover when new-boot verification occurs after 10 seconds. Legacy missing anchor or complete original request refuses by name. Doctor --owner-window --apply is the production external-terminal entry; the foreign-session hook remains deny and gives that command. The retained Native manifest can supply its exact complete request after digest validation; IDs or reconstructed JSON cannot substitute it.
+
+The opaque witness is revalidated and consumed under the existing reconciliation guard/CAS, releasing only external coordination. historical_join stays not-observed; run, BEGIN, unit lease, claim, receipts/channels and acceptance/publication gates remain unchanged. Sidecar and genuine-join paths are preserved. Project copies, same boot, tampering, foreign roots and JSON capabilities refuse; arbitrary same-SID key access/admin/full-machine clones are outside the existing threat boundary.
+
+Validation: three existing scoped checks passed (private DATA original boot/doctor frame, Doctor whole and HookStop whole), plus one real READONLY OS observe smoke. No real reboot, between-boot recovery, key enrollment/ACL mutation, Native LIVE, provider or consumer session was tested. Independent core security review passed; final provenance/union/CI remain separate. Technical evidence: issue562-boot-producer-research-20261201-r1 REPORT f534a22b18f076894838c0eba88b72fbaa2c3c58f84700589f97c37b7a458a82 and BOOT-GUID-ADDENDUM; security checklist 2cacdc6a…187cbdd and final functional review116ee313…de91a0e. Microsoft BootId and GetTickCount64 references and the availability limitation are documented in shared/forge-owner-recovery.md.
+
+
+## 2026-12-01 — Exact filesystem identity at the release root
+
+Problem: Number-valued stat dev/ino can merge distinct identities above2^53. Decision: only the release resolver sameDirectory reads both stats with bigint:true; physical directory equality, alias support and ancestor-repository refusal remain unchanged. The deterministic existing nested-archive case supplies adjacent64-bit inodes that alias as Number, restores its scoped fs wrapper in finally and preserves the same-identity path positive.
+
+Evidence: independent static precision proof; targeted RED/GREEN and existing version suite pending. The observed PR563 Windows CI failure did not record filesystem identities, so its cause remains UNKNOWN. No boot-recovery policy, release gate, timeout or broad filesystem refactor is changed.
+
+
+## 2026-12-02 — Exact private-leaf creation identity (#564)
+
+Decision: restrict the same precision repair to six identity reads inside writeFreshLiveFile. BigInt dev/ino, nlink1n and BigInt byte-length comparisons preserve the existing physical path, ACL, exclusive-create and byte-readback guards. The existing real parent rename/mkdir regression uses adjacent64-bit inode identities that collide as Number; refusal must occur before any open. Four existing private-role positives retain exact payload/ACL and no-repair checks.
+
+Validation: bounded original-case RED/GREEN and four-role positive verification pending; no whole Bridge, real OS ACL, boot or version rerun. Static Number identity aliasing is confirmed independently; the previous Windows CI parent-drift occurrence did not retain filesystem identities and its cause remains UNKNOWN.

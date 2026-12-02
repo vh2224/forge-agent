@@ -566,13 +566,14 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
     try {
       const currentRelay = relayReference(syncProfile('assertActivityAdmission', profileHandle, r));
       if (roots.digest(currentRelay) !== roots.digest(liveRelay)) fail('native-owner-live-relay-changed');
+      const bootEnrollment = liveRelay ? require('./forge-native-boot-recovery').createEnrollment(profileHandle,r) : null;
       ownerWindow = windows.open(owner, { kind: 'unit-execution', task_id: runId,
         coordination: 'native-host-profile-v1', host_runtime: actor.hostRuntime, host_session_sha256: roots.digest(actor.sessionId),
         dispatch_id: r.dispatchId, request_sha256: requestSha, unit_key: unit,
         request_fingerprint: require('./forge-unit-sidecar').artifactFingerprint(r), recovery_identity_sha256: roots.digest(identity),
         result_file_sha256: roots.digest(path.resolve(r.resultFile)), begin_key: begin.idempotency_key, begin_sha256: beginSha,
         lease_generation: generation, owner_token_sha256: sha(token), lease_deadline_at: leaseWindow.deadline_at,
-        ...(liveRelay ? { native_host_relay: liveRelay } : {}) });
+        ...(liveRelay ? { native_host_relay: liveRelay } : {}) }, bootEnrollment);
     } catch (error) { leaseWindow.close();throw error; }
   });
   const scope = Object.freeze({
