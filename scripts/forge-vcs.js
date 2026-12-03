@@ -955,6 +955,7 @@ function svnStrictSnapshot(cwd, opts = {}) {
         seen.add(key);
         const linkTarget = fs.readlinkSync(absolute);
         entries.push({ path: key, kind: 'link', hash: evidenceHash(linkTarget), link_target: linkTarget,
+          ...(opts.captureMode ? { mode: stat.mode & 0o777 } : {}),
           properties_hash: properties.get(key) || emptyProperties, status: localState(key) });
         return;
       }
@@ -964,6 +965,7 @@ function svnStrictSnapshot(cwd, opts = {}) {
       if (seen.has(key)) throw new Error('svn-snapshot-path-collision');
       seen.add(key);
       const state = { path: key, kind: stat.isDirectory() ? 'dir' : 'file', hash: null,
+        ...(opts.captureMode ? { mode: stat.mode & 0o777 } : {}),
         properties_hash: properties.get(key) || emptyProperties, status: localState(key) };
       if (stat.isDirectory()) {
         entries.push(state);
@@ -993,6 +995,7 @@ function svnStrictSnapshot(cwd, opts = {}) {
           const current = fs.lstatSync(absolute), opened = fs.fstatSync(fd);
           if (!current.isFile() || current.isSymbolicLink() || readBytes !== stat.size
               || opened.size !== stat.size || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs
+              || (opts.captureMode && (current.mode !== stat.mode || opened.mode !== stat.mode))
               || current.ino !== stat.ino || current.dev !== stat.dev) throw new Error('svn-snapshot-unstable');
         } finally { fs.closeSync(fd); }
         bytes += readBytes; state.hash = digest.digest('hex'); entries.push(state);
