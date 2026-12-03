@@ -127,6 +127,7 @@ const CODES = Object.freeze([
   // U0e: owner plan mutations of the direct creators (add-task, add-slice, decompose).
   'plan-mutation-invalid', 'plan-mutation-owner-mismatch', 'plan-mutation-boundary-deferred', 'plan-mutation-pending',
   'plan-mutation-slice-exists', 'plan-mutation-task-exists', 'plan-mutation-parent-invalid', 'plan-mutation-ref-invalid',
+  'plan-mutation-decomposition-pause-required',
   'plan-mutation-ref-stale', 'plan-mutation-base-changed', 'plan-mutation-known-changed', 'plan-mutation-parent-altered',
   'plan-mutation-substitution-invalid', 'plan-mutation-delta-mismatch', 'plan-mutation-evidence-invalid',
   // amend-writes: the owner amends the writes of an admitted task that has not completed.
@@ -1597,6 +1598,7 @@ function prepareTaskAmendment(owner, input, base) {
     const frontmatter = openingFence(parent.content) ? must().extractFrontmatter(parent.content) : null;
     if (frontmatter === null) refuse('plan-mutation-parent-invalid', `${input.parent} has no frontmatter block to mark DECOMPOSED`, { task_id: input.parent });
     if (/^status\s*:/m.test(frontmatter)) refuse('plan-mutation-parent-invalid', `${input.parent} already carries a status`, { task_id: input.parent });
+    assertDecompositionPause(owner.real, input, parent.sha256);
   }
   return { semantic_sha256: semantic, before: beforeInventory(collected, known) };
 }
@@ -1607,6 +1609,54 @@ function beforeInventory(collected, known) {
     task_plans: collected.task_plans.map((task, index) => ({ id: task.id, path: task.path, sha256: task.sha256, bytes: task.bytes,
       declaration_sha256: known.declarations[index] ? known.declarations[index].declaration_sha256 : null })),
   };
+}
+// Admission must have the same usable parent pause that decompose-continue and
+// aggregate verification require. This reads durable proof; it observes no live worker.
+// Historical chain/admission replay deliberately does not call this guard.
+function assertDecompositionPause(cwd, scope, parentSha256) {
+  const key = `execute-task/${scope.parent}`, api = controller();
+  const required = reason => refuse('plan-mutation-decomposition-pause-required',
+    `${scope.parent} requires its current genuine decompose-pause before decompose; stop/join and reconcile the original attempt, invoke decompose-pause, then begin-mutation and decompose-continue`,
+    { task_id: scope.parent, reason_code: reason });
+  try {
+    const records = milestoneTransactions(cwd, scope.milestone);
+    const pending = api.incompleteUnits(cwd, scope.milestone).filter(record => record.action === 'pause'
+      && record.unit.key === key && record.after?.state?.active_slice === scope.slice
+      && record.result?.output?.decomposition_attempt);
+    if (pending.length !== 1) required(pending.length ? 'ambiguous-pause' : 'matching-pause-missing');
+    const pause = pending[0], proof = pause.result.output.decomposition_attempt;
+    if (pause.phase !== 'committed' || pause.boundary?.handoff_ready !== true || pause.result.status !== 'cancelled'
+      || !isObject(proof) || proof.status !== 'done' || proof.plan_sha256 !== parentSha256
+      || typeof proof.workflow_id !== 'string' || !proof.workflow_id.trim()
+      || !Number.isInteger(proof.parent_step) || proof.parent_step < 1
+      || !Number.isInteger(proof.max_steps) || proof.parent_step > proof.max_steps) required('pause-proof-invalid');
+    const begins = records.filter(record => record.action === 'begin' && record.phase === 'committed'
+      && record.unit.key === key && record.after?.state?.active_slice === scope.slice);
+    const matching = begins.filter(record => record.idempotency_key === proof.begin_key);
+    if (matching.length !== 1) required('matching-begin-missing');
+    const begin = matching[0];
+    if (api.recordChecksum(begin) !== proof.begin_checksum || begin.owner_digest !== pause.owner_digest
+      || begin.host_runtime !== pause.host_runtime || begin.lease_generation !== pause.lease_generation
+      || begin.milestone !== pause.milestone || pause.milestone !== scope.milestone
+      || begin.workflow_binding && begin.workflow_binding.workflow_id !== proof.workflow_id) required('pause-begin-mismatch');
+    const events = api.readEvents(api.eventsFile(cwd, scope.milestone));
+    function sequence(transaction) {
+      const published = events.filter(event => event.idempotency_key === transaction.idempotency_key);
+      if (published.length !== 1 || !Number.isSafeInteger(published[0].sequence) || published[0].sequence < 1) required('event-order-unavailable');
+      const event = { ...published[0] }; delete event.sequence;
+      if (api.recordChecksum(event) !== api.recordChecksum(transaction.event)) required('event-record-mismatch');
+      return published[0].sequence;
+    }
+    const began = sequence(begin), paused = sequence(pause);
+    if (began >= paused || begins.some(record => sequence(record) > began)) required('pause-is-not-latest-attempt');
+    if (records.some(record => record.phase === 'committed' && record.unit.key === key
+      && ['complete', 'pause', 'fail', 'expired-safe'].includes(record.action) && record.idempotency_key !== pause.idempotency_key
+      && record.owner_digest === begin.owner_digest && record.host_runtime === begin.host_runtime
+      && record.lease_generation === begin.lease_generation && sequence(record) > paused)) required('pause-has-later-terminal');
+  } catch (error) {
+    if (error?.code === 'plan-mutation-decomposition-pause-required') throw error;
+    required('decomposition-evidence-invalid');
+  }
 }
 // amend-writes never rewrites delivered work: a task checked in the S-plan, or with a committed
 // successful execute-task completion of this slice (or of an unattributable slice: fail closed),
@@ -1866,6 +1916,10 @@ function finishOwnerPlanMutation(cwd, mutationRef) {
     const base = mutationBaseOf(classified);
     if (!base || !sameBase(base, intent.base)) {
       refuse('plan-mutation-base-changed', `the slice generation is no longer the one the intent amends (${classified.status})`);
+    }
+    if (intent.operation === 'decompose') {
+      const parent = intent.before.task_plans.find(task => task.id === intent.parent_task_id);
+      assertDecompositionPause(owner.real, { ...intent, parent: intent.parent_task_id }, parent?.sha256);
     }
     const evidence = admitOwnerMutation(owner, intent);
     const record = {

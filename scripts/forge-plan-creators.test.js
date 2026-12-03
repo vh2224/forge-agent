@@ -162,6 +162,30 @@ function beginExecute(dir, task, key) {
   return controller.begin(dir, { milestone: M, unit: `execute-task/${task}`, slice: S, state_patch: { active_slice: S }, host_runtime: HOST,
     owner_token: `owner-${key}`, session: 'session-neutral', idempotency_key: key }, { prefsReader });
 }
+// Synthetic ready receipt and joined local process, as in the original R9 fixture.
+// The real pause API still validates request/plan, owner, workflow and root bindings.
+function genuineDecompositionPause(dir, task, key) {
+  const begun = beginExecute(dir, task, key);
+  assert.strictEqual(begun.ok, true, JSON.stringify(begun));
+  const record = controller.lookupRecord(dir, 'transaction', key), planFile = taskFile(dir, task);
+  const request = { cwd: dir, contextRoot: dir, milestoneId: M, sliceId: S, taskId: task, phase: 'execute', scope: 'milestone',
+    unitType: 'execute-task', workflowId: key, dispatchId: key, planFile, route: { host_runtime: HOST, resolved_worker_engine: 'claude' } };
+  const receipt = path.join(dir, '.gsd', `${key}.receipt.json`);
+  fs.writeFileSync(receipt, JSON.stringify({ phase: 'ready', fingerprint: require('./forge-unit-sidecar').artifactFingerprint(request),
+    recovery_identity_sha256: require('./forge-code-roots').digest(require('./forge-attempt-recovery').requestIdentity(request)),
+    execution: { inputs: { [planFile]: sha(fs.readFileSync(planFile)) } }, result: { status: 'done', questions: [] } }));
+  const stopped = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true });assert.strictEqual(stopped.status, 0);
+  const context = { request, receipt_path: receipt, begin_key: key, begin_checksum: controller.recordChecksum(record),
+    roots: [{ root_id: 'primary', path: dir }], pending_questions: [] };
+  const paused = controller.pauseDecomposition(dir, { milestone: M, unit: `execute-task/${task}`, host_runtime: HOST,
+    owner_token: begun.owner_token, generation: begun.generation, begin_key: key, begin_checksum: controller.recordChecksum(record), idempotency_key: `${key}-pause` }, {
+    prefsReader, workflow: { mode: 'auto', workflow_id: key, step_count: 1, max_steps: 5 }, inspectAttempt: () => context,
+    processProbe: () => stopped.status === 0 ? 'stopped' : 'unknown',
+    reconcileRoots: ({ root }) => ({ root_id: root.root_id, process_stopped: root.path === fs.realpathSync.native(dir), reconciled: root.path === fs.realpathSync.native(dir) }),
+  });
+  assert.strictEqual(paused.transaction.phase, 'committed');
+  return { begin: record, pause: controller.lookupRecord(dir, 'transaction', `${key}-pause`) };
+}
 // The real controller begin in a fresh process (a restart sees only durable records).
 function freshExecute(dir, task, key) {
   const script = [
@@ -389,6 +413,8 @@ test('issue343 U0e-3 add-slice needs a fully valid graph and decompose keeps the
   refused(begin(dir, 'decompose', ['T02.1']), 'plan-mutation-parent-invalid', 'no parent');
   refused(begin(dir, 'add-task', ['T04'], { parent: 'T02' }), 'plan-mutation-invalid', 'a parent outside decompose');
   assert.deepStrictEqual(chainNames(dir), []);
+  refused(begin(dir, 'decompose', ['T02.1', 'T02.2'], { parent: 'T02' }), 'plan-mutation-decomposition-pause-required', 'a generic pause is not a decomposition pause');
+  genuineDecompositionPause(dir, 'T02', 'u0e3-genuine-decomposition');
   const original = fs.readFileSync(taskFile(dir, 'T02'));
   const siblings = { T01: fs.readFileSync(taskFile(dir, 'T01')), T03: fs.readFileSync(taskFile(dir, 'T03')) };
   const split = ok(begin(dir, 'decompose', ['T02.1', 'T02.2'], { parent: 'T02' }), 'decompose begin').mutation;
@@ -799,6 +825,75 @@ function pauseExecute(dir, task, key) {
   assert.strictEqual(held(dir, `execute-task/${task}`), null, 'the paused task released its lease');
   return begun;
 }
+
+test('issue577 decomposition admission requires current genuine pause and preserves admission replay', () => {
+  const request = dir => ({ operation: 'decompose', milestone: M, slice: S, parentTaskId: 'T01',
+    changedTaskIds: ['T01.1', 'T01.2'], ownerBinding: { owner: dir } });
+  const missing = planned('d577-missing', VALID()).dir;
+  refuses(() => pv.beginOwnerPlanMutation(missing, request(missing)), 'plan-mutation-decomposition-pause-required', 'never-started parent');
+  assert.deepStrictEqual(chainNames(missing), []);
+  genuineDecompositionPause(missing, 'T02', 'd577-other-parent');
+  refuses(() => pv.beginOwnerPlanMutation(missing, request(missing)), 'plan-mutation-decomposition-pause-required', 'another parent does not qualify');
+  assert.deepStrictEqual(chainNames(missing), []);
+
+  const dir = planned('d577-proof', VALID()).dir, genuine = genuineDecompositionPause(dir, 'T01', 'd577-genuine');
+  const pauseFile = controller.transactionFile(dir, genuine.pause.idempotency_key), pauseBytes = fs.readFileSync(pauseFile);
+  for (const [label, alter] of [
+    ['malformed proof', record => { record.result.output.decomposition_attempt = {}; }],
+    ['foreign begin', record => { record.result.output.decomposition_attempt.begin_key = 'another-parent-begin'; }],
+    ['foreign slice', record => { record.after.state.active_slice = 'S02'; }],
+    ['changed begin checksum', record => { record.result.output.decomposition_attempt.begin_checksum = '0'.repeat(64); }],
+    ['different plan', record => { record.result.output.decomposition_attempt.plan_sha256 = '0'.repeat(64); }],
+    ['invalid workflow budget', record => { record.result.output.decomposition_attempt.parent_step = 0; }],
+  ]) {
+    const changed = JSON.parse(pauseBytes);alter(changed);fs.writeFileSync(pauseFile, JSON.stringify(changed));
+    try {
+      let error;
+      try { pv.beginOwnerPlanMutation(dir, request(dir)); } catch (caught) { error = caught; }
+      // Canonical journal validation may reject a malformed stored record before
+      // the semantic pause guard. Preserve that stronger boundary refusal.
+      assert(error && ['plan-mutation-decomposition-pause-required', 'plan-mutation-boundary-deferred'].includes(error.code), label);
+      assert.deepStrictEqual(chainNames(dir), [], 'rejected proof publishes no intent');
+    } finally { fs.writeFileSync(pauseFile, pauseBytes); }
+  }
+  // Named synthetic ambiguity: two unconsumed pause records, never operator history.
+  const duplicate = JSON.parse(pauseBytes);duplicate.idempotency_key += '-duplicate';duplicate.event.idempotency_key = duplicate.idempotency_key;
+  const duplicateFile = controller.transactionFile(dir, duplicate.idempotency_key);fs.writeFileSync(duplicateFile, JSON.stringify(duplicate));
+  try {
+    let error;try { pv.beginOwnerPlanMutation(dir, request(dir)); } catch (caught) { error = caught; }
+    assert(error && ['plan-mutation-decomposition-pause-required', 'plan-mutation-boundary-deferred'].includes(error.code), 'ambiguous journal refuses');
+  }
+  finally { fs.unlinkSync(duplicateFile); }
+  const later = beginExecute(dir, 'T01', 'd577-later');assert.strictEqual(later.ok, true);
+  controller.transition(dir, { action: 'pause', milestone: M, unit: 'execute-task/T01', host_runtime: HOST,
+    owner_token: later.owner_token, generation: later.generation, idempotency_key: 'd577-later-pause', result: { status: 'cancelled' } }, { prefsReader });
+  const stale = refuses(() => pv.beginOwnerPlanMutation(dir, request(dir)), 'plan-mutation-decomposition-pause-required', 'old pause after a newer parent attempt');
+  assert.strictEqual(stale.reason_code || stale.details?.reason_code, 'pause-is-not-latest-attempt');
+  assert.deepStrictEqual(chainNames(dir), []);
+
+  const pending = planned('d577-pending', VALID()).dir;
+  // Assemble an explicit legacy fixture from genuine before/intent/admission
+  // snapshots at this same physical owner. No production history is rewritten.
+  const savedOwner = path.join(TMP, 'd577-before-pause');fs.cpSync(path.join(pending, '.gsd'), savedOwner, { recursive: true });
+  genuineDecompositionPause(pending, 'T01', 'd577-pending-parent');
+  const intent = pv.beginOwnerPlanMutation(pending, request(pending)), intentFile = chainFile(pending, 1), intentBytes = fs.readFileSync(intentFile);
+  writeTask(pending, 'T01', fs.readFileSync(taskFile(pending, 'T01'), 'utf8').replace(/^---\n/, '---\nstatus: DECOMPOSED\n'));
+  writeTask(pending, 'T01.1', taskPlan('T01.1'));writeTask(pending, 'T01.2', taskPlan('T01.2', { depends: 'depends: [T01.1]' }));
+  writeSlice(pending, `# ${S}: Fixture slice\n\n## Tasks\n\n- [ ] **T01** *(DECOMPOSED — see sub-tasks below)*\n  - [ ] T01.1: first child\n  - [ ] T01.2: second child\n- [ ] **T02**: T02 fixture task\n`);
+  const admitted = pv.finishOwnerPlanMutation(pending, intent.mutation_ref);assert.strictEqual(admitted.status, 'admitted');
+  const admissionFile = chainFile(pending, 2), admissionBytes = fs.readFileSync(admissionFile);
+  const candidateSlice = fs.readFileSync(sliceFile(pending)), candidatePlans = ['T01', 'T01.1', 'T01.2'].map(id => [id, fs.readFileSync(taskFile(pending, id))]);
+  assert(path.resolve(pending).startsWith(path.resolve(TMP) + path.sep));
+  fs.rmSync(path.join(pending, '.gsd'), { recursive: true, force: true });fs.cpSync(savedOwner, path.join(pending, '.gsd'), { recursive: true });
+  fs.mkdirSync(path.dirname(intentFile), { recursive: true });fs.writeFileSync(intentFile, intentBytes);
+  for (const [id, bytes] of candidatePlans) writeTask(pending, id, bytes);writeSlice(pending, candidateSlice);
+  assert.strictEqual(pv.beginOwnerPlanMutation(pending, request(pending)).status, 'replayed', 'a legacy open intent remains inspectable');
+  refuses(() => pv.finishOwnerPlanMutation(pending, intent.mutation_ref), 'plan-mutation-decomposition-pause-required', 'legacy pending intent cannot gain admission without pause');
+  assert(fs.readFileSync(intentFile).equals(intentBytes));assert.deepStrictEqual(chainNames(pending), ['0001.json']);
+  fs.writeFileSync(admissionFile, admissionBytes);
+  assert.strictEqual(pv.finishOwnerPlanMutation(pending, intent.mutation_ref).status, 'replayed', 'historical admission replay needs no fresh pause');
+  assert(fs.readFileSync(admissionFile).equals(admissionBytes));assert.deepStrictEqual(chainNames(pending), ['0001.json', '0002.json']);
+});
 
 test('amend-writes admits new writes of a paused task: check current, no drift, the task begins again', () => {
   const f = planned('aw1', VALID()), dir = f.dir, scope = { milestone: M, slice: S, validation_key: f.validationKey };
