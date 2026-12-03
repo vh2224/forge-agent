@@ -200,8 +200,11 @@ function capturedSourceHash(options, envelope, relative, root) {
   }
   return cache.blobs.get(key);
 }
+// A declared current source is an opaque product file (a generated snapshot can pass 2 MiB). Task and endpoint
+// proofs bound each one by the same 8 MiB; deliverySource still bounds the whole cache by 8 MiB and 1024 files.
+const CURRENT_SOURCE_LIMIT = 8 * MAX_JSON;
 function validateCurrentSources(options, envelope, fullScope) {
-  const cache = options.deliveryCache, { codeRoot, scope } = captureScope(options, envelope, fullScope), sourceLimit = cache.endpointBudget ? 8 * MAX_JSON : phaseCost.MAX_BYTES;
+  const cache = options.deliveryCache, { codeRoot, scope } = captureScope(options, envelope, fullScope), sourceLimit = CURRENT_SOURCE_LIMIT;
   if (!envelope || !Array.isArray(envelope.workspace) || !scope.length) fail('delivery-current-source-binding-missing');
   if (!sameRoot(envelope.code_dir, codeRoot)) fail('delivery-code-root-mismatch');
   for (const relative of scope) {

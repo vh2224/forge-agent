@@ -780,6 +780,158 @@ test('issue343 R9 single repair decomposes through real auto and next adapter wi
   assert.strictEqual(terminal.result.status, 'cancelled');assert.strictEqual(selected.snapshot.max_steps, 1);assert.strictEqual(paused.snapshot.step_count, 1);
   assert(fs.readFileSync(receiptPath).equals(receiptBefore));assert(fs.readFileSync(archivePath).equals(archiveBefore));assert(fs.readFileSync(controller.transactionFile(dir, begin.idempotency_key)).equals(beginBefore));
 });
+// ── amend-writes: the owner amends the writes of an admitted, not completed task ──
+
+// The task plan with `extra` added to its writes (an amended plan); depends and roots unchanged.
+function withWrites(content, id, extra) {
+  const file = `src/${id.toLowerCase().replace('.', '-')}.js`;
+  const from = `writes:\n  - "${file}"\n`;
+  assert(content.includes(from), `${id} fixture writes`);
+  return content.replace(from, `writes:\n  - "${file}"\n${extra.map(item => `  - "${item}"\n`).join('')}`);
+}
+function pauseExecute(dir, task, key) {
+  const begun = beginExecute(dir, task, key);
+  assert.strictEqual(begun.ok, true, JSON.stringify(begun));
+  const paused = controller.transition(dir, { action: 'pause', milestone: M, unit: `execute-task/${task}`, host_runtime: HOST,
+    owner_token: begun.owner_token, generation: begun.generation, idempotency_key: `${key}-pause`,
+    result: { status: 'cancelled', summary: 'needs input' } }, { prefsReader });
+  assert.strictEqual(paused.transaction.phase, 'committed');
+  assert.strictEqual(held(dir, `execute-task/${task}`), null, 'the paused task released its lease');
+  return begun;
+}
+
+test('amend-writes admits new writes of a paused task: check current, no drift, the task begins again', () => {
+  const f = planned('aw1', VALID()), dir = f.dir, scope = { milestone: M, slice: S, validation_key: f.validationKey };
+  const first = pv.assertCurrentGeneration(dir, scope);
+  pauseExecute(dir, 'T01', 'aw1-first');
+  const original = fs.readFileSync(taskFile(dir, 'T01'), 'utf8'), amended = withWrites(original, 'T01', ['src/types.js', 'src/format.js']);
+  // Without an admitted amendment the edited writes are drift: check, the generation and the resume begin refuse.
+  fs.writeFileSync(taskFile(dir, 'T01'), amended);
+  refuses(() => pv.assertCurrentGeneration(dir, scope), 'plan-generation-drift', 'an unadmitted writes edit');
+  refused(check(dir), 'plan-generation-drift', 'check of an unadmitted writes edit');
+  const drift = refuses(() => beginExecute(dir, 'T01', 'aw1-drift'), 'plan-generation-drift', 'resume over an unadmitted edit');
+  assert.strictEqual(drift.details.plan_generation.stage, 'execute-begin');
+  // begin-mutation reads the admitted state, never the drifted bytes.
+  refused(begin(dir, 'amend-writes', ['T01']), 'plan-generation-drift', 'begin over drifted bytes');
+  fs.writeFileSync(taskFile(dir, 'T01'), original);
+  const begun = ok(begin(dir, 'amend-writes', ['T01']), 'begin').mutation;
+  assert.deepStrictEqual([begun.status, begun.operation, begun.changed_task_ids, begun.parent_task_id, begun.base.semantic_sha256],
+    ['begun', 'amend-writes', ['T01'], null, first.semantic_sha256]);
+  assert.deepStrictEqual(begun.targets.task_plans, [{ id: 'T01', path: `.gsd/milestones/${M}/slices/${S}/tasks/T01/T01-PLAN.md` }]);
+  const intent = JSON.parse(fs.readFileSync(chainFile(dir, 1), 'utf8'));
+  assert.deepStrictEqual(intent.amended_declarations.map(row => [row.task_id, row.writes]), [['T01', ['src/t01.js']]]);
+  // While it is open nothing of the milestone is ready.
+  refused(check(dir), 'plan-mutation-pending', 'check while open');
+  refuses(() => beginExecute(dir, 'T01', 'aw1-open'), 'plan-mutation-pending', 'execute while open');
+  refused(begin(dir, 'amend-writes', ['T02']), 'plan-mutation-pending', 'a second amendment while open');
+  fs.writeFileSync(taskFile(dir, 'T01'), amended);
+  const admission = ok(finish(dir, begun.mutation_ref), 'finish').admission;
+  assert.deepStrictEqual([admission.status, admission.operation, admission.sequence, admission.graph_status, admission.task_ids, admission.added_task_ids],
+    ['admitted', 'amend-writes', 2, 'valid', ['T01', 'T02'], []]);
+  assert.strictEqual(ok(finish(dir, begun.mutation_ref), 'replay').admission.status, 'replayed');
+  const current = pv.assertCurrentGeneration(dir, scope);
+  assert.deepStrictEqual([current.status, current.semantic_sha256, current.amendment.operation], ['current', admission.semantic_sha256, 'amend-writes']);
+  assert.notStrictEqual(current.semantic_sha256, first.semantic_sha256, 'the admitted writes moved the semantic anchor');
+  const ready = ok(check(dir), 'check after admission');
+  assert.deepStrictEqual([ready.readiness.status, ready.mutations.open, ready.mutations.last_admission.operation], ['current', null, 'amend-writes']);
+  // The amended writes are what the next claim derives (the plan writes); the task begins again in a fresh process.
+  const admitted = pv.validateNewSlicePlan(pv.collectOwnerSlicePlan(dir, { milestone: M, slice: S }), { owner: current.owner, milestone: M, slice: S });
+  assert.deepStrictEqual(admitted.declarations[0].writes, ['src/t01.js', 'src/types.js', 'src/format.js']);
+  assert.deepStrictEqual(freshExecute(dir, 'T01', 'aw1-fresh-resume'), { ok: true, code: null, stage: null });
+  // A later unadmitted writes edit is drift again.
+  fs.writeFileSync(taskFile(dir, 'T02'), withWrites(fs.readFileSync(taskFile(dir, 'T02'), 'utf8'), 'T02', ['src/other.js']));
+  refuses(() => pv.assertCurrentGeneration(dir, scope), 'plan-generation-drift', 'a later unadmitted edit');
+});
+
+test('amend-writes refuses completed, unknown and unenrolled tasks, and admits only a writes change', () => {
+  const f = planned('aw2', { T01: taskPlan('T01'), T02: taskPlan('T02') }), dir = f.dir, scope = { milestone: M, slice: S, validation_key: f.validationKey };
+  refused(begin(dir, 'amend-writes', ['T09']), 'plan-mutation-task-unknown', 'an unlisted task');
+  refused(begin(dir, 'amend-writes', ['T01'], { parent: 'T01' }), 'plan-mutation-invalid', 'no parent');
+  // A task checked in the S-plan is completed.
+  const plan = fs.readFileSync(sliceFile(dir), 'utf8');
+  fs.writeFileSync(sliceFile(dir), plan.replace('- [ ] **T02**', '- [x] **T02**'));
+  refused(begin(dir, 'amend-writes', ['T02']), 'plan-mutation-task-completed', 'a checked task');
+  fs.writeFileSync(sliceFile(dir), plan);
+  assert.deepStrictEqual(chainNames(dir), [], 'no refused begin publishes an intent');
+  // Only writes change: unchanged writes, depends, another task's declarations, traversal or protected
+  // paths and membership changes refuse, keeping the intent. (Write overlap between independent tasks
+  // stays what the graph rules admit today: a scheduling conflict, serialized, never a new edge.)
+  const begun = ok(begin(dir, 'amend-writes', ['T01']), 'begin').mutation;
+  const intentBytes = fs.readFileSync(chainFile(dir, 1)), t01 = fs.readFileSync(taskFile(dir, 'T01'), 'utf8'), t02 = fs.readFileSync(taskFile(dir, 'T02'), 'utf8');
+  const cases = [
+    ['unchanged writes', () => {}, 'plan-mutation-delta-mismatch'],
+    ['a depends change', () => fs.writeFileSync(taskFile(dir, 'T01'), withWrites(t01, 'T01', ['src/x.js']).replace('depends: []', 'depends: [T02]')), 'plan-mutation-known-changed'],
+    ['another task changed', () => { fs.writeFileSync(taskFile(dir, 'T01'), withWrites(t01, 'T01', ['src/x.js'])); fs.writeFileSync(taskFile(dir, 'T02'), withWrites(t02, 'T02', ['src/y.js'])); }, 'plan-mutation-known-changed'],
+    ['a traversal path', () => fs.writeFileSync(taskFile(dir, 'T01'), withWrites(t01, 'T01', ['../outside.js'])), null],
+    ['a protected path', () => fs.writeFileSync(taskFile(dir, 'T01'), withWrites(t01, 'T01', ['.gsd/STATE.md'])), null],
+    ['a removed task', () => { fs.writeFileSync(taskFile(dir, 'T01'), withWrites(t01, 'T01', ['src/x.js'])); fs.writeFileSync(sliceFile(dir), slicePlan(['T01'])); }, 'plan-mutation-delta-mismatch'],
+  ];
+  for (const [label, edit, code] of cases) {
+    try {
+      edit();
+      const out = finish(dir, begun.mutation_ref);
+      if (code) refused(out, code, label);
+      else assert.deepStrictEqual([out.status, out.out && out.out.ok], [1, false], `${label}: ${out.stdout}`);
+      assert.deepStrictEqual(chainNames(dir), ['0001.json'], `${label}: no admission`);
+      assert(fs.readFileSync(chainFile(dir, 1)).equals(intentBytes), `${label}: the intent is preserved`);
+    } finally {
+      fs.writeFileSync(taskFile(dir, 'T01'), t01); fs.writeFileSync(taskFile(dir, 'T02'), t02); fs.writeFileSync(sliceFile(dir), plan);
+    }
+  }
+  // Completed meanwhile: the finish refuses too.
+  fs.writeFileSync(taskFile(dir, 'T01'), withWrites(t01, 'T01', ['src/x.js']));
+  fs.writeFileSync(sliceFile(dir), plan.replace('- [ ] **T01**', '- [x] **T01**'));
+  refused(finish(dir, begun.mutation_ref), 'plan-mutation-task-completed', 'completed before the finish');
+  fs.writeFileSync(sliceFile(dir), plan);
+  const admission = ok(finish(dir, begun.mutation_ref), 'the corrected amendment').admission;
+  assert.strictEqual(pv.assertCurrentGeneration(dir, scope).semantic_sha256, admission.semantic_sha256);
+  // A forged intent (another admitted declaration, recomposed checksum) breaks the chain by name.
+  const forged = JSON.parse(intentBytes.toString('utf8'));
+  forged.amended_declarations[0].writes = ['src/forged.js'];
+  forged.record_sha256 = recordDigest(forged);
+  fs.writeFileSync(chainFile(dir, 1), JSON.stringify(forged) + '\n');
+  try { refused(check(dir), 'plan-mutation-evidence-invalid', 'a forged amended declaration'); }
+  finally { fs.writeFileSync(chainFile(dir, 1), intentBytes); }
+  ok(check(dir), 'the genuine chain verifies again');
+  // An unenrolled slice has no admitted writes to amend (and no drift check).
+  const legacy = owner('aw2-unenrolled');
+  writePlan(legacy, VALID());
+  refused(begin(legacy, 'amend-writes', ['T01']), 'plan-mutation-invalid', 'an unenrolled slice');
+});
+
+test('amend-writes refuses a task with a committed successful execute completion', () => {
+  for (const advance of [false, true]) {
+    const label = `aw3-${advance ? 'advance' : 'keep'}`, f = planned(label, VALID()), dir = f.dir;
+    const begun = beginExecute(dir, 'T01', `${label}-execute`);
+    assert.strictEqual(begun.ok, true, JSON.stringify(begun));
+    const completed = controller.transition(dir, { action: 'complete', milestone: M, unit: 'execute-task/T01', host_runtime: HOST,
+      owner_token: begun.owner_token, generation: begun.generation, idempotency_key: `${label}-complete`,
+      ...(advance ? { state_patch: { active_slice: 'S02' } } : {}), result: { status: 'succeeded', summary: 'done' } }, { prefsReader });
+    assert.strictEqual(completed.transaction.phase, 'committed');
+    assert.strictEqual(controller.lookupRecord(dir, 'transaction', `${label}-complete`).after.state.active_slice, advance ? 'S02' : S);
+    refused(begin(dir, 'amend-writes', ['T01']), 'plan-mutation-task-completed', 'the completed task belongs to its begin slice');
+    assert.deepStrictEqual(chainNames(dir), []);
+  }
+});
+
+test('amend-writes preserves a task homonymous with a completion begun in another slice', () => {
+  const { dir } = planned('aw4', VALID()), slice = 'S02', unit = `plan-slice/${slice}`;
+  const plan = controller.begin(dir, { milestone: M, unit, slice, state_patch: { active_slice: slice }, host_runtime: HOST,
+    owner_token: 'owner-aw4-plan', session: 'session-neutral', idempotency_key: 'aw4-plan' }, { prefsReader });
+  assert.strictEqual(plan.ok, true, JSON.stringify(plan));
+  writePlan(dir, { T01: taskPlan('T01') }, slice);
+  controller.transition(dir, { action: 'complete', milestone: M, unit, host_runtime: HOST, owner_token: plan.owner_token,
+    generation: plan.generation, idempotency_key: 'aw4-plan-complete', result: { status: 'succeeded', summary: 'planned' } }, { prefsReader });
+  const begun = controller.begin(dir, { milestone: M, unit: 'execute-task/T01', slice, state_patch: { active_slice: slice }, host_runtime: HOST,
+    owner_token: 'owner-aw4-execute', session: 'session-neutral', idempotency_key: 'aw4-execute' }, { prefsReader });
+  assert.strictEqual(begun.ok, true, JSON.stringify(begun));
+  const completed = controller.transition(dir, { action: 'complete', milestone: M, unit: 'execute-task/T01', host_runtime: HOST,
+    owner_token: begun.owner_token, generation: begun.generation, idempotency_key: 'aw4-complete', state_patch: { active_slice: S },
+    result: { status: 'succeeded', summary: 'done in S02' } }, { prefsReader });
+  assert.strictEqual(completed.transaction.phase, 'committed');
+  assert.strictEqual(ok(begin(dir, 'amend-writes', ['T01']), 'uncompleted S01 task').mutation.status, 'begun');
+});
+
 
 console.log(`\n${passed} passed, ${failed} failed`);
 try { fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* best-effort cleanup of synthetic fixtures */ }
