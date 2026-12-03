@@ -900,14 +900,36 @@ test('amend-writes refuses completed, unknown and unenrolled tasks, and admits o
 });
 
 test('amend-writes refuses a task with a committed successful execute completion', () => {
-  const f = planned('aw3', VALID()), dir = f.dir;
-  const begun = beginExecute(dir, 'T01', 'aw3-execute');
+  for (const advance of [false, true]) {
+    const label = `aw3-${advance ? 'advance' : 'keep'}`, f = planned(label, VALID()), dir = f.dir;
+    const begun = beginExecute(dir, 'T01', `${label}-execute`);
+    assert.strictEqual(begun.ok, true, JSON.stringify(begun));
+    const completed = controller.transition(dir, { action: 'complete', milestone: M, unit: 'execute-task/T01', host_runtime: HOST,
+      owner_token: begun.owner_token, generation: begun.generation, idempotency_key: `${label}-complete`,
+      ...(advance ? { state_patch: { active_slice: 'S02' } } : {}), result: { status: 'succeeded', summary: 'done' } }, { prefsReader });
+    assert.strictEqual(completed.transaction.phase, 'committed');
+    assert.strictEqual(controller.lookupRecord(dir, 'transaction', `${label}-complete`).after.state.active_slice, advance ? 'S02' : S);
+    refused(begin(dir, 'amend-writes', ['T01']), 'plan-mutation-task-completed', 'the completed task belongs to its begin slice');
+    assert.deepStrictEqual(chainNames(dir), []);
+  }
+});
+
+test('amend-writes preserves a task homonymous with a completion begun in another slice', () => {
+  const { dir } = planned('aw4', VALID()), slice = 'S02', unit = `plan-slice/${slice}`;
+  const plan = controller.begin(dir, { milestone: M, unit, slice, state_patch: { active_slice: slice }, host_runtime: HOST,
+    owner_token: 'owner-aw4-plan', session: 'session-neutral', idempotency_key: 'aw4-plan' }, { prefsReader });
+  assert.strictEqual(plan.ok, true, JSON.stringify(plan));
+  writePlan(dir, { T01: taskPlan('T01') }, slice);
+  controller.transition(dir, { action: 'complete', milestone: M, unit, host_runtime: HOST, owner_token: plan.owner_token,
+    generation: plan.generation, idempotency_key: 'aw4-plan-complete', result: { status: 'succeeded', summary: 'planned' } }, { prefsReader });
+  const begun = controller.begin(dir, { milestone: M, unit: 'execute-task/T01', slice, state_patch: { active_slice: slice }, host_runtime: HOST,
+    owner_token: 'owner-aw4-execute', session: 'session-neutral', idempotency_key: 'aw4-execute' }, { prefsReader });
   assert.strictEqual(begun.ok, true, JSON.stringify(begun));
   const completed = controller.transition(dir, { action: 'complete', milestone: M, unit: 'execute-task/T01', host_runtime: HOST,
-    owner_token: begun.owner_token, generation: begun.generation, idempotency_key: 'aw3-complete', result: { status: 'succeeded', summary: 'done' } }, { prefsReader });
+    owner_token: begun.owner_token, generation: begun.generation, idempotency_key: 'aw4-complete', state_patch: { active_slice: S },
+    result: { status: 'succeeded', summary: 'done in S02' } }, { prefsReader });
   assert.strictEqual(completed.transaction.phase, 'committed');
-  refused(begin(dir, 'amend-writes', ['T01']), 'plan-mutation-task-completed', 'a completed task');
-  assert.deepStrictEqual(chainNames(dir), []);
+  assert.strictEqual(ok(begin(dir, 'amend-writes', ['T01']), 'uncompleted S01 task').mutation.status, 'begun');
 });
 
 

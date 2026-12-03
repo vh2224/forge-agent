@@ -1613,11 +1613,23 @@ function beforeInventory(collected, known) {
 // is completed. A paused, partial or failed attempt is not a completion.
 function assertTaskNotCompleted(cwd, collected, scope, id) {
   const line = listedTaskLines(collected.slice_plan.content).find(row => row.id === id);
-  const completed = (line && line.checked) || milestoneTransactions(cwd, scope.milestone).some(record => record.action === 'complete'
+  const records = milestoneTransactions(cwd, scope.milestone), unitKey = `execute-task/${id}`;
+  const completed = (line && line.checked) || records.some(record => record.action === 'complete'
     && record.phase === 'committed' && record.unit.key === `execute-task/${id}` && isObject(record.result) && record.result.status === 'succeeded'
-    && !(isObject(record.after) && isObject(record.after.state) && safeId(record.after.state.active_slice) && /^S\d{2,}$/.test(record.after.state.active_slice)
-      && record.after.state.active_slice !== scope.slice));
+    && completedInSlice(record));
   if (completed) refuse('plan-mutation-task-completed', `${id} is completed; amend-writes amends only a task that has not completed`, { task_id: id });
+  function completedInSlice(completion) {
+    // Completion may advance active_slice. Attribute the task to its unique durable
+    // begin, using the same lineage fields as the controller's scopedCompletion.
+    const begins = records.filter(record => record.action === 'begin' && record.phase === 'committed'
+      && record.milestone === completion.milestone && record.unit.key === unitKey
+      && typeof record.owner_digest === 'string' && record.owner_digest === completion.owner_digest
+      && record.host_runtime === completion.host_runtime && typeof record.lease_generation === 'string'
+      && record.lease_generation === completion.lease_generation);
+    if (begins.length !== 1) return true; // Unattributable or ambiguous completion: fail closed.
+    const slice = begins[0].after?.state?.active_slice;
+    return !safeId(slice) || !/^S\d{2,}$/.test(slice) || slice === scope.slice;
+  }
 }
 // add-slice creates a slice: an existing milestone, no slice plan yet, the new IDs absent.
 function prepareSliceCreation(owner, input) {
