@@ -55,7 +55,7 @@ function measurePreparationCodeState({owner,request}){
  const contract=q.execution_contract||roots.singleContract(owner,q.cwd);roots.validateContract(contract,{revalidate:true});
  const census=require('./forge-owner-recovery-roots').measure({owner,contract,run});
  return{execution_contract_sha256:digest(contract),worktree_bindings:census.bindings,
-  code_states:census.roots.map(stableSnapshot).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
+  code_states:census.roots.map(root=>stableSnapshot(root)).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
 }
 
 function measureTask({owner,request,receiptCopy}){
@@ -69,7 +69,7 @@ function measureTask({owner,request,receiptCopy}){
  const custody=require('./forge-preparation-custody-profile');
  const channels=custody.eligible(receipt)?custody.inspectChannels({request:q,read}):null,limited=channels!==null&&!channels.candidate;
  const surface=limited?custody.measure({owner,request:q,receipt,census,read}):{
-  owner_surface_sha256:digest(require('./forge-task-execution').protectedSnapshot(owner)),code_states:census.roots.map(stableSnapshot).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
+  owner_surface_sha256:digest(require('./forge-task-execution').protectedSnapshot(owner)),code_states:census.roots.map(root=>stableSnapshot(root)).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
  const scope={schema_version:limited?2:1,owner,task_id:q.taskId,dispatch_id:q.dispatchId,previous_host_runtime:run.host_runtime,previous_host_session_sha256:digest(run.session_id),owner_identity_sha256:identity(owner),run_sha256:digest(runBytes),request_sha256:fingerprint,
   receipt:evidence.reference,worktree_bindings:census.bindings,
   ...surface,...(channels?.candidate?{retained_candidate_channels:channels}:{})};
@@ -110,7 +110,31 @@ function measureNativeRelay(binding,q,contract,metadata,exactRead){
  for(const row of [attempt,pointer,sealed])if(channels.find(c=>c.file===path.join(directory,path.basename(row.file)))?.sha256!==digest(row.bytes))fail('owner-window-native-evidence-changed');
  return{directory,directory_identity_sha256:identity(directory),reference_sha256:digest(ref),attempt_sha256:digest(attempt.bytes),pointer_sha256:digest(pointer.bytes),sealed_sha256:digest(sealed.bytes),host_pid:p.host_pid,host_started:p.host_started,relay_owner_pid:metadata.holder_pid,relay_lock_generation:metadata.generation,channels};
 }
-function measureExecution({owner,request,receiptCopy,binding,metadata,bootWitness}){
+function readSvnSnapshotLimits(value){
+ if(value===undefined)return undefined;
+ const defaults=require('./forge-vcs').SVN_STRICT_POLICY;
+ if(!value||typeof value!=='object'||Array.isArray(value))fail('svn-snapshot-policy-invalid');
+ const entries=Object.entries(value);
+ if(!entries.length||entries.some(([name,limit])=>!Object.hasOwn(defaults,name)||!Number.isSafeInteger(limit)||limit<1))fail('svn-snapshot-policy-invalid');
+ return Object.fromEntries(entries.sort(([a],[b])=>a.localeCompare(b)));
+}
+function executionCodeStates(census,limits,native){
+ return census.roots.map(root=>{
+  if(native||root.vcs!=='svn')return stableSnapshot(root);
+  try{
+   const snapshot=require('./forge-surgical-reset').captureSvnCoordinationSnapshot(root.path,limits);
+   return{root_id:root.id,path:root.path,identity_sha256:root.identity_sha256,vcs:'svn',
+    start_sha:snapshot.start_sha,svn_state_sha256:digest(snapshot.svn_state)};
+  }
+  catch(error){
+   if(['svn-snapshot-limit','svn-snapshot-timeout'].includes(error.code)&&error.diagnostic){
+    error.ownerWindowSnapshot={root_id:root.id,snapshot_diagnostic:error.diagnostic};
+   }
+   throw error;
+  }
+ }).sort((a,b)=>a.root_id.localeCompare(b.root_id));
+}
+function measureExecution({owner,request,receiptCopy,binding,metadata,bootWitness,svnSnapshotLimits}){
  if(receiptCopy!==undefined)fail('owner-window-execution-receipt-copy-unsupported');
  const attempt=require('./forge-attempt-recovery'),side=require('./forge-unit-sidecar'),controller=require('./forge-unit-controller'),lease=require('./forge-unit-lease');
  const q=attempt.canonicalRequest(request),unit=`execute-task/${q.taskId}`,native=binding.coordination==='native-host-profile-v1';
@@ -200,29 +224,42 @@ function measureExecution({owner,request,receiptCopy,binding,metadata,bootWitnes
   begin_sha256:controller.recordChecksum(begin),lease_sha256:digest(leaseBytes),lease_generation:held.generation,execution_contract_sha256:digest(contract),
   receipt:{file:receiptChannel.file,sha256:receiptChannel.sha256,phase:receipt?.phase||'missing'},retained_channels:channels,worktree_bindings:census.bindings,
   coverage:{authority:'coordination-only',artifacts_accepted:false,code_completed:false,writer_proof:'live-host-joins-required'},
-  owner_surface_sha256:digest(require('./forge-task-execution').protectedSnapshot(owner)),code_states:census.roots.map(stableSnapshot).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
+  owner_surface_sha256:digest(require('./forge-task-execution').protectedSnapshot(owner)),
+  ...(svnSnapshotLimits?{svn_snapshot_limits:svnSnapshotLimits}:{}),code_states:executionCodeStates(census,svnSnapshotLimits,native)};
  return{owner,run,request:q,receipt,scope};
 }
-function capture({owner,request,receiptCopy,bootWitness}){
+function capture({owner,request,receiptCopy,bootWitness,svnSnapshotLimits}){
  if(receiptCopy!==undefined&&!request)fail('owner-window-request-required');
  owner=roots.realDirectory(owner);const seen=windows.observed(owner);if(!seen)return{owner,seen:null};
  const binding=seen.binding;if(bootWitness!==undefined)require('./forge-native-boot-recovery').assertMeasurementWitness(bootWitness,{owner,binding});
  const native=binding.kind==='unit-execution'&&binding.coordination==='native-host-profile-v1'&&binding.host_runtime==='claude';
  if(!['artifact-preparation','unit-execution'].includes(binding.kind)||(!native&&binding.coordination!=='observed-host-session-v1')
    ||!['codex','claude'].includes(binding.host_runtime)||!/^[a-f0-9]{64}$/.test(binding.host_session_sha256||''))fail('owner-window-binding-unsupported');
+ const sidecar=binding.kind==='unit-execution'&&!native;
+ if(svnSnapshotLimits!==undefined&&(!sidecar||!request))fail('owner-window-svn-snapshot-policy-unsupported');
  const metadata=require('./forge-lock').status(windows.controlRoot(owner),'owner-transport-window').metadata;
  if(!metadata?.owner_token||!metadata.generation)fail('owner-window-unmeasured');
  const runFile=runs.runFile(owner,binding.task_id),runBytes=read(runFile),run=JSON.parse(runBytes);
  if(run.id!==binding.task_id||run.kind!==(binding.kind==='unit-execution'?'milestone':'task')||run.host_runtime!==binding.host_runtime||digest(run.session_id||'')!==binding.host_session_sha256)fail('owner-window-run-binding-mismatch');
  if(!request)return{owner,seen,run,metadata};
- const measured=binding.kind==='unit-execution'?measureExecution({owner,request,receiptCopy,binding,metadata,bootWitness}):measureTask({owner,request,receiptCopy}),q=measured.request;
+ const measured=binding.kind==='unit-execution'?measureExecution({owner,request,receiptCopy,binding,metadata,bootWitness,svnSnapshotLimits:readSvnSnapshotLimits(svnSnapshotLimits)}):measureTask({owner,request,receiptCopy}),q=measured.request;
  if((binding.kind==='unit-execution'?q.runId:q.taskId)!==binding.task_id||q.dispatchId!==binding.dispatch_id||(binding.kind==='unit-execution'?q.route?.host_runtime:q.hostRuntime)!==binding.host_runtime
    ||measured.scope.request_sha256!==binding.request_sha256||measured.scope.run_sha256!==digest(runBytes))fail('owner-window-request-mismatch');
- const scope={...measured.scope,binding_sha256:seen.sha256,binding,custody:{owner_token:metadata.owner_token,generation:metadata.generation}};
+ const scope={...measured.scope,binding_sha256:seen.sha256,binding,custody:{owner_token:metadata.owner_token,generation:metadata.generation,
+  ...(sidecar?{holder_pid:metadata.holder_pid}:{})}};
  return{...measured,seen,metadata,scope,observation_sha256:digest(scope)};
 }
 function inspect(options){
- const current=capture(options);if(!current.seen)return{status:'absent',recovered:false};
+ let current;
+ try{current=capture(options);}
+ catch(error){
+  if(!error.ownerWindowSnapshot)throw error;
+  return{status:'held',recovered:false,recovery:'blocked',reason_code:error.code,
+   measurement_profile:'milestone-execution-coordination-v1',observation_sha256:null,
+   ...error.ownerWindowSnapshot,
+   message:'Medição SVN incompleta. Confira a etapa e os limites da raiz indicada. Preserve a tentativa original e faça uma medição integral antes de recuperar a janela.'};
+ }
+ if(!current.seen)return{status:'absent',recovered:false};
  let holder='unknown';try{const pid=current.metadata.holder_pid;if(Number.isSafeInteger(pid)&&pid>0){try{process.kill(pid,0);holder='present';}catch(error){if(error.code==='ESRCH')holder='absent';}}}catch{}
  return{status:'held',task_id:current.seen.binding.task_id,dispatch_id:current.seen.binding.dispatch_id,host_runtime:current.seen.binding.host_runtime,
   binding_sha256:current.seen.sha256,holder_state:holder,process_observation_is_join_proof:false,
@@ -260,6 +297,9 @@ async function observeStopped(adapter,challenge,{requirePreviousOwnerStopped=tru
    ||!Array.isArray(proof.writers)||proof.writers.length>1024||proof.writers.some(row=>!row||row.state!=='joined'||typeof row.reference!=='string'||!row.reference.trim()||row.reference.length>2048)
    ||(requirePreviousOwnerStopped&&proof.previous_owner_stopped!==true)||proof.joined!==true||proof.possible_writers!==0
    ||typeof proof.reference!=='string'||!proof.reference.trim()||proof.reference.length>2048)fail('owner-window-writer-unproven');
+ const previous=challenge.previous_coordinator,coordinator=proof.previous_coordinator;
+ if(previous&&(coordinator?.state!=='joined'||coordinator.pid!==previous.pid||coordinator.lock_generation!==previous.lock_generation
+   ||typeof coordinator.reference!=='string'||!coordinator.reference.trim()||coordinator.reference.length>2048))fail('owner-window-previous-coordinator-unproven');
  if(challenge.scope.measurement_profile==='native-execution-orphan-coordination-v1'){
   const scope=challenge.scope.native_relay,host=proof.native_host_process,relay=proof.native_relay_process,joined=value=>value&&value.state==='joined'&&typeof value.reference==='string'&&value.reference.trim()&&value.reference.length<=2048;
   if(!joined(host)||host.pid!==scope.host_pid||host.started!==scope.host_started||!joined(relay)||relay.pid!==scope.relay_owner_pid
@@ -270,7 +310,8 @@ async function observeStopped(adapter,challenge,{requirePreviousOwnerStopped=tru
  const reconciliation=await entry.reconcile(challenge);assertAdapter(adapter);
  if(reconciliation?.scope_sha256!==challenge.scope_sha256||reconciliation.reconciled!==true||typeof reconciliation.reference!=='string'
    ||!reconciliation.reference.trim()||reconciliation.reference.length>2048)fail('owner-window-reconciliation-required');
- return{writer_reference:proof.reference,reconciliation_reference:reconciliation.reference};
+ return{writer_reference:proof.reference,reconciliation_reference:reconciliation.reference,
+  ...(previous?{previous_coordinator_reference:coordinator.reference}:{})};
 }
 function auditFile(owner,scopeSha,nonce){
  const base=windows.controlRoot(owner),directory=path.join(base,'owner-window-recovery');
@@ -279,21 +320,27 @@ function auditFile(owner,scopeSha,nonce){
  if(!roots.within(fs.realpathSync.native(base),fs.realpathSync.native(directory)))fail('owner-window-audit-path');
  return path.join(directory,scopeSha+'.'+nonce+'.json');
 }
-async function recover({owner,request,receiptCopy,expected,adapter}={}){
- const entry=assertAdapter(adapter),current=capture({owner,request,receiptCopy});
+async function recover({owner,request,receiptCopy,expected,adapter,svnSnapshotLimits}={}){
+ const entry=assertAdapter(adapter),options={owner,request,receiptCopy,svnSnapshotLimits:readSvnSnapshotLimits(svnSnapshotLimits)},current=capture(options);
  if(!current.seen)return{status:'already-absent',recovered:false};
  if(!current.scope||typeof expected!=='string'||current.observation_sha256!==expected)fail('owner-window-recovery-conflict');
  if(entry.actor.hostRuntime!==current.seen.binding.host_runtime)fail('owner-window-cross-host-unsupported');
- if(digest(entry.actor.sessionId)===current.seen.binding.host_session_sha256)fail('owner-window-current-session-use-settle');
+ const sameSession=digest(entry.actor.sessionId)===current.seen.binding.host_session_sha256;
+ if(sameSession&&current.scope.measurement_profile!=='milestone-execution-coordination-v1')fail('owner-window-current-session-use-settle');
  const nonce=crypto.randomBytes(16).toString('hex'),challenge={operation:'recover-orphan-owner-window',nonce,actor:actorWire(entry.actor),scope_sha256:expected,scope:current.scope};
+ if(sameSession){
+  const {holder_pid:pid,generation:lock_generation}=current.scope.custody;
+  if(!Number.isSafeInteger(pid)||pid<=0||pid===process.pid)fail('owner-window-previous-coordinator-unproven');
+  challenge.previous_coordinator={pid,lock_generation};
+ }
  const proof=await observeStopped(adapter,challenge);
- if(capture({owner,request,receiptCopy}).observation_sha256!==expected)fail('owner-window-recovery-conflict');
+ if(capture(options).observation_sha256!==expected)fail('owner-window-recovery-conflict');
  const file=auditFile(current.owner,expected,nonce),audit={schema_version:1,outcome:'authorized',actor:actorWire(entry.actor),scope:current.scope,...proof,at:new Date().toISOString()};
  try{fs.writeFileSync(file,JSON.stringify(audit,null,2)+'\n',{flag:'wx',mode:0o600});}
  catch(error){throw Object.assign(new Error('owner-window-audit-write-failed'),{code:'owner-window-audit-write-failed',layer:'owner-window-audit',cause_code:error.code||'unknown'});}
  const result=windows.recover(current.owner,current.seen,low=>{
   assertAdapter(adapter);
-  if(low.binding_sha256!==current.scope.binding_sha256||capture({owner,request,receiptCopy}).observation_sha256!==expected)fail('owner-window-recovery-conflict');
+  if(low.binding_sha256!==current.scope.binding_sha256||capture(options).observation_sha256!==expected)fail('owner-window-recovery-conflict');
   return{challenge_sha256:digest(low),joined:true,possible_writers:0,reference:proof.writer_reference};
  });
  audit.outcome='recovered';let auditSaved=true;try{fs.writeFileSync(file,JSON.stringify(audit,null,2)+'\n',{mode:0o600});}catch{auditSaved=false;}

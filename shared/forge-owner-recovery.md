@@ -48,6 +48,37 @@ is insufficient. Recovery does not transfer the run, release/renew its lease,
 change its claim, accept/publish a result, reset code, complete a unit or answer
 pending questions. Original channels and metadata remain byte-exact.
 
+An SVN limit or timeout during sidecar execution inspection returns `held`
+with `recovery: blocked`, the affected `root_id`, the inventory stage and
+the effective snapshot limits. An incomplete measurement has a null
+`observation_sha256`. The doctor CLI exits 1 for this report. Preserve the
+original request, receipt and working copy while investigating the measured
+stage and counts.
+
+For an explicit recovery operation, the live host may supply
+`svnSnapshotLimits` alongside `owner` and the original `request`, for both
+`inspectOwnerWindow` and `recoverOwnerWindow`. Supported keys are `maxEntries`,
+`maxDepth`, `maxFileBytes` and `maxTotalBytes`, with positive safe integers.
+Choose any adjustment from the observed checkout and the available resources.
+Omitted keys keep their existing defaults. The override is scoped to the
+sidecar owner-window operation. Every physical root still receives a complete
+snapshot, with the same limits bound to the observation and used at both
+rechecks. The original attempt and normal dispatch limits are preserved.
+
+A continued conversation can recover an orphaned sidecar execution window
+through the same live adapter if the host observed the original coordinator
+process end. For this case the challenge includes `previous_coordinator`
+with the retained `pid` and `lock_generation`. The writer observation must
+return a matching `previous_coordinator` with `state: 'joined'` and the
+reference for actual termination of the process that acquired that window.
+An observation of another process with the same PID cannot supply that proof.
+The complete writer census,
+exact reconciliation and final fenced remeasurement still apply. A reboot,
+an absent PID, a `started` receipt and missing channels leave termination or
+invocation unproven on their own. Keep the window if proof is unavailable.
+After a coordination release, reconcile the original attempt through the
+ordinary attempt recovery flow before dispatching again.
+
 Legacy execution windows without original observed host/session evidence remain
 `owner-window-binding-unsupported`; today's run identity does not establish that
 missing history. The preparation receipt-copy shortcut does not apply to this

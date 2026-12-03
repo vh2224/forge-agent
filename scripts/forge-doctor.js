@@ -983,6 +983,10 @@ function cliMain() {
       }
       const report = windowMode ? module.exports.inspectOwnerWindow({ owner, request, receiptCopy })
         : module.exports.inspectTaskRetirement({ owner, request, receiptCopy, outcome: args.outcome || (args.successor ? 'superseded' : 'cancelled'), successorId: args.successor });
+      if (windowMode && report.recovery === 'blocked') {
+        process.stdout.write(args.json ? JSON.stringify(report) + '\n' : report.message + '\n');
+        process.exitCode = 1; return;
+      }
       if (args.apply) {
         process.stdout.write(JSON.stringify({ status: 'blocked', reason_code: 'owner-window-live-host-required', inspection: report,
           message: 'A ação exige o adaptador vivo do host; --apply e arquivos não atestam escritores nem decisões.' }) + '\n');

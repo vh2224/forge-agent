@@ -91,6 +91,115 @@ async function run(host){
   process.env=saved;f.cleanup();
  }
 }
+async function runSvnSidecar() {
+ const f=lab.fixture('svn'),saved={...process.env},limits=require('./forge-vcs').SVN_STRICT_POLICY;
+ let producer,joined;
+ try {
+  const home=path.join(f.dir,'home');fs.mkdirSync(home);
+  Object.assign(process.env,{HOME:home,USERPROFILE:home,FORGE_HOME:path.resolve(__dirname,'..')});
+  const q=require('./forge-issues-429-432.test').activityRequest(f,'codex');
+  const requestFile=path.join(f.dir,'request.json'),producerFile=path.join(f.dir,'producer.cjs');
+  put(requestFile,q);
+  put(producerFile,`const fs=require('fs'),path=require('path'),s=process.argv[2],q=JSON.parse(fs.readFileSync(process.argv[3]));require(path.join(s,'forge-protected-owner-activity')).withExecutionActivity(q,{},async()=>{require(path.join(s,'forge-unit-sidecar')).beginArtifactAttempt(q);process.exit(0);}).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});`);
+  const large=path.join(f.a,'unrelated.bin');put(large,'');fs.truncateSync(large,limits.maxFileBytes+1);
+  producer=cp.spawn(process.execPath,[producerFile,__dirname,requestFile],{stdio:['ignore','ignore','pipe'],env:{...process.env},windowsHide:true});
+  let stderr='';producer.stderr.setEncoding('utf8');producer.stderr.on('data',chunk=>{stderr+=chunk;});
+  const joinedProducer=await new Promise(resolve=>producer.once('close',(code,signal)=>resolve({code,signal})));
+  joined=true;assert.equal(joinedProducer.code,0,stderr);assert.equal(joinedProducer.signal,null);
+
+  const held=windows.observed(f.owner),receiptFile=q.resultFile+'.receipt.json';
+  const files=[receiptFile,runs.runFile(f.owner,'M001'),lease.leaseFile(f.owner,'execute-task/T01'),q.planFile];
+  const original=files.map(file=>fs.readFileSync(file));
+  assert.equal(JSON.parse(original[0]).phase,'started');
+  assert.equal(runs.get(f.owner,'M001').session_id,process.env.CODEX_THREAD_ID);
+  const ownerBefore=execution.protectedSnapshot(f.owner);
+  const assertHeld=()=>{
+   assert.equal(windows.observed(f.owner).sha256,held.sha256);
+   assert.deepEqual(files.map(file=>fs.readFileSync(file)),original);
+   assert.deepEqual(execution.protectedSnapshot(f.owner),ownerBefore);
+  };
+  const options={owner:f.owner,request:q};
+  // The strict inventory must refuse before even reading the large dirty file.
+  let blocked,largeFileRead=false;
+  const readFile=fs.readFileSync;
+  fs.readFileSync=function(file,...args){
+   if(file===large){largeFileRead=true;throw new Error('fixture prevented a read before bounded inventory');}
+   return readFile.call(this,file,...args);
+  };
+  try{blocked=api.inspect(options);}finally{fs.readFileSync=readFile;}
+  assert.equal(largeFileRead,false,'owner recovery must not pre-read the unversioned file before the bounded snapshot');
+  assert.equal(blocked.status,'held');assert.equal(blocked.recovery,'blocked');
+  assert.equal(blocked.reason_code,'svn-snapshot-limit');assert.equal(blocked.root_id,'alpha');
+  assert.equal(blocked.observation_sha256,null);
+  assert.equal(blocked.snapshot_diagnostic.stage,'inventory');
+  assert.equal(blocked.snapshot_diagnostic.limits.maxFileBytes,limits.maxFileBytes);
+  assert(blocked.snapshot_diagnostic.inventory_bytes>=limits.maxFileBytes+1);
+  assert(!JSON.stringify(blocked).includes('unrelated.bin'));
+  const cli=cp.spawnSync(process.execPath,[path.join(__dirname,'forge-doctor.js'),'--owner-window','--cwd',f.owner,'--request',requestFile,'--json'],{encoding:'utf8',windowsHide:true});
+  assert.equal(cli.status,1,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout).snapshot_diagnostic.limits,blocked.snapshot_diagnostic.limits);
+  let observations=0;
+  const lockGeneration=require('./forge-lock').status(windows.controlRoot(f.owner),'owner-transport-window').metadata.generation;
+  const observe=challenge=>{
+   observations++;
+   assert.deepEqual(challenge.previous_coordinator,{pid:producer.pid,lock_generation:lockGeneration});
+   return {coverage_complete:true,previous_session_sha256:challenge.scope.previous_host_session_sha256,previous_owner_stopped:joined,
+    writers:[{state:'joined',reference:'actual fixture ChildProcess.close'}],joined:true,possible_writers:0,reference:'joined fixture coordinator',
+    previous_coordinator:{pid:producer.pid,lock_generation:lockGeneration,state:'joined',reference:'observed producer ChildProcess.close'}};
+  };
+  const reconcile=()=>({reconciled:true,reference:'fixture exact root and channel reconciliation'});
+  const adapter=api.createObservedHostAdapter({hostRuntime:'codex',observeWriters:observe,reconcile});
+  await assert.rejects(api.recover({...options,adapter,expected:blocked.observation_sha256}),{code:'svn-snapshot-limit'});
+  assert.equal(observations,0);assertHeld();
+
+  // Use a small file and deliberately small limit to test full remeasurement
+  // after an explicit increase without hashing a 512 MiB fixture on every CAS.
+  fs.truncateSync(large,64);
+  const constrained={...options,svnSnapshotLimits:{maxFileBytes:32}};
+  assert.equal(api.inspect(constrained).reason_code,'svn-snapshot-limit');
+  const full={...options,svnSnapshotLimits:{maxFileBytes:128}};
+  const expected=api.inspect(full).observation_sha256;assert.match(expected,/^[a-f0-9]{64}$/);
+  assert.throws(()=>api.inspect({...options,svnSnapshotLimits:{unbounded:true}}),{code:'svn-snapshot-policy-invalid'});
+  await assert.rejects(api.recover({...options,adapter,expected}),{code:'owner-window-recovery-conflict'});
+  assert.equal(observations,0);
+  const wrongGeneration=api.createObservedHostAdapter({hostRuntime:'codex',observeWriters:challenge=>{
+   const proof=observe(challenge);proof.previous_coordinator.lock_generation='foreign';return proof;
+  },reconcile});
+  await assert.rejects(api.recover({...full,adapter:wrongGeneration,expected}),{code:'owner-window-previous-coordinator-unproven'});
+  assertHeld();
+  const raced=api.createObservedHostAdapter({hostRuntime:'codex',observeWriters:observe,reconcile:()=>{
+   fs.writeFileSync(large,Buffer.alloc(64,7));return reconcile();
+  }});
+  await assert.rejects(api.recover({...full,adapter:raced,expected}),{code:'owner-window-recovery-conflict'});
+  assertHeld();fs.writeFileSync(large,Buffer.alloc(64));
+  if(process.platform!=='win32'){
+   const mode=fs.statSync(large).mode&0o777;
+   fs.chmodSync(large,mode^0o100);
+   assert.notEqual(api.inspect(full).observation_sha256,expected,'mode-only change is part of the SVN observation');
+   fs.chmodSync(large,mode);
+  }
+  const result=await require('./forge-doctor').recoverOwnerWindow({...full,adapter,expected});
+  assert.equal(result.recovered,true);assert.equal(windows.observed(f.owner),null);
+  assert.deepEqual(files.map(file=>fs.readFileSync(file)),original);
+  assert.deepEqual(execution.protectedSnapshot(f.owner),ownerBefore);
+  assert(fs.readFileSync(large).equals(Buffer.alloc(64)));
+  assert(controller.incompleteUnits(f.owner,'M001').length);
+  const audit=JSON.parse(fs.readFileSync(result.audit_file,'utf8'));
+  assert.deepEqual(audit.scope.svn_snapshot_limits,full.svnSnapshotLimits);
+  assert.equal(audit.scope.code_states.find(root=>root.root_id==='alpha').start_sha,'1');
+  assert.equal(audit.previous_coordinator_reference,'observed producer ChildProcess.close');
+  console.log('PASS SVN sidecar inventory refusal, complete remeasurement and joined same-session coordination recovery');
+ } finally {
+  const held=windows.observed(f.owner);
+  if(held&&joined)windows.recover(f.owner,held,challenge=>({challenge_sha256:roots.digest(challenge),joined:true,possible_writers:0,reference:'private fixture cleanup after actual producer close'}));
+  const control=windows.controlRoot(f.owner);
+  if(fs.existsSync(control)&&!windows.observed(f.owner)){
+   assert.equal(fs.realpathSync.native(path.dirname(control)),fs.realpathSync.native(require('os').tmpdir()));
+   assert(!fs.lstatSync(control).isSymbolicLink());fs.rmSync(control,{recursive:true,force:true});
+  }
+  process.env=saved;f.cleanup();
+ }
+}
+
 // Native coordination DATA is not Native enrollment/admission. All join facts
 // below come from actual local ChildProcess close events, without a provider.
 async function runNative(){
@@ -201,4 +310,4 @@ async function runBootData(){
  }finally{const w=copies.get('forge-owner-transport-window')?.exports;if(w&&w.observed(f.owner)){if(windowCap)w.close(windowCap,c=>({challenge_sha256:crypto.createHash('sha256').update(JSON.stringify(c)).digest('hex'),joined:true,possible_writers:0,reference:'private no-invocation DATA cleanup'}));}const control=windows.controlRoot(f.owner);if(fs.existsSync(control)){assert.equal(fs.realpathSync.native(path.dirname(control)),fs.realpathSync.native(require('os').tmpdir()));assert(!fs.lstatSync(control).isSymbolicLink());fs.rmSync(control,{recursive:true,force:true});}state.secret.fill(0);process.env=saved;f.cleanup();}
 }
 
-(async()=>{if(process.argv.includes('--boot-data-only'))await runBootData();else if(process.argv.includes('--native-orphan-only'))await runNative();else{for(const host of ['codex','claude'])await run(host);await runNative();await runBootData();}})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{if(process.argv.includes('--boot-data-only'))await runBootData();else if(process.argv.includes('--native-orphan-only'))await runNative();else if(process.argv.includes('--svn-sidecar-only'))await runSvnSidecar();else{for(const host of ['codex','claude'])await run(host);await runSvnSidecar();await runNative();await runBootData();}})().catch(error=>{console.error(error);process.exitCode=1;});
