@@ -200,6 +200,20 @@ function renewHandle(handle, opts) {
 function assertOwned(handle) {
   return sameOwner(readMetadata(handle.lockDir), handle) && fs.existsSync(markerPath(handle.lockDir, handle.ownerToken));
 }
+// A durable archive retains the whole lock. Check its closed layout without
+// acquiring, renewing or granting authority over that lock.
+function matchesDirectoryLayout(lockDir, ownerToken, files) {
+  if (!/^[A-Za-z0-9._-]{1,160}$/.test(ownerToken)) return false;
+  const stat = fs.lstatSync(lockDir);
+  const physicalParent = fs.realpathSync.native(path.dirname(lockDir));
+  const expected = path.join(physicalParent, path.basename(lockDir));
+  if (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(expected, fs.realpathSync.native(lockDir))) return false;
+  const marker = markerPath(lockDir, ownerToken);
+  const names = [path.basename(marker), ...files].sort();
+  if (JSON.stringify(fs.readdirSync(lockDir).sort()) !== JSON.stringify(names)) return false;
+  const markerStat = fs.lstatSync(marker);
+  return markerStat.isDirectory() && !markerStat.isSymbolicLink() && fs.readdirSync(marker).length === 0;
+}
 // A copied public metadata/handle object is not a locally acquired capability.
 function ownedMetadata(handle, cwd, name) {
   const identity = handle && ownedHandles.get(handle);
@@ -285,4 +299,4 @@ function recoverIncompleteLock(cwd, name, opts = {}) {
 function parseArgs(argv) { const out = {}; for (let i = 0; i < argv.length; i++) if (argv[i].startsWith('--')) { const k = argv[i].slice(2), n = argv[i + 1]; out[k] = n && !n.startsWith('--') ? (i++, n) : true; } return out; }
 async function cliMain() { const args = parseArgs(process.argv.slice(2)), cwd = args.cwd || process.cwd(); try { if (args.acquire || args['try-acquire']) { const fn = args.acquire ? acquire : tryAcquireSync; const h = await fn(cwd, args.acquire || args['try-acquire'], { ttlMs: args.ttl && Number(args.ttl), holderRunId: args.holder, retries: args.retries && Number(args.retries) }); if (!h) { process.stderr.write('busy\n'); process.exitCode = 1; return; } process.stdout.write(JSON.stringify({ lockDir: h.lockDir, metadata: h.metadata }) + '\n'); } else if (args.release) { const ok = releaseSync(cwd, args.release, args.token, args.generation); process.stdout.write(ok ? 'released\n' : 'not held (token obrigatório)\n'); process.exitCode = ok ? 0 : 1; } else if (args.status) process.stdout.write(JSON.stringify(status(cwd, args.status), null, 2) + '\n'); else { process.stderr.write('forge-lock: comando inválido\n'); process.exitCode = 2; } } catch (e) { process.stderr.write(`forge-lock error: ${e.message}\n`); process.exitCode = 1; } }
 if (require.main === module) cliMain();
-module.exports = { acquire, acquireSync, acquireProcessSync, tryAcquireSync, releaseSync, releaseHandle, renewHandle, assertOwned, ownedMetadata, status, recoverIncompleteLock, locksDir, lockPath, metaPath, stealIfStale, DEFAULT_TTL_MS };
+module.exports = { acquire, acquireSync, acquireProcessSync, tryAcquireSync, releaseSync, releaseHandle, renewHandle, assertOwned, matchesDirectoryLayout, ownedMetadata, status, recoverIncompleteLock, locksDir, lockPath, metaPath, stealIfStale, DEFAULT_TTL_MS };

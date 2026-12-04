@@ -566,6 +566,7 @@ function reconcileMilestoneAttempt(request, receipt, runtime = {}) {
   return reconcileMilestoneAttemptInside(request, receipt, runtime);
 }
 function reconcileMilestoneAttemptInside(request, receipt, runtime = {}) {
+  assertMilestoneDispatchOpen(request);
   const baseline = receipt.recovery_baseline, roots = require('./forge-code-roots');
   if (!baseline || baseline.schema_version !== 1) fail('recovery-baseline-required');
   const contract = roots.validateContract(baseline.execution_contract, { owner: request.contextRoot || request.cwd, revalidate: true });
@@ -1224,6 +1225,7 @@ function materialize(request, record, publicationGuard, publicationLock, options
   if (record.result.status !== 'done') return record.result;
   const root = fs.realpathSync(request.contextRoot || request.cwd);
   return require('./forge-artifact-reconciliation').withOwnerLock(root, () => {
+  assertMilestoneDispatchOpen(request);
   publicationGuard?.();
   // Issue 343 U0c: a new plan-slice generation publishes only its admitted bytes.
   assertPlanGenerationPublication(request, record, root);
@@ -1360,6 +1362,7 @@ function beginArtifactAttempt(...args) {
   return require('./forge-owner-transport-window').withMutation(args[0].contextRoot || args[0].cwd, () => beginArtifactAttemptInsideOwnerWindow(...args));
 }
 function beginArtifactAttemptInsideOwnerWindow(request) {
+  assertMilestoneDispatchOpen(request);
   const loc = locations(request);
   const files = artifactAttemptFiles(request);
   const fingerprint = artifactFingerprint(request);
@@ -1415,7 +1418,13 @@ async function replayArtifactAttempt(request) {
   return { replayed: true, provider_called: false, result, record: attempt.record };
 }
 
+function assertMilestoneDispatchOpen(request) {
+  if (request.scope === 'milestone' && request.unitType === 'execute-task') {
+    require('./forge-owner-transport-window').assertSidecarDispatchOpen(request.contextRoot || request.cwd, request.dispatchId);
+  }
+}
 function failArtifactAttempt(request, reasonCode, detail, providerCalled = 'unknown', finalEvidence) {
+  assertMilestoneDispatchOpen(request);
   const files = artifactAttemptFiles(request);
   const fingerprint = artifactFingerprint(request);
   const current = fs.existsSync(files.receiptFile)
@@ -1454,6 +1463,7 @@ async function acceptArtifactResult(request, rawResult, metadata = {}) {
   } finally { guard.release(); }
 }
 async function acceptArtifactResultCore(request, rawResult, metadata = {}, publicationLock) {
+  assertMilestoneDispatchOpen(request);
   const loc = locations(request);
   const files = artifactAttemptFiles(request);
   const fingerprint = artifactFingerprint(request);
@@ -1561,6 +1571,7 @@ async function acceptArtifactResultCore(request, rawResult, metadata = {}, publi
   return { result, record, replayed: false, provider_called: true };
 }
 async function reconcileArtifactAttempt(request, options) {
+  assertMilestoneDispatchOpen(request);
   // Reconciliation uses the SAME computed native admission and publisher;
   // nonnative plan artifacts never gain this compatibility path.
   if (milestonePlanSlice(request) && !nativePlanArtifactRoute(request)) fail('plan-generation-transport-required', 'Milestone slice plans require an admitted native generation or the plan transport.');
@@ -1960,6 +1971,7 @@ async function publishReadyRecord(request, record, publicationGuard, publication
   return result;
 }
 async function publishReadyRecordCore(request, record, publicationGuard, publicationLock, options = {}) {
+  assertMilestoneDispatchOpen(request);
   assertVerificationSuccessorPublication(request, record, options);
   if (record.execution) require('./forge-task-execution').assertReplay(request, record);
   if (record.kind === 'review-fix') return publishReviewFixRecord(request, record);
@@ -4464,6 +4476,9 @@ async function runUnitSidecarInsideOwnerWindow(request, runtime = {}) {
   }
 }
 async function recoverUnitSidecar(request, recovery, runtime = {}) {
+  if (request.scope === 'milestone' && request.unitType === 'execute-task') {
+    require('./forge-owner-transport-window').assertNoPendingSidecarRetirement(request.contextRoot || request.cwd);
+  }
   if (runtime.ownerReconciliation !== undefined) require('./forge-protected-owner-activity')
     .assertOwnerReconciliationReady(runtime.ownerReconciliation, request);
   if (request.linked_begin_key) request = require('./forge-attempt-recovery').bindLinkedRequest(request, runtime.linkedEntryOptions);

@@ -129,4 +129,59 @@ function consumeFencedWitness(handle,{owner,seen,metadata}){
  try{const facts=observe(e.scope);readAnchor(seen,metadata,owner,e.request,facts);check(facts.boot_id===e.facts.boot_id&&facts.machine_sha256===e.facts.machine_sha256,'native-boot-current-epoch-changed');const current=require('./forge-owner-window-recovery').capture({owner,request:e.request,bootWitness:handle});check(current.observation_sha256===e.scope_sha256,'native-boot-recovery-conflict');return{reference:'authenticated previous-local-kernel-epoch-ended/'+e.scope_sha256,scope_sha256:e.scope_sha256,proof_kind:'previous-local-kernel-epoch-ended',historical_join:'not-observed',artifacts_accepted:false,code_completed:false};}finally{witnesses.delete(handle);}
 }
 function recover(options){const prepared=prepareRecovery(options);if(prepared.absent)return{status:'already-absent',recovered:false};const result=require('./forge-owner-transport-window').recover(options.owner,prepared.seen,prepared.witness);return{...result,status:'recovered',proof_kind:'previous-local-kernel-epoch-ended',historical_join:'not-observed',run_transferred:false,artifacts_accepted:false,code_completed:false};}
-module.exports={createEnrollment,admitEnrollment,sealEnrollment,prepareRecovery,assertMeasurementWitness,measureBootChannel,consumeFencedWitness,recover};
+
+const SIDECAR_DOMAIN='forge-sidecar-boot-origin-v1';
+function sidecarBootScope(owner,request){
+ const contract=roots.validateContract(request.execution_contract,{owner,revalidate:true});
+ const run=require('./forge-runs').get(owner,request.runId);
+ const census=require('./forge-owner-recovery-roots').measure({owner,contract,run});
+ const stateFile=path.resolve(request.recoveryStateFile||request.resultFile+'.recovery.json');
+ require('./forge-attempt-recovery').validateStateTarget(stateFile,request,contract);
+ const external=[require('./forge-owner-transport-window').controlRoot(owner),path.dirname(request.resultFile),path.dirname(stateFile)];
+ return{owner,code_states:[...census.roots,...external.map(directory=>({path:roots.realDirectory(directory)}))]};
+}
+function sidecarRequestBinding(owner,request,binding){
+ check(binding.kind==='unit-execution'&&binding.coordination==='observed-host-session-v1'&&binding.host_runtime==='codex'
+  &&request.scope==='milestone'&&request.phase==='execute'&&request.unitType==='execute-task'&&request.route?.host_runtime==='codex'
+  &&request.route?.worker_mode==='sidecar'&&request.runId===binding.task_id&&request.dispatchId===binding.dispatch_id
+  &&binding.unit_key===`execute-task/${request.taskId}`&&roots.realDirectory(request.contextRoot)===owner,'sidecar-retirement-origin-scope');
+ return require('./forge-attempt-recovery').callerRequestHash(request);
+}
+function sealSidecarBootOrigin({owner,request,binding,lock}){
+ const requestSHA=sidecarRequestBinding(owner,request,binding),windows=require('./forge-owner-transport-window');
+ const guard=windows.currentPublicationGuard(owner,true);
+ require('./forge-artifact-reconciliation').lock.assertHeld(owner,guard);
+ const metadata=require('./forge-lock').ownedMetadata(lock,windows.controlRoot(owner),'owner-transport-window');
+ check(metadata.holder_pid===process.pid,'sidecar-retirement-origin-coordinator');
+ const facts=observe(sidecarBootScope(owner,request)),coordinator=processFact(facts,process.pid);
+ const payload={domain:SIDECAR_DOMAIN,owner,request_sha256:requestSHA,dispatch_id:binding.dispatch_id,binding_sha256:digest(binding),
+  lock_generation:metadata.generation,lock_token_sha256:digest(metadata.owner_token),lock_acquired_at:metadata.acquired_at,
+  coordinator_pid:metadata.holder_pid,coordinator_started:coordinator.started,
+  machine_sha256:facts.machine_sha256,sid_sha256:facts.sid_sha256,root_identity_sha256:facts.root_identity_sha256,
+  boot_id:facts.boot_id,uptime_ms:facts.uptime_ms};
+ const secret=key(true,facts.sid_sha256);
+ try{return{schema_version:1,kind:SIDECAR_DOMAIN,key_id:sha(secret),payload,mac:mac(secret,payload)};}finally{secret.fill(0);}
+}
+function verifySidecarBootOrigin({owner,request,binding,metadata}){
+ const anchor=binding.sidecar_boot_anchor;
+ check(anchor,'sidecar-retirement-preboot-anchor-required');
+ closed(anchor,['schema_version','kind','key_id','payload','mac'],'sidecar-retirement-origin-invalid');
+ const p=anchor.payload,requestSHA=sidecarRequestBinding(owner,request,binding);
+ check(anchor.schema_version===1&&anchor.kind===SIDECAR_DOMAIN&&p?.domain===SIDECAR_DOMAIN&&p.owner===owner
+   &&p.request_sha256===requestSHA&&p.dispatch_id===binding.dispatch_id,'sidecar-retirement-origin-scope');
+ const observed=observe(sidecarBootScope(owner,request)),secret=key(false,observed.sid_sha256);
+ try{check(anchor.key_id===sha(secret)&&typeof anchor.mac==='string'&&/^[a-f0-9]{64}$/.test(anchor.mac)
+   &&crypto.timingSafeEqual(Buffer.from(anchor.mac,'hex'),Buffer.from(mac(secret,p),'hex')),'sidecar-retirement-origin-authentication');}
+ finally{secret.fill(0);}
+ const draft={...binding};delete draft.sidecar_boot_anchor;
+ check(p.binding_sha256===digest(draft)&&p.lock_generation===metadata.generation&&p.lock_token_sha256===digest(metadata.owner_token)
+   &&Number.isSafeInteger(p.lock_acquired_at)&&p.lock_acquired_at===metadata.acquired_at
+   &&p.coordinator_pid===metadata.holder_pid&&typeof p.coordinator_started==='string'&&/^\d+$/.test(p.coordinator_started),'sidecar-retirement-origin-coordinator');
+ check(p.machine_sha256===observed.machine_sha256&&p.sid_sha256===observed.sid_sha256&&p.root_identity_sha256===observed.root_identity_sha256,'sidecar-retirement-origin-machine-or-roots');
+ check(Number.isInteger(p.boot_id)&&p.boot_id>0&&observed.boot_id>p.boot_id&&typeof p.uptime_ms==='string'&&/^\d{1,20}$/.test(p.uptime_ms)
+   &&BigInt(observed.uptime_ms)+BigInt(MARGIN_MS)<BigInt(p.uptime_ms),'sidecar-retirement-later-boot-required');
+ return{kind:SIDECAR_DOMAIN,evidence_sha256:digest(anchor),previous_boot_id:p.boot_id,current_boot_id:observed.boot_id,
+  machine_sha256:observed.machine_sha256,root_identity_sha256:observed.root_identity_sha256};
+}
+module.exports={createEnrollment,admitEnrollment,sealEnrollment,prepareRecovery,assertMeasurementWitness,measureBootChannel,consumeFencedWitness,recover,trustedWindowsRuntime,
+ sidecarBootScope,sealSidecarBootOrigin,verifySidecarBootOrigin};

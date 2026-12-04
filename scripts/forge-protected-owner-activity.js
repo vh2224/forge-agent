@@ -50,6 +50,7 @@ async function waitForExit(child, deadline) {
 
 async function withExecutionActivity(request, runtime, action) {
   const r = request || {};
+  if(r.scope==='milestone'&&r.unitType==='execute-task'&&r.contextRoot)windows.assertSidecarDispatchOpen(r.contextRoot,r.dispatchId);
   if (r.scope !== 'milestone' || r.unitType !== 'execute-task' || !r.execution_contract
       || r.ownerBroker || r.memberHandle !== undefined || r.route?.worker_mode === 'native'
       || fs.existsSync(`${r.resultFile}.receipt.json`)) return action(runtime);
@@ -148,7 +149,8 @@ async function withExecutionActivity(request, runtime, action) {
         request_fingerprint: require('./forge-unit-sidecar').artifactFingerprint(r),
         recovery_identity_sha256: treeBinding().recovery_identity_sha256, result_file_sha256: roots.digest(path.resolve(r.resultFile)),
         begin_key: begin.idempotency_key, begin_sha256: controller.recordChecksum(begin),
-        lease_generation: generation, owner_token_sha256: sha(token), lease_deadline_at: leaseWindow.deadline_at });
+        lease_generation: generation, owner_token_sha256: sha(token), lease_deadline_at: leaseWindow.deadline_at },null,
+      runtime.captureSidecarRetirementOrigin===true?r:undefined);
     } catch (error) { leaseWindow.close(); throw error; }
   });
   const scope = Object.freeze({

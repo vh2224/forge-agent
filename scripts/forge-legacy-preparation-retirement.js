@@ -18,16 +18,21 @@ $d=@(Get-CimInstance -ClassName Win32_LogicalDisk -Property DeviceID,DriveType,V
 $r=@(foreach($item in $paths){$p=[IO.Path]::GetFullPath([string]$item);$a=[Collections.Generic.List[object]]::new();$cursor=$p;while($null -ne $cursor){$attributes=[int][IO.File]::GetAttributes($cursor);$a.Add(@{path=$cursor;attributes=$attributes});$parent=[IO.Directory]::GetParent($cursor);if($null -eq $parent){$cursor=$null}else{$cursor=$parent.FullName}};@{path=$p;ancestors=$a.ToArray()}})
 $p=@(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate|ForEach-Object{$c=0;if($null -ne $_.CreationDate){$c=[long][Math]::Floor(($_.CreationDate.ToUniversalTime()-$e).TotalMilliseconds)};@{pid=[int]$_.ProcessId;ppid=[int]$_.ParentProcessId;started_ms=$c}})
 [Console]::Out.Write((@{boot_ms=[long][Math]::Floor(($o.LastBootUpTime.ToUniversalTime()-$e).TotalMilliseconds);machine=$m.UUID;drives=$d;roots=$r;processes=$p}|ConvertTo-Json -Compress -Depth 7))`;
-function collectOS(scope){
+function collectWindowsObservation(scope,{trustedRuntime=false}={}){
  if(process.platform!=='win32')return Promise.reject(Object.assign(new Error(),{code:'legacy-retirement-platform-unsupported'}));
  const payload=Buffer.from(JSON.stringify(rootPaths(scope)),'utf8');requireValue(payload.length<=16384,'legacy-retirement-roots-limit');
- const exe=path.join(process.env.SystemRoot||'C:/Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),args=['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(OS_QUERY,'utf16le').toString('base64')];
+ const runtime=trustedRuntime?require('./forge-native-boot-recovery').trustedWindowsRuntime():{
+  exe:path.join(process.env.SystemRoot||'C:/Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),env:process.env};
+ const {exe}=runtime,args=['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(OS_QUERY,'utf16le').toString('base64')];
  const begin={wall:Date.now(),mono:process.hrtime.bigint(),uptime:os.uptime()};
- return new Promise((resolve,reject)=>{let child,out=Buffer.alloc(0),err=Buffer.alloc(0),reason=null;try{child=cp.spawn(exe,args,{cwd:path.dirname(exe),shell:false,windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...process.env,FORGE_LEGACY_RETIREMENT_ROOTS:payload.toString('base64')}});}catch{return reject(Object.assign(new Error(),{code:'legacy-retirement-os-unavailable'}));}
+ return new Promise((resolve,reject)=>{let child,out=Buffer.alloc(0),err=Buffer.alloc(0),reason=null;try{child=cp.spawn(exe,args,{cwd:path.dirname(exe),shell:false,windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...runtime.env,FORGE_LEGACY_RETIREMENT_ROOTS:payload.toString('base64')}});}catch{return reject(Object.assign(new Error(),{code:'legacy-retirement-os-unavailable'}));}
   const timer=setTimeout(()=>{reason='legacy-retirement-os-timeout';child.kill();},20000);const append=(target,b)=>{if(target.length+b.length>8*1024*1024){reason='legacy-retirement-os-limit';child.kill();return target;}return Buffer.concat([target,b]);};child.stdout.on('data',b=>out=append(out,b));child.stderr.on('data',b=>err=append(err,b));child.once('error',()=>{reason='legacy-retirement-os-spawn-error';});
   // Settlement happens only at the actual child close, including timeout/kill.
   child.once('close',(exit,signal)=>{clearTimeout(timer);const end={wall:Date.now(),mono:process.hrtime.bigint(),uptime:os.uptime()},joined={closed:true,exit,signal,stdout_sha256:sha(out),stderr_sha256:sha(err),query_sha256:sha(OS_QUERY)};if(reason||exit!==0)return reject(Object.assign(new Error(),{code:reason||'legacy-retirement-os-unavailable',observation:joined}));try{const observed=normalizeOS(JSON.parse(out.toString('utf8').trimStart()),begin,end,joined);observed.physical_roots_sha256=digest(measureLocalRoots(scope,observed));resolve(observed);}catch(error){reject(Object.assign(error,{observation:joined}));}});
  });
+}
+function collectOS(scope){
+ return collectWindowsObservation(scope);
 }
 function normalizeOS(raw,begin,end,joined){
  closedKeys(raw,['boot_ms','machine','drives','roots','processes'],'legacy-retirement-os-invalid');requireValue(Number.isSafeInteger(raw.boot_ms)&&raw.boot_ms>0&&raw.boot_ms<end.wall,'legacy-retirement-boot-unmeasured');requireValue(typeof raw.machine==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(raw.machine)&&!/^0{8}-0{4}-0{4}-0{4}-0{12}$/i.test(raw.machine)&&!/^f{8}-f{4}-f{4}-f{4}-f{12}$/i.test(raw.machine),'legacy-retirement-machine-unmeasured');
@@ -99,7 +104,8 @@ async function serve(argv){
  const ask=(operation,challenge)=>new Promise((resolve,reject)=>{if(closed)return reject(Object.assign(new Error(),{code:'legacy-retirement-live-current-host-required'}));const id=crypto.randomBytes(16).toString('hex');pending.set(id,{resolve,reject});process.stdout.write(JSON.stringify({kind:'host-observation-required',id,operation,challenge})+'\n');});
  try{return await retire(options,{askExactOperatorDecision:c=>ask('ask-exact-window-operator',c),observeCurrentWriters:c=>ask('observe-current-writers',c),reconcileCurrentScope:c=>ask('reconcile-current-scope',c)});}finally{rl.close();}
 }
-module.exports={KIND,prepare,authorize,revalidatePermit,publishAuthorized,retire,serve};
+module.exports={KIND,prepare,authorize,revalidatePermit,publishAuthorized,retire,serve,
+ observeLocalWindows:scope=>collectWindowsObservation(scope,{trustedRuntime:true})};
 // PURE test seam: does not mint a permit, query OS, mutate state or grant authority.
 Object.defineProperty(module.exports,'_policy',{value:Object.freeze({checkObservation,checkDecision,checkWriters,sameEpoch,normalizeOS,digest,rootPaths,measureLocalRoots,ancestors})});
 if(require.main===module){if(process.argv[2]!=='--serve'){process.stderr.write('Requires the actual host-supervised --serve channel; no approval/join file flags exist.\n');process.exitCode=2;}else serve(process.argv.slice(3)).then(x=>{process.stdout.write(JSON.stringify(x)+'\n');if(x.status!=='retired')process.exitCode=1;},error=>{process.stdout.write(JSON.stringify({status:'partial',reason_code:/^[a-z0-9-]+$/.test(error.code||'')?error.code:'legacy-retirement-failed',historical_join:'not-observed'})+'\n');process.exitCode=1;});}

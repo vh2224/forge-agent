@@ -25,30 +25,133 @@ function appendHookEvidence(owner,fileSlug,line){
  if(observed(owner)?.sha256!==seen.sha256)throw error('owner-window-binding-changed');
  return append();
 }
-function held(cap){const entry=cap&&caps.get(cap);if(!entry||!locks.assertOwned(entry.lock))throw error('owner-window-capability-required');const seen=observed(entry.owner);if(!seen||seen.sha256!==entry.binding_sha256)throw error('owner-window-binding-changed');return entry;}
-function assertMutationAllowed(owner){owner=ownerOf(owner);const seen=observed(owner);if(!seen)return true;const cap=context.getStore()?.cap,entry=cap&&caps.get(cap);if(!entry||entry.owner!==owner)throw error('owner-window-busy');held(cap);return true;}
+function held(cap){const entry=cap&&caps.get(cap);if(!entry||!locks.assertOwned(entry.lock))throw error('owner-window-capability-required');const seen=observed(entry.owner);if(!seen||seen.sha256!==entry.binding_sha256)throw error('owner-window-binding-changed');assertNoSidecarRetirementIntent(entry.owner);return entry;}
+function assertMutationAllowed(owner){owner=ownerOf(owner);const seen=observed(owner);if(!seen){if(present(sidecarPending(owner)))throw error('sidecar-retirement-readback-pending');return true;}const cap=context.getStore()?.cap,entry=cap&&caps.get(cap);if(!entry||entry.owner!==owner)throw error('owner-window-busy');held(cap);return true;}
 function currentPublicationGuard(owner,mutationOnly=false){const live=context.getStore();return live?.owner===ownerOf(owner)&&(!mutationOnly||live.mutation===true)?live.guard:undefined;}
 function withPublicationContext(owner,guard,action){const live=context.getStore();return context.run({owner:ownerOf(owner),guard,cap:live?.cap},action);}
 function withMutation(owner,action,acquisitionBudget){
  owner=ownerOf(owner);if(typeof action!=='function'||action.constructor?.name==='AsyncFunction')throw error('owner-mutation-sync-required');
  const recon=require('./forge-artifact-reconciliation'),current=currentPublicationGuard(owner);
- if(current){recon.lock.assertGuard(owner,current);return context.run({...context.getStore(),mutation:true,acquisitionBudget},()=>action(current,acquisitionBudget));}
+ if(current){recon.lock.assertGuard(owner,current);if(present(sidecarPending(owner)))throw error('sidecar-retirement-readback-pending');return context.run({...context.getStore(),mutation:true,acquisitionBudget},()=>action(current,acquisitionBudget));}
  assertMutationAllowed(owner);
  const guard=recon.lock({owner},acquisitionBudget);
- try{return withPublicationContext(owner,guard,()=>context.run({...context.getStore(),acquisitionBudget,mutation:true},()=>{recon.lock.assertGuard(owner,guard);return action(guard,acquisitionBudget);}));}finally{guard.release();}
+ try{return withPublicationContext(owner,guard,()=>context.run({...context.getStore(),acquisitionBudget,mutation:true},()=>{recon.lock.assertGuard(owner,guard);assertMutationAllowed(owner);return action(guard,acquisitionBudget);}));}finally{guard.release();}
 }
-function open(owner,binding,bootEnrollment){
+function open(owner,binding,bootEnrollment,sidecarBootRequest){
  owner=ownerOf(owner);
  if(binding&&Object.hasOwn(binding,'native_boot_anchor'))throw error('native-boot-anchor-input-forbidden');
+ if(binding&&Object.hasOwn(binding,'sidecar_boot_anchor'))throw error('sidecar-boot-anchor-input-forbidden');
+ if(bootEnrollment&&sidecarBootRequest)throw error('owner-window-boot-profile-conflict');
  if(!binding||!['artifact-preparation','unit-execution'].includes(binding.kind)||typeof binding.task_id!=='string'||!binding.task_id||typeof binding.dispatch_id!=='string'||!/^[a-f0-9]{64}$/.test(binding.request_sha256))throw error('owner-window-scope-required');
  if(binding.kind==='unit-execution'&&(!/^execute-task\/T\d+(?:\.\d+)?$/.test(binding.unit_key||'')||typeof binding.lease_generation!=='string'||!binding.lease_generation||!/^[a-f0-9]{64}$/.test(binding.owner_token_sha256||'')||!Number.isSafeInteger(binding.lease_deadline_at)))throw error('owner-window-scope-required');
- return withMutation(owner,()=>{const boot=bootEnrollment?require('./forge-native-boot-recovery'):null,admission=boot?boot.admitEnrollment(bootEnrollment,{owner,binding:{...binding,owner}}):null;const lock=locks.acquireSync(controlRoot(owner),'owner-transport-window',{allowStaleRecovery:false,retries:1});try{const value={...binding,owner};if(admission)value.native_boot_anchor=boot.sealEnrollment(admission,{owner,binding:value,lock});const bytes=Buffer.from(JSON.stringify(value)+'\n');fs.writeFileSync(windowFile(owner),bytes,{flag:'wx',mode:0o600});const cap=Object.freeze({});caps.set(cap,{owner,binding:value,binding_sha256:sha(bytes),lock});return cap;}catch(e){lock.release();throw e;}});
+ return withMutation(owner,()=>{
+  if(binding.kind==='unit-execution')assertSidecarDispatchOpen(owner,binding.dispatch_id);
+  const boot=bootEnrollment||sidecarBootRequest?require('./forge-native-boot-recovery'):null;
+  const admission=bootEnrollment?boot.admitEnrollment(bootEnrollment,{owner,binding:{...binding,owner}}):null;
+  const lock=locks.acquireSync(controlRoot(owner),'owner-transport-window',{allowStaleRecovery:false,retries:1});
+  try{
+   const value={...binding,owner};
+   if(admission)value.native_boot_anchor=boot.sealEnrollment(admission,{owner,binding:value,lock});
+   if(sidecarBootRequest)value.sidecar_boot_anchor=boot.sealSidecarBootOrigin({owner,request:sidecarBootRequest,binding:value,lock});
+   const bytes=Buffer.from(JSON.stringify(value)+'\n');fs.writeFileSync(windowFile(owner),bytes,{flag:'wx',mode:0o600});
+   const cap=Object.freeze({});caps.set(cap,{owner,binding:value,binding_sha256:sha(bytes),lock});return cap;
+  }catch(e){lock.release();throw e;}
+ });
 }
 function withWindow(cap,action){const entry=held(cap),live=context.getStore();return context.run({owner:entry.owner,cap,guard:live?.owner===entry.owner?live.guard:undefined,mutation:live?.owner===entry.owner&&live.mutation===true,acquisitionBudget:live?.owner===entry.owner?live.acquisitionBudget:undefined},action);}
 function attestJoined(challenge,attest){if(typeof attest!=='function')throw error('owner-window-join-attestation-required');let proof;try{proof=attest(challenge);}catch{throw error('owner-window-writer-unproven');}if(!proof||proof.then||proof.challenge_sha256!==digest(challenge)||proof.joined!==true||proof.possible_writers!==0||typeof proof.reference!=='string'||!proof.reference.trim())throw error('owner-window-writer-unproven');return proof.reference;}
 function releaseBinding(owner,release){const file=windowFile(owner),bytes=fs.readFileSync(file);fs.unlinkSync(file);try{if(release()!==true)throw error('owner-window-close-conflict');}catch(e){fs.writeFileSync(file,bytes,{flag:'wx',mode:0o600});throw e;}}
 function close(cap,attest){const entry=held(cap);return withWindow(cap,()=>withMutation(entry.owner,()=>{const challenge={operation:'close-owner-window',owner:entry.owner,binding:entry.binding,binding_sha256:entry.binding_sha256};const reference=attestJoined(challenge,attest);held(cap);releaseBinding(entry.owner,()=>entry.lock.release().ok);caps.delete(cap);return{closed:true,reference};}));}
-function recover(owner,expected,attest){owner=ownerOf(owner);const recon=require('./forge-artifact-reconciliation'),guard=recon.lock({owner});try{const seen=observed(owner);if(!seen||seen.sha256!==expected.sha256)throw error('owner-window-recovery-conflict');const meta=locks.status(controlRoot(owner),'owner-transport-window');const challenge={operation:'recover-owner-window',owner,binding:seen.binding,binding_sha256:seen.sha256,metadata:meta};const reference=typeof attest==='function'?attestJoined(challenge,attest):require('./forge-native-boot-recovery').consumeFencedWitness(attest,{owner,seen,metadata:meta.metadata||meta}).reference;if(observed(owner)?.sha256!==seen.sha256)throw error('owner-window-recovery-conflict');const row=meta.metadata||meta;releaseBinding(owner,()=>locks.releaseSync(controlRoot(owner),'owner-transport-window',row.owner_token,row.generation));return{recovered:true,reference};}finally{guard.release();}}
+function recover(owner,expected,attest){owner=ownerOf(owner);const recon=require('./forge-artifact-reconciliation'),guard=recon.lock({owner});try{assertNoSidecarRetirementIntent(owner);const seen=observed(owner);if(!seen||seen.sha256!==expected.sha256)throw error('owner-window-recovery-conflict');const meta=locks.status(controlRoot(owner),'owner-transport-window');const challenge={operation:'recover-owner-window',owner,binding:seen.binding,binding_sha256:seen.sha256,metadata:meta};const reference=typeof attest==='function'?attestJoined(challenge,attest):require('./forge-native-boot-recovery').consumeFencedWitness(attest,{owner,seen,metadata:meta.metadata||meta}).reference;if(observed(owner)?.sha256!==seen.sha256)throw error('owner-window-recovery-conflict');const row=meta.metadata||meta;releaseBinding(owner,()=>locks.releaseSync(controlRoot(owner),'owner-transport-window',row.owner_token,row.generation));return{recovered:true,reference};}finally{guard.release();}}
+
+const SIDECAR_INTENT='sidecar-retirement-intent.json';
+function present(file){try{return fs.lstatSync(file);}catch(cause){if(cause.code==='ENOENT')return null;throw cause;}}
+function sidecarArchive(owner,dispatchId){return locks.lockPath(controlRoot(owner),'sidecar-retired-'+digest(dispatchId));}
+function sidecarPending(owner){return locks.lockPath(controlRoot(owner),'sidecar-retirement-pending.json');}
+function assertNoPendingSidecarRetirement(owner){
+ if(present(sidecarPending(owner)))throw error('sidecar-retirement-readback-pending');
+}
+function assertSidecarDispatchOpen(owner,dispatchId){
+ if(typeof dispatchId==='string'&&present(sidecarArchive(owner,dispatchId)))throw error('sidecar-retirement-dispatch-retired');
+}
+function assertNoSidecarRetirementIntent(owner){
+ if(present(path.join(path.dirname(windowFile(owner)),SIDECAR_INTENT)))throw error('sidecar-retirement-intent-held');
+}
+function strictSidecarLockDirectory(directory,metadata,hasIntent){
+ const names=['binding.json','metadata.json',...(hasIntent?[SIDECAR_INTENT]:[])];
+ if(!locks.matchesDirectoryLayout(directory,metadata.owner_token,names))throw error('sidecar-retirement-lock-unmeasured');
+}
+function archiveEvidence(file){
+ const bytes=require('./forge-owner-window-recovery').readEvidence(file,256*1024);
+ if(fs.lstatSync(file).nlink!==1)throw error('sidecar-retirement-lock-unmeasured');
+ return bytes;
+}
+function writeRetirementRecord(file,value){
+ const fd=fs.openSync(file,'wx',0o600);
+ try{fs.writeFileSync(fd,JSON.stringify(value,null,2)+'\n');fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+}
+function readSidecarArchive(owner,pending){
+ const archive=sidecarArchive(owner,pending.dispatch_id),auditFile=path.join(archive,SIDECAR_INTENT);
+ const metadata=archiveEvidence(locks.metaPath(archive)),binding=archiveEvidence(path.join(archive,'binding.json')),intent=archiveEvidence(auditFile);
+ strictSidecarLockDirectory(archive,JSON.parse(metadata),true);
+ if(present(path.dirname(windowFile(owner)))||sha(intent)!==pending.intent_sha256||sha(binding)!==pending.binding_sha256
+   ||sha(metadata)!==pending.lock_metadata_sha256)throw error('sidecar-retirement-readback-unmeasured');
+ const audit=JSON.parse(intent),view=JSON.parse(binding);
+ const actor=require('./forge-runs').observeHostSession('codex');
+ if(audit.operation!=='sidecar-milestone-window-retirement-v1'||audit.scope_sha256!==pending.scope_sha256
+   ||audit.target?.owner!==owner||view.owner!==owner||view.dispatch_id!==pending.dispatch_id||!actor
+   ||roots.digest(actor.sessionId)!==view.host_session_sha256)throw error('sidecar-retirement-readback-unmeasured');
+ return{seen:{binding:view,sha256:pending.binding_sha256},metadata:JSON.parse(metadata),audit,auditFile};
+}
+function finishSidecarArchive(owner,pending){
+ const {auditFile}=readSidecarArchive(owner,pending);
+ fs.unlinkSync(sidecarPending(owner));
+ return{status:'retired',coordination_retired:true,historical_join:'not-observed',original_provider_called:'unknown',audit_file:auditFile,
+  binding_sha256:pending.binding_sha256,artifacts_accepted:false,code_completed:false};
+}
+function pendingSidecarArchive(owner,dispatchId){
+ owner=ownerOf(owner);
+ if(observed(owner)||!present(sidecarPending(owner)))return null;
+ const pending=JSON.parse(archiveEvidence(sidecarPending(owner)));
+ if(pending.dispatch_id!==dispatchId)throw error('sidecar-retirement-readback-pending');
+ return readSidecarArchive(owner,pending);
+}
+async function archiveAdministrativeSidecarWindow(owner,permit){
+ owner=ownerOf(owner);
+ const guard=require('./forge-artifact-reconciliation').lock({owner});
+ try{
+  return await require('./forge-owner-window-recovery').withAdministrativePermit(owner,permit,guard,({binding,metadata,audit,archived})=>{
+  if(archived){
+   const pending=JSON.parse(archiveEvidence(sidecarPending(owner)));
+   const prior=readSidecarArchive(owner,pending).audit;
+   if(prior.scope_sha256!==audit.scope_sha256||prior.boot_ms!==audit.boot_ms||digest(prior.origin)!==digest(audit.origin))throw error('sidecar-retirement-intent-conflict');
+   return finishSidecarArchive(owner,pending);
+  }
+  const lockDir=path.dirname(windowFile(owner)),archive=sidecarArchive(owner,binding.binding.dispatch_id);
+  const intent=path.join(lockDir,SIDECAR_INTENT),retained=present(intent);
+  strictSidecarLockDirectory(lockDir,metadata,!!retained);
+  const bindingBytes=archiveEvidence(windowFile(owner)),metadataBytes=archiveEvidence(locks.metaPath(lockDir));
+  if(present(archive)||sha(bindingBytes)!==binding.sha256||digest(JSON.parse(metadataBytes))!==digest(metadata))throw error('sidecar-retirement-observation-changed');
+  const journal={...audit,binding_sha256:sha(bindingBytes),lock_metadata_sha256:sha(metadataBytes)};
+  if(retained){
+   const prior=JSON.parse(archiveEvidence(intent));
+   if(prior.operation!==journal.operation||prior.scope_sha256!==journal.scope_sha256||prior.boot_ms!==journal.boot_ms
+     ||prior.binding_sha256!==journal.binding_sha256||prior.lock_metadata_sha256!==journal.lock_metadata_sha256
+     ||digest(prior.origin)!==digest(journal.origin)||prior.historical_join!=='not-observed')throw error('sidecar-retirement-intent-conflict');
+  }else writeRetirementRecord(intent,journal);
+  const intentBytes=archiveEvidence(intent);
+  const pending={dispatch_id:binding.binding.dispatch_id,scope_sha256:audit.scope_sha256,intent_sha256:sha(intentBytes),
+   binding_sha256:sha(bindingBytes),lock_metadata_sha256:sha(metadataBytes)};
+  if(present(sidecarPending(owner))){
+   if(digest(JSON.parse(archiveEvidence(sidecarPending(owner))))!==digest(pending))throw error('sidecar-retirement-intent-conflict');
+  }else writeRetirementRecord(sidecarPending(owner),pending);
+  // The journal and original lock move together on the same volume. A durable
+  // reader gate covers the interval between the move and verified readback.
+  fs.renameSync(lockDir,archive);
+  return finishSidecarArchive(owner,pending);
+  });
+ }finally{guard.release();}
+}
 // Insert in forge-owner-transport-window.js and add ONLY retireLegacyCoordination to exports.
 // Existing recover/close/attestJoined and their join semantics stay byte-identical.
 async function retireLegacyCoordination({owner,expected,permit}){
@@ -327,5 +430,5 @@ async function runCliPreparation(requestFile,{acceptanceFile,invokeNative,ownerT
 
 function ensureTask(owner,taskId){const ids=require('./forge-ids');if(!ids.isValid(taskId)||ids.entityKind(taskId)!=='task'||/[\\/\0]/.test(taskId))throw error('owner-task-id-required');return withMutation(owner,()=>{let directory=ownerOf(owner);for(const part of ['.gsd','tasks',taskId]){directory=path.join(directory,part);if(fs.existsSync(directory)){const stat=fs.lstatSync(directory);if(stat.isSymbolicLink()||!stat.isDirectory())throw error('owner-task-path-untrusted');}else{if(part==='.gsd')throw error('owner-project-required');fs.mkdirSync(directory);}}return{directory,created:true};});}
 function writeBrief(owner,taskId,bytes){return withMutation(owner,()=>{const ensured=ensureTask(owner,taskId),file=path.join(ensured.directory,taskId+'-BRIEF.md');if(fs.existsSync(file)){const stat=fs.lstatSync(file);if(stat.isSymbolicLink()||!stat.isFile())throw error('owner-task-path-untrusted');if(!fs.readFileSync(file).equals(bytes))throw error('owner-brief-exists');return{file,unchanged:true};}fs.writeFileSync(file,bytes,{flag:'wx'});return{file,created:true};});}
-module.exports={retireLegacyCoordination,open,withWindow,withMutation,assertMutationAllowed,currentPublicationGuard,withPublicationContext,close,recover,observed,controlRoot,metadataOwner,coordinatePreparation,coordinationResult,releasePreAttemptRefusal,createTransportAdapter,createObservedPreparationAdapter,protectPreparation,retainPreparationCodeState,settlePreparation,settleFailedPreparation,runCliPreparation,ensureTask,writeBrief,appendHookEvidence};
+module.exports={retireLegacyCoordination,open,withWindow,withMutation,assertMutationAllowed,currentPublicationGuard,withPublicationContext,close,recover,observed,controlRoot,metadataOwner,coordinatePreparation,coordinationResult,releasePreAttemptRefusal,createTransportAdapter,createObservedPreparationAdapter,protectPreparation,retainPreparationCodeState,settlePreparation,settleFailedPreparation,runCliPreparation,ensureTask,writeBrief,appendHookEvidence,archiveAdministrativeSidecarWindow,pendingSidecarArchive,assertSidecarDispatchOpen,assertNoPendingSidecarRetirement};
 if(require.main===module){try{const[mode,owner,taskId,source]=process.argv.slice(2);const result=mode==='--ensure-task'&&!source?ensureTask(owner,taskId):mode==='--write-brief'&&source?writeBrief(owner,taskId,fs.readFileSync(source)):null;if(!result)throw error('owner-window-usage');process.stdout.write(JSON.stringify(result)+'\n');}catch(e){process.stdout.write(JSON.stringify({ok:false,reason_code:e.code||'owner-window-failed',provider_called:false})+'\n');process.exitCode=1;}}

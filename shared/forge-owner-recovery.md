@@ -79,6 +79,48 @@ invocation unproven on their own. Keep the window if proof is unavailable.
 After a coordination release, reconcile the original attempt through the
 ordinary attempt recovery flow before dispatching again.
 
+### Windows administrative retirement of a Sidecar execution window
+
+This mode is for an exact ordinary Codex milestone Sidecar with a retained
+`started` receipt. It closes its coordination window after an authenticated
+local reboot even when the historical process termination was unobserved.
+The trusted Windows host can enable `captureSidecarRetirementOrigin: true`
+in the execution runtime before launch. Enrollment then seals the original
+request, lock and coordinator and binds them to the machine, physical roots
+and boot epoch before any provider call. It uses the OS-protected local key.
+Existing windows without this pre-boot anchor report
+`sidecar-retirement-preboot-anchor-required`. The runtime has no retrospective
+enrollment based on event timestamps, PID absence or an operator statement.
+
+Use the live `forge-doctor.js` API. `createSidecarRetirementAdapter` takes
+`withQuiescedWriters`, `observeCurrentWriters`, `reconcile` and `authorize`.
+The host must keep the covered writer families quiescent throughout
+`withQuiescedWriters(challenge, action)` and await the action. The census binds
+the exact challenge and the digest of the current process sample supplied to
+`observeCurrentWriters`. Unknown or active writers refuse. `reconcile` binds
+its full-root and channel assessment to the scope digest. `authorize` supplies
+the observed exact decision with the challenge digest, source (`user-text`
+or `tool-answer`), reference and `retire-coordination` outcome. The Forge
+verifier independently authenticates the historical anchor.
+
+`inspectSidecarRetirement({owner, request, adapter, svnSnapshotLimits})`
+returns the scope digest for a complete measurement. A successful inspection
+leaves the window held. Pass that digest as `expected` to `retireSidecarWindow`
+with the same options and exact original request. The owner fence protects
+the renewed measurements and archive operation. A candidate in the receipt
+or a retained result channel preserves the normal replay path and refuses
+administrative retirement.
+
+The original lock, binding and durable intent move together to an archive.
+A pending readback gate blocks owner mutations until the archive and exact live
+scope are verified. After interruption, re-enter the API with the original scope
+and live evidence. A changed scope or boot preserves the gate. The original
+dispatch is retired and cannot publish again. The `started` receipt, recovery
+or controller reservation, `BEGIN`, claim, lease and code remain unchanged.
+The audit records `historical_join: not-observed` and
+`original_provider_called: unknown`. Any later execution needs ordinary
+controller admission and the remaining attempt-specific recovery evidence.
+
 Legacy execution windows without original observed host/session evidence remain
 `owner-window-binding-unsupported`; today's run identity does not establish that
 missing history. The preparation receipt-copy shortcut does not apply to this
