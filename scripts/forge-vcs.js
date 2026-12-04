@@ -549,6 +549,8 @@ const SVN_EVIDENCE_VERSION = 1;
 const SVN_SNAPSHOT_VERSION = 2;
 const SVN_REVIEW_PROFILE = 'native-review-source-containers-v1';
 const SVN_REVIEW_LIMITATION = 'Only the retained source containers, structural ancestors and physical .gsd were observed. Writes outside this scope are not observed; native tools have no per-call OS write sandbox. Claims authorize only their exact files.';
+const SVN_STRICT_TIMEOUT_MS = 60_000;
+const SVN_COORDINATION_MAX_TIMEOUT_MS = 3_600_000;
 const SVN_STRICT_POLICY = Object.freeze({ maxEntries: 500000, maxDepth: 128,
   maxFileBytes: 512 * 1024 * 1024, maxTotalBytes: 8 * 1024 * 1024 * 1024 });
 
@@ -806,7 +808,10 @@ function validateSvnMaterialBaseline(baseline) {
 
 function svnStrictSnapshot(cwd, opts = {}) {
   const now = opts.strictNow || (() => performance.now());
-  const started = now(), budgetMs = opts.strictTimeoutMs ?? 60000;
+  const coordination = opts.coordinationTimeoutMs !== undefined;
+  const started = now();
+  const budgetMs = coordination ? opts.coordinationTimeoutMs : (opts.strictTimeoutMs ?? SVN_STRICT_TIMEOUT_MS);
+  const maxBudgetMs = coordination ? SVN_COORDINATION_MAX_TIMEOUT_MS : SVN_STRICT_TIMEOUT_MS;
   const diagnostic = { stage: 'policy', budget_ms: budgetMs, inventory_entries: 0,
     inventory_bytes: 0, content_bytes_read: 0 };
   const checkBudget = stage => {
@@ -816,7 +821,10 @@ function svnStrictSnapshot(cwd, opts = {}) {
     return Math.max(1, Math.floor(remaining));
   };
   try {
-    if (!Number.isSafeInteger(budgetMs) || budgetMs < 1 || budgetMs > 60000) throw new Error('svn-snapshot-policy-invalid');
+    if ((coordination && (!opts.captureMode || opts.reviewObservation || opts.strictTimeoutMs !== undefined))
+        || !Number.isSafeInteger(budgetMs) || budgetMs < 1 || budgetMs > maxBudgetMs) {
+      throw new Error('svn-snapshot-policy-invalid');
+    }
     const root = fs.realpathSync.native(cwd), policy = { ...SVN_STRICT_POLICY, ...(opts.strictLimits || {}) };
     if (Object.keys(policy).sort().join(',') !== Object.keys(SVN_STRICT_POLICY).sort().join(',')) throw new Error('svn-snapshot-policy-invalid');
     for (const value of Object.values(policy)) if (!Number.isSafeInteger(value) || value < 1) throw new Error('svn-snapshot-policy-invalid');
@@ -1509,7 +1517,7 @@ function workingStatus(cwd, opts = {}) {
 
 module.exports = {
   SVN_REVIEW_PROFILE, deriveSvnReviewObservation, validateSvnReviewObservation, isSvnProtectedMetadata,
-  SVN_STRICT_POLICY, svnMaterialBaseline, validateSvnMaterialBaseline, parseSvnEvidenceXml, validateSvnStrictSnapshot,
+  SVN_STRICT_POLICY, SVN_COORDINATION_MAX_TIMEOUT_MS, svnMaterialBaseline, validateSvnMaterialBaseline, parseSvnEvidenceXml, validateSvnStrictSnapshot,
   detectVcs,
   baselineId,
   hashPath,

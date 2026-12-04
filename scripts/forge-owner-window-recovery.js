@@ -112,10 +112,11 @@ function measureNativeRelay(binding,q,contract,metadata,exactRead){
 }
 function readSvnSnapshotLimits(value){
  if(value===undefined)return undefined;
- const defaults=require('./forge-vcs').SVN_STRICT_POLICY;
+ const {SVN_STRICT_POLICY,SVN_COORDINATION_MAX_TIMEOUT_MS}=require('./forge-vcs');
  if(!value||typeof value!=='object'||Array.isArray(value))fail('svn-snapshot-policy-invalid');
  const entries=Object.entries(value);
- if(!entries.length||entries.some(([name,limit])=>!Object.hasOwn(defaults,name)||!Number.isSafeInteger(limit)||limit<1))fail('svn-snapshot-policy-invalid');
+ if(!entries.length||entries.some(([name,limit])=>!Number.isSafeInteger(limit)||limit<1
+   ||(name==='timeoutMs'?limit>SVN_COORDINATION_MAX_TIMEOUT_MS:!Object.hasOwn(SVN_STRICT_POLICY,name))))fail('svn-snapshot-policy-invalid');
  return Object.fromEntries(entries.sort(([a],[b])=>a.localeCompare(b)));
 }
 function executionCodeStates(census,limits,native){

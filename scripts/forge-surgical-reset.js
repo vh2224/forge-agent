@@ -373,8 +373,9 @@ function captureAttemptSnapshot(cwd, options = {}) {
 
 // Owner coordination needs the whole SVN tree. The strict snapshot already
 // inventories and hashes it within budget, including dirty and ignored paths.
-function captureSvnCoordinationSnapshot(cwd, strictLimits) {
-  const result = vcs.captureDirty(cwd, { maxBuffer: OPTS.maxBuffer, vcs: 'svn', strict: true, strictLimits, captureMode: true });
+function captureSvnCoordinationSnapshot(cwd, { timeoutMs, ...strictLimits } = {}) {
+  const result = vcs.captureDirty(cwd, { maxBuffer: OPTS.maxBuffer, vcs: 'svn', strict: true,
+    strictLimits, captureMode: true, coordinationTimeoutMs: timeoutMs });
   if (!result.ok) throw snapshotFailure(result, result.error || 'svn-snapshot-unavailable');
   const baseline = parseSvnBaseline(result.baseline.observed_svnversion);
   if (!baseline.ok) throw new Error(baseline.error);
