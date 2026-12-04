@@ -670,7 +670,12 @@ dispatch uses the normal CLI completion after owner publication. Carry the
 resumed decision's `details.resumed_publication` as `resumedPublication` to the
 publisher. Its selected BEGIN key, checksum and lease generation must match the
 held entry at launch. One publisher owns that BEGIN and binds its terminal
-result and validated artifacts to the lease, workflow and dispatch. An ordinary
+result and validated artifacts to the lease, workflow and dispatch. When the host itself calls its native
+tool (Claude Code's `Agent`), `invokeNative` has no callback to supervise: call
+`forge-native-invocation.beginHostNativePublication(options)` before the tool, invoke
+its returned arguments unchanged, then `sealHostNativePublication(options, terminal)`
+with the exact returned text. Both rebuild the same invocation and identity; drift,
+a competing dispatch or a non-done terminal refuses and nothing is sealed. An ordinary
 pause with a registered publisher requires verified terminal publication. A
 possible writer requires the measured partial or failure path. The controller
 reads the current publication before committing. A resumed slice completion and any partial worker lineage retain the

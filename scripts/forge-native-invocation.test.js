@@ -12,6 +12,8 @@ const {
   buildNativeInvocation,
   preflightNativeBinding,
   invokeNative: invokeNativeRaw,
+  beginHostNativePublication,
+  sealHostNativePublication,
 } = require('./forge-native-invocation.js');
 // Legacy fixture adapter explicitly promises terminal payloads; an agent id
 // alone is an acknowledgment and does not satisfy this contract.
@@ -188,7 +190,77 @@ async function osDiagnosticFailureCases() {
   console.log('PASS native invocation preserves closed OS failure details without raw payload or joined-writer claims');
 }
 
+// Claude Code calls its Agent tool from the model, so a resumed artifact unit
+// registers its publisher before that call and seals it with the actual terminal.
+async function hostCalledNativePublication() {
+  const loop = require('./forge-loop-controller'), state = require('./forge-state'), controller = require('./forge-unit-controller');
+  const delivery = require('./forge-delivery'), { spawnSync } = require('node:child_process');
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-host-native-publication-'));
+  const milestone = 'M001', unit = 'complete-milestone/' + milestone, workflowId = 'host-native-publication';
+  const dir = path.join(cwd, '.gsd', 'milestones', milestone);
+  const plan = '.gsd/milestones/M001/M001-ROADMAP.md';
+  const capabilities = { ...claudeCapabilities, effort_transports: ['agent-argument'], reasoning_efforts: ['low', 'medium', 'high'] };
+  const options = { hostRuntime: 'claude', resolvedDispatch: dispatch('claude-sonnet-5-5', 'medium', 'claude', 'sonnet'),
+    activeCapabilities: capabilities, agentType: 'forge-completer', prompt: 'Local host publication fixture', forkTurns: 'none',
+    milestoneTimeContext: { cwd, milestone, unit } };
+  const request = { cwd, milestone, owner_token: 'host-native-owner',
+    prefsReader: () => ({ ok: true, prefs: { workflow: { skip_discuss: true, skip_research: true } } }) };
+  const identity = { cwd, contextRoot: cwd, scope: 'milestone', milestoneId: milestone, unitType: 'complete-milestone', workflowId };
+  const done = '---GSD-WORKER-RESULT---\nstatus: done\nsummary: Local fixture\n---END-RESULT---';
+  const partial = '---GSD-WORKER-RESULT---\nstatus: partial\nsummary: Local fixture\n---END-RESULT---';
+  const publish = suffix => {
+    const input = { schema_version: 1, unit: { type: 'milestone', id: milestone },
+      plan, plan_fingerprint: delivery.sha256(fs.readFileSync(path.join(cwd, plan))),
+      bindings: [], expected_children: [], additional_criteria: [{ id: 'acceptance', text: 'Behavior ' + suffix, reference: 'fixture', type: 'functional' }] };
+    fs.writeFileSync(path.join(dir, milestone + '-DELIVERY-INPUT.json'), JSON.stringify(input));
+    fs.writeFileSync(path.join(dir, milestone + '-DELIVERY.json'), JSON.stringify(delivery.buildDelivery(input, { ownerRoot: cwd, codeDir: cwd })));
+    fs.writeFileSync(path.join(dir, milestone + '-SUMMARY.md'), '# Summary ' + suffix + '\n');
+  };
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(cwd, plan), '# Roadmap\n- [x] **S01: Delivered fixture** `depends:[]`\n');
+    state.write(cwd, { milestone, kind: 'milestone', phase: 'idle', active_slice: 'S01' });
+    publish('historical');
+    const next = loop.advance(loop.create({ mode: 'step', workflow_id: workflowId, host_runtime: 'claude' }), 'next', request);
+    const paused = loop.advance(next.snapshot, 'pause', request);
+    const resumed = loop.advance(paused.snapshot, 'resume', { ...request, resume_intent: 'execute' });
+    assert.strictEqual(resumed.outcome, 'dispatch_required', JSON.stringify(resumed));
+    const selected = resumed.controller_result.details.resumed_publication;
+    const genuine = { ...options, resumedPublication: selected, telemetryIdentity: { ...identity, dispatchId: 'host-genuine' } };
+    const unselected = beginHostNativePublication({ ...options, telemetryIdentity: { ...identity, dispatchId: 'host-unselected' } });
+    assert.strictEqual(unselected.reason_code, 'execution-resume-delivery-required', JSON.stringify(unselected));
+    const early = sealHostNativePublication(genuine, done);
+    assert.strictEqual(early.ok, false, 'no seal before the publisher is registered');
+    const begun = beginHostNativePublication(genuine);
+    assert.strictEqual(begun.ok, true, JSON.stringify(begun));
+    assert.strictEqual(begun.publication.phase, 'registered');
+    assert.deepStrictEqual(begun.args, buildNativeInvocation(genuine).args, 'the host invokes the unchanged structured arguments');
+    const competing = beginHostNativePublication({ ...genuine, telemetryIdentity: { ...identity, dispatchId: 'host-competing' } });
+    assert.strictEqual(competing.ok, false, 'one publisher owns the selected BEGIN');
+    const drifted = sealHostNativePublication({ ...genuine, prompt: 'Another prompt' }, done);
+    assert.strictEqual(drifted.ok, false, 'a changed invocation cannot seal the registered publisher');
+    publish('fresh');
+    const notDone = sealHostNativePublication(genuine, partial);
+    assert.strictEqual(notDone.reason_code, 'native-terminal-not-done');
+    const sealed = sealHostNativePublication(genuine, { finalText: done });
+    assert.strictEqual(sealed.ok, true, JSON.stringify(sealed));
+    assert.strictEqual(sealed.publication.phase, 'sealed');
+    const child = spawnSync(process.execPath, [path.join(__dirname, 'forge-long-workflow-adapter.js'),
+      '--host', 'claude', '--mode', 'step', '--command', 'complete', '--snapshot', JSON.stringify(resumed.snapshot),
+      '--json', JSON.stringify({ cwd, milestone, owner_token: request.owner_token, result: { status: 'done' } })],
+    { cwd, encoding: 'utf8', timeout: 20000 });
+    assert.strictEqual(child.status, 0, child.stderr || child.error?.message);
+    assert.strictEqual(JSON.parse(child.stdout).result.outcome, 'completed', child.stdout);
+    const completion = controller.lookupRecord(cwd, 'transaction', resumed.controller_result.details.transaction.idempotency_key + ':complete');
+    assert.strictEqual(completion.result.resumed_publication.dispatch_id, 'host-genuine');
+    console.log('PASS host-called Native publication: registered before the host tool, sealed only by its done terminal, completes through the normal CLI');
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
 async function main() {
+  await hostCalledNativePublication();
   await resumedNativePublication(true);
   await resumedNativePublication();
   await osDiagnosticFailureCases();

@@ -521,6 +521,80 @@ function journalInvocation(invocation) {
   return stable;
 }
 
+// One identity for a resumed Native publisher, whether invokeNative supervises the
+// tool callback or the host calls its own native tool between begin and seal.
+function resumedPublicationScope(options, invocation) {
+  const supervision = require('./forge-native-supervision');
+  const retained = options.request || options.telemetryIdentity;
+  const selectedBegin = options.resumedPublication === undefined ? retained?.resumedPublication : options.resumedPublication;
+  const identity = supervision.digest(JSON.stringify({ invocation: journalInvocation(invocation), identity: options.telemetryIdentity || null,
+    ...(selectedBegin === undefined ? {} : { resumed_publication: selectedBegin }) }));
+  const scope = options.milestoneTimeContext || (retained?.milestoneId && retained.scope !== 'standalone-task'
+    ? { cwd: retained.contextRoot || retained.cwd, milestone: retained.milestoneId,
+      unit: retained.unitType + '/' + (retained.taskId || retained.sliceId || retained.milestoneId) } : null);
+  const publicationRequest = scope?.cwd && scope.milestone && scope.unit ? {
+    unit: scope.unit, milestone: scope.milestone, workflow_id: retained?.workflowId,
+    host_runtime: invocation.host_runtime, dispatch_id: options.telemetryIdentity?.dispatchId || retained?.dispatchId,
+    fingerprint: identity, source: 'supervised-native', selected_begin: selectedBegin,
+  } : null;
+  return { selectedBegin, identity, scope, publicationRequest };
+}
+
+// Host-called native tool (Claude Code's Agent is invoked by the model, not by a
+// Node callback): register the resumed publisher BEFORE the host calls the tool,
+// then seal it with the exact terminal text the tool returned. Both phases rebuild
+// the same invocation, identity and publication request as invokeNative; any drift
+// in route, capabilities, prompt, dispatch or selected BEGIN refuses. No provider
+// call happens here, and nothing is sealed for a non-done terminal result.
+function hostPublicationRefusal(invocation, code, providerCalled) {
+  return { ...invocation, ok: false, reason_code: code, provider_called: providerCalled,
+    hint: 'Resumed Native publication refused; keep the begin and recover it through the controller.' };
+}
+function hostPublicationInput(options) {
+  const invocation = buildNativeInvocation(options);
+  if (!invocation.ok) return { refused: invocation };
+  const scoped = resumedPublicationScope(options, invocation);
+  if (scoped.selectedBegin === undefined || !scoped.publicationRequest) {
+    return { refused: hostPublicationRefusal(invocation, 'execution-resume-delivery-required', false) };
+  }
+  return { invocation, ...scoped };
+}
+function beginHostNativePublication(options) {
+  const input = hostPublicationInput(options);
+  if (input.refused) return input.refused;
+  const { invocation, scope, publicationRequest } = input;
+  try {
+    const controller = require('./forge-unit-controller');
+    controller.validateResumedPublisher(scope.cwd, publicationRequest);
+    require('./forge-milestone-time-admission').assertOwnerTransportEntry(options);
+    const binding = controller.registerResumedPublisher(scope.cwd, publicationRequest);
+    return { ...invocation, publication: { phase: 'registered', dispatch_id: binding.dispatch_id,
+      begin_key: binding.begin_key, fingerprint: binding.fingerprint } };
+  } catch (error) {
+    return hostPublicationRefusal(invocation, require('./forge-attempt-telemetry').code(error?.code, 'execution-resume-delivery-required'), false);
+  }
+}
+function sealHostNativePublication(options, returned) {
+  const input = hostPublicationInput(options);
+  if (input.refused) return { ...input.refused, provider_called: 'unknown' };
+  const { invocation, scope, publicationRequest } = input;
+  const text = typeof returned === 'string' ? returned : returned?.finalText || returned?.output || returned?.text;
+  const terminal = require('./forge-worker-result').classifyReturn(text);
+  if (terminal.shape !== 'complete' || terminal.status !== 'done') {
+    return hostPublicationRefusal(invocation, 'native-terminal-not-done', true);
+  }
+  try {
+    const controller = require('./forge-unit-controller');
+    const binding = controller.readResumedPublisher(scope.cwd, publicationRequest);
+    if (!binding) return hostPublicationRefusal(invocation, 'execution-resume-delivery-required', true);
+    controller.sealResumedPublisher(binding.owner, binding, require('./forge-native-supervision').digest(text));
+    return { ...invocation, ok: true, provider_called: true,
+      publication: { phase: 'sealed', dispatch_id: binding.dispatch_id, begin_key: binding.begin_key } };
+  } catch (error) {
+    return hostPublicationRefusal(invocation, require('./forge-attempt-telemetry').code(error?.code, 'execution-resume-delivery-required'), true);
+  }
+}
+
 async function invokeNative(options, invoke) {
   const started = Date.now();
   const telemetryApi = require('./forge-attempt-telemetry');
@@ -564,18 +638,7 @@ async function invokeNative(options, invoke) {
     await assertGuard('before-invoke');
     assertBoundary('before-invoke');
     const supervision = require('./forge-native-supervision');
-    const retained = options.request || options.telemetryIdentity;
-    const selectedBegin = options.resumedPublication === undefined ? retained?.resumedPublication : options.resumedPublication;
-    const identity = supervision.digest(JSON.stringify({ invocation: journalInvocation(invocation), identity: options.telemetryIdentity || null,
-      ...(selectedBegin === undefined ? {} : { resumed_publication: selectedBegin }) }));
-    const scope = options.milestoneTimeContext || (retained?.milestoneId && retained.scope !== 'standalone-task'
-      ? { cwd: retained.contextRoot || retained.cwd, milestone: retained.milestoneId,
-        unit: retained.unitType + '/' + (retained.taskId || retained.sliceId || retained.milestoneId) } : null);
-    const publicationRequest = scope?.cwd && scope.milestone && scope.unit ? {
-      unit: scope.unit, milestone: scope.milestone, workflow_id: retained?.workflowId,
-      host_runtime: invocation.host_runtime, dispatch_id: options.telemetryIdentity?.dispatchId || retained?.dispatchId,
-      fingerprint: identity, source: 'supervised-native', selected_begin: selectedBegin,
-    } : null;
+    const { selectedBegin, identity, scope, publicationRequest } = resumedPublicationScope(options, invocation);
     if (selectedBegin !== undefined && !publicationRequest) {
       throw Object.assign(new Error('Missing resumed publication scope'), { code: 'execution-resume-delivery-required' });
     }
@@ -683,6 +746,8 @@ module.exports = {
   buildNativeInvocation,
   preflightNativeBinding,
   invokeNative,
+  beginHostNativePublication,
+  sealHostNativePublication,
   notInvokedWitness,
   codexTaskName,
   humanTaskName,
