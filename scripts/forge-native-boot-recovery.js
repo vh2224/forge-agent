@@ -100,8 +100,8 @@ function sealEnrollment(handle,options){
  const payload={domain:DOMAIN,nonce:crypto.randomBytes(32).toString('hex'),owner:entry.owner,machine_sha256:facts.machine_sha256,sid_sha256:facts.sid_sha256,boot_id:facts.boot_id,uptime_ms:facts.uptime_ms,root_identity_sha256:facts.root_identity_sha256,host_pid:host.pid,host_started:host.started,relay_pid:self.pid,relay_started:self.started,window_generation:metadata.generation,window_owner_token_sha256:sha(metadata.owner_token),binding_sha256:digest(binding),request_sha256:digest(entry.request),source_sha256:sha(fs.readFileSync(__filename))};
  const secret=key(true,facts.sid_sha256);try{return{schema_version:1,kind:DOMAIN,key_id:sha(secret),payload,mac:mac(secret,payload)};}finally{secret.fill(0);}
 }
-function readAnchor(seen,metadata,owner,request,facts){
- const anchor=seen.binding.native_boot_anchor;check(anchor,'native-boot-legacy-anchor-required');closed(anchor,['schema_version','kind','key_id','payload','mac'],'native-boot-anchor-invalid');check(anchor.schema_version===1&&anchor.kind===DOMAIN,'native-boot-anchor-invalid');const p=anchor.payload;check(p&&p.domain===DOMAIN&&p.owner===owner&&p.request_sha256===digest(request),'native-boot-anchor-scope');
+function readAnchor(seen,metadata,owner,requestSHA,facts){
+ const anchor=seen.binding.native_boot_anchor;check(anchor,'native-boot-legacy-anchor-required');closed(anchor,['schema_version','kind','key_id','payload','mac'],'native-boot-anchor-invalid');check(anchor.schema_version===1&&anchor.kind===DOMAIN,'native-boot-anchor-invalid');const p=anchor.payload;check(p&&p.domain===DOMAIN&&p.owner===owner&&typeof requestSHA==='string'&&p.request_sha256===requestSHA&&requestSHA===seen.binding.request_sha256,'native-boot-anchor-scope');
  const secret=key(false,facts.sid_sha256);try{check(anchor.key_id===sha(secret)&&typeof anchor.mac==='string'&&/^[a-f0-9]{64}$/.test(anchor.mac)&&crypto.timingSafeEqual(Buffer.from(anchor.mac,'hex'),Buffer.from(mac(secret,p),'hex')),'native-boot-anchor-authentication');}finally{secret.fill(0);}
  const draft={...seen.binding};delete draft.native_boot_anchor;
  check(p.binding_sha256===digest(draft)&&p.relay_pid===metadata.holder_pid&&p.window_generation===metadata.generation&&p.window_owner_token_sha256===sha(metadata.owner_token),'native-boot-anchor-window-changed');
@@ -110,11 +110,35 @@ function readAnchor(seen,metadata,owner,request,facts){
  check(typeof p.uptime_ms==='string'&&/^\d{1,20}$/.test(p.uptime_ms)&&BigInt(facts.uptime_ms)+BigInt(MARGIN_MS)<BigInt(p.uptime_ms),'native-boot-uptime-not-regressed');
  return anchor;
 }
-function prepareRecovery({owner,request}){
+// A pre-seal failure can retain the window before any channel persists the
+// request (the manifest write itself may be what failed). The anchor already
+// binds the request digest through binding_sha256 and the code roots through
+// root_identity_sha256, so recovery may then measure the run's held claim
+// contract instead — only while the channel proves no seal, pointer, attempt,
+// result, manifest, receipt or retained request was ever written.
+const RESULT_SUFFIXES=['','.receipt.json','.returned.json','.manifest.json','.request.json','.receipt.json.response-anchor.json','.process-tree.jsonl','.process-tree.custody.jsonl'];
+function assertNeverPersisted(owner,binding){
+ const relay=binding.native_host_relay;check(relay&&typeof relay.directory==='string'&&path.isAbsolute(relay.directory),'native-boot-relay-directory-required');
+ const directory=roots.realDirectory(relay.directory),names=fs.readdirSync(directory),resultFile=path.join(relay.directory,'native-result');
+ check(digest(path.resolve(resultFile))===binding.result_file_sha256,'native-boot-unpersisted-result-unmatched');
+ check(!names.some(name=>['attempt.json','agent-input-pointer.json','sealed-invocation.json'].includes(name)||name.startsWith('native-result')),'native-boot-request-persisted');
+ for(const suffix of RESULT_SUFFIXES){let present=true;try{fs.lstatSync(resultFile+suffix);}catch(error){if(error.code!=='ENOENT')throw error;present=false;}check(!present,'native-boot-request-persisted');}
+ return{directory,names:names.sort()};
+}
+function unpersistedScope(owner,binding){
+ const run=require('./forge-runs').get(owner,binding.task_id),claim=run?.write_claim;
+ check(run&&run.id===binding.task_id&&run.active===true&&claim&&claim.unit===binding.unit_key&&claim.execution_contract,'native-boot-unpersisted-claim-required');
+ return rootScope(owner,{execution_contract:claim.execution_contract},binding.native_host_relay?.directory);
+}
+function prepareRecovery({owner,request,unpersisted}){
  owner=roots.realDirectory(owner);const windows=require('./forge-owner-transport-window'),seen=windows.observed(owner);if(!seen)return{absent:true};
- check(seen.binding.kind==='unit-execution'&&seen.binding.coordination==='native-host-profile-v1','native-boot-window-unsupported');check(seen.binding.native_boot_anchor,'native-boot-legacy-anchor-required');check(request&&digest(request)===seen.binding.request_sha256,'native-boot-original-request-required');
- const metadata=require('./forge-lock').status(windows.controlRoot(owner),'owner-transport-window').metadata;check(metadata&&typeof metadata.owner_token==='string'&&typeof metadata.generation==='string','native-boot-window-unmeasured');const scope=rootScope(owner,request,seen.binding.native_host_relay?.directory),facts=observe(scope),anchor=readAnchor(seen,metadata,owner,request,facts),handle=Object.freeze({}),entry={owner,request:structuredClone(request),seen,metadata,scope,facts,anchor,phase:'measuring',scope_sha256:null};witnesses.set(handle,entry);
- try{const measured=require('./forge-owner-window-recovery').capture({owner,request,bootWitness:handle});entry.scope_sha256=measured.observation_sha256;entry.phase='prepared';return{witness:handle,seen,scope_sha256:entry.scope_sha256};}catch(error){witnesses.delete(handle);throw error;}
+ check(seen.binding.kind==='unit-execution'&&seen.binding.coordination==='native-host-profile-v1','native-boot-window-unsupported');check(seen.binding.native_boot_anchor,'native-boot-legacy-anchor-required');
+ check(unpersisted===undefined||unpersisted===true,'native-boot-unpersisted-mode-invalid');
+ if(unpersisted){check(request===undefined,'native-boot-unpersisted-request-forbidden');assertNeverPersisted(owner,seen.binding);}
+ else check(request&&digest(request)===seen.binding.request_sha256,'native-boot-original-request-required');
+ const requestSHA=unpersisted?seen.binding.request_sha256:digest(request);
+ const metadata=require('./forge-lock').status(windows.controlRoot(owner),'owner-transport-window').metadata;check(metadata&&typeof metadata.owner_token==='string'&&typeof metadata.generation==='string','native-boot-window-unmeasured');const scope=unpersisted?unpersistedScope(owner,seen.binding):rootScope(owner,request,seen.binding.native_host_relay?.directory),facts=observe(scope),anchor=readAnchor(seen,metadata,owner,requestSHA,facts),handle=Object.freeze({}),entry={owner,request:unpersisted?undefined:structuredClone(request),unpersisted:!!unpersisted,requestSHA,seen,metadata,scope,facts,anchor,phase:'measuring',scope_sha256:null};witnesses.set(handle,entry);
+ try{const measured=unpersisted?require('./forge-owner-window-recovery').captureUnpersistedNative({owner,contract:scope.contract,bootWitness:handle}):require('./forge-owner-window-recovery').capture({owner,request,bootWitness:handle});entry.scope_sha256=measured.observation_sha256;entry.phase='prepared';return{witness:handle,seen,scope_sha256:entry.scope_sha256};}catch(error){witnesses.delete(handle);throw error;}
 }
 function assertMeasurementWitness(handle,{owner,binding}){const e=witnesses.get(handle);check(e&&e.owner===owner&&['measuring','prepared','consuming'].includes(e.phase)&&digest(binding)===digest(e.seen.binding),'native-boot-witness-required');return{host_pid:e.anchor.payload.host_pid,host_started:e.anchor.payload.host_started};}
 function measureBootChannel(handle,{owner,binding,metadata}){
@@ -126,9 +150,9 @@ function measureBootChannel(handle,{owner,binding,metadata}){
 }
 function consumeFencedWitness(handle,{owner,seen,metadata}){
  const e=witnesses.get(handle);check(e&&e.phase==='prepared'&&e.owner===owner&&seen.sha256===e.seen.sha256&&metadata.generation===e.metadata.generation&&metadata.owner_token===e.metadata.owner_token,'native-boot-witness-required');e.phase='consuming';
- try{const facts=observe(e.scope);readAnchor(seen,metadata,owner,e.request,facts);check(facts.boot_id===e.facts.boot_id&&facts.machine_sha256===e.facts.machine_sha256,'native-boot-current-epoch-changed');const current=require('./forge-owner-window-recovery').capture({owner,request:e.request,bootWitness:handle});check(current.observation_sha256===e.scope_sha256,'native-boot-recovery-conflict');return{reference:'authenticated previous-local-kernel-epoch-ended/'+e.scope_sha256,scope_sha256:e.scope_sha256,proof_kind:'previous-local-kernel-epoch-ended',historical_join:'not-observed',artifacts_accepted:false,code_completed:false};}finally{witnesses.delete(handle);}
+ try{const facts=observe(e.scope);readAnchor(seen,metadata,owner,e.requestSHA,facts);if(e.unpersisted)assertNeverPersisted(owner,seen.binding);check(facts.boot_id===e.facts.boot_id&&facts.machine_sha256===e.facts.machine_sha256,'native-boot-current-epoch-changed');const current=e.unpersisted?require('./forge-owner-window-recovery').captureUnpersistedNative({owner,contract:e.scope.contract,bootWitness:handle}):require('./forge-owner-window-recovery').capture({owner,request:e.request,bootWitness:handle});check(current.observation_sha256===e.scope_sha256,'native-boot-recovery-conflict');return{reference:'authenticated previous-local-kernel-epoch-ended/'+(e.unpersisted?'request-never-persisted/':'')+e.scope_sha256,request_persisted:!e.unpersisted,scope_sha256:e.scope_sha256,proof_kind:'previous-local-kernel-epoch-ended',historical_join:'not-observed',artifacts_accepted:false,code_completed:false};}finally{witnesses.delete(handle);}
 }
-function recover(options){const prepared=prepareRecovery(options);if(prepared.absent)return{status:'already-absent',recovered:false};const result=require('./forge-owner-transport-window').recover(options.owner,prepared.seen,prepared.witness);return{...result,status:'recovered',proof_kind:'previous-local-kernel-epoch-ended',historical_join:'not-observed',run_transferred:false,artifacts_accepted:false,code_completed:false};}
+function recover(options){const prepared=prepareRecovery(options);if(prepared.absent)return{status:'already-absent',recovered:false};const result=require('./forge-owner-transport-window').recover(options.owner,prepared.seen,prepared.witness);return{...result,status:'recovered',proof_kind:'previous-local-kernel-epoch-ended',request_persisted:options.unpersisted!==true,historical_join:'not-observed',run_transferred:false,artifacts_accepted:false,code_completed:false};}
 
 const SIDECAR_DOMAIN='forge-sidecar-boot-origin-v1';
 function sidecarBootScope(owner,request){

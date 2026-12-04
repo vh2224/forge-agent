@@ -1240,3 +1240,11 @@ A real working copy passed the explicit byte limit and exceeded the fixed 60-sec
 Accept a bounded `timeoutMs` in the Sidecar recovery snapshot limits and carry it through inspection and fenced remeasurement. The default whole-root and individual command budgets still apply when the corresponding deadline is not overridden. Require complete root coverage and the original writer and origin checks before either recovery or administrative retirement.
 
 The owner fixtures compare different time budgets and preserve original metadata when bound evidence changes. The VCS fixture exercises the distinction between the ordinary and extended deadlines with an injected clock and real SVN commands.
+
+## 2026-12-04 — Recover a Native boot window whose request was never persisted
+
+A real Native dispatch failed before the seal: the manifest write itself was refused (`native-host-spool-bound`), so the request was never written anywhere. The owner window stayed held with an authenticated boot anchor, but boot recovery required the original request bytes, and a rebuilt request cannot reproduce the exact digest. The window had no supported recovery.
+
+`forge-doctor --owner-window --apply --request-unpersisted` now recovers such a window after a later boot epoch, without a request. The anchor already binds the request digest (through `binding_sha256`) and the code roots (through `root_identity_sha256`), so the roots are measured from the run's held claim contract and must reproduce the anchored identity. The mode refuses whenever the relay channel holds `attempt.json`, `agent-input-pointer.json`, `sealed-invocation.json` or any `native-result*` file, or when the bound result file is not inside the relay channel. The fenced remeasurement repeats those checks. The run, lease, claim and code are preserved; nothing is accepted or transferred.
+
+Proof: the boot DATA fixture covers the refusals (request mixed in, invalid mode, result outside the channel); a read-only run against the real held window passed every check up to `native-boot-later-epoch-required`.

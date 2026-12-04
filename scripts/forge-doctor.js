@@ -957,21 +957,23 @@ function cliMain() {
   // These CLI entries inspect only. A live callback capability cannot be
   // serialized through flags or a request file and never comes from --apply.
   if ('owner-window' in args || 'retire-task' in args) {
-    const allowed = new Set(['owner-window','retire-task','request','receipt-copy','outcome','successor','cwd','json','apply']);
+    const allowed = new Set(['owner-window','retire-task','request','request-unpersisted','receipt-copy','outcome','successor','cwd','json','apply']);
     const argv = process.argv.slice(2), seen = new Set(); let invalid = false;
     for (let i = 0; i < argv.length; i++) {
       const flag = argv[i], key = flag.slice(2);
       if (!flag.startsWith('--') || !allowed.has(key) || seen.has(key)) { invalid = true; break; }
       seen.add(key);
-      if (!['owner-window','json','apply'].includes(key) && (!argv[++i] || argv[i].startsWith('--'))) { invalid = true; break; }
+      if (!['owner-window','json','apply','request-unpersisted'].includes(key) && (!argv[++i] || argv[i].startsWith('--'))) { invalid = true; break; }
     }
-    const windowMode = args['owner-window'] === true;
+    const windowMode = args['owner-window'] === true, unpersisted = seen.has('request-unpersisted');
+    // A Native window whose request was never written: only boot-epoch recovery, never with --request.
+    if (unpersisted && (!windowMode || !seen.has('apply') || seen.has('request') || seen.has('receipt-copy'))) invalid = true;
     if (invalid || ('owner-window' in args) === ('retire-task' in args)
       || ('owner-window' in args && !windowMode) || windowMode && ('outcome' in args || 'successor' in args)
       || !windowMode && (typeof args['retire-task'] !== 'string' || typeof args.request !== 'string')
       || !windowMode && args.outcome !== undefined && !['cancelled','superseded'].includes(args.outcome)
       || ('json' in args && args.json !== true) || ('apply' in args && args.apply !== true)) {
-      process.stderr.write('forge-doctor: owner recovery inspection accepts one mode, --request, --cwd, --json and retirement intent; no duplicate or unknown flags.\n');
+      process.stderr.write('forge-doctor: owner recovery inspection accepts one mode, --request (or --request-unpersisted with --owner-window --apply), --cwd, --json and retirement intent; no duplicate or unknown flags.\n');
       process.exitCode = 2; return;
     }
     try {
@@ -981,7 +983,7 @@ function cliMain() {
       if (!windowMode && request.taskId !== args['retire-task']) throw Object.assign(new Error(), { code: 'task-retirement-request-mismatch' });
       const owner = path.resolve(args.cwd || process.cwd());
       if(windowMode&&args.apply&&require('./forge-owner-transport-window').observed(owner)?.binding?.coordination==='native-host-profile-v1'){
-        const recovered=require('./forge-native-boot-recovery').recover({owner,request});
+        const recovered=require('./forge-native-boot-recovery').recover(unpersisted?{owner,unpersisted:true}:{owner,request});
         process.stdout.write(JSON.stringify(recovered)+'\n');return;
       }
       const report = windowMode ? module.exports.inspectOwnerWindow({ owner, request, receiptCopy })

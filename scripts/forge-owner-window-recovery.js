@@ -229,6 +229,47 @@ function measureExecution({owner,request,receiptCopy,binding,metadata,bootWitnes
   ...(svnSnapshotLimits?{svn_snapshot_limits:svnSnapshotLimits}:{}),code_states:executionCodeStates(census,svnSnapshotLimits,native)};
  return{owner,run,request:q,receipt,scope};
 }
+// Boot-epoch recovery of a Native window whose request was never persisted.
+// Only the boot witness may call this; it measures coordination from the
+// window binding, run, lease and begin lineage plus the claim contract whose
+// roots the authenticated anchor already bound. No result/receipt is read
+// because the witness proved none was ever written.
+function captureUnpersistedNative({owner,contract,bootWitness}){
+ if(bootWitness===undefined)fail('owner-window-boot-witness-required');
+ owner=roots.realDirectory(owner);const seen=windows.observed(owner);if(!seen)return{owner,seen:null};
+ const metadata=require('./forge-lock').status(windows.controlRoot(owner),'owner-transport-window').metadata,binding=seen.binding;
+ if(binding.kind!=='unit-execution'||binding.coordination!=='native-host-profile-v1'||binding.host_runtime!=='claude'||!binding.native_boot_anchor)fail('owner-window-binding-unsupported');
+ require('./forge-native-boot-recovery').assertMeasurementWitness(bootWitness,{owner,binding});
+ if(!metadata?.owner_token||!metadata.generation)fail('owner-window-unmeasured');
+ const exactRead=(file,limit=65536,optional=false)=>{const bytes=read(file,limit,optional);if(bytes&&fs.lstatSync(file).nlink!==1)fail('owner-window-evidence-link');return bytes;};
+ const controller=require('./forge-unit-controller'),lease=require('./forge-unit-lease'),unit=binding.unit_key;
+ if(!/^execute-task\/T\d+(?:\.\d+)?$/.test(unit||''))fail('owner-window-execution-scope-mismatch');
+ const runBytes=exactRead(runs.runFile(owner,binding.task_id)),run=JSON.parse(runBytes);
+ if(run.id!==binding.task_id||run.kind!=='milestone'||run.active!==true||run.host_runtime!=='claude'
+   ||digest(run.session_id||'')!==binding.host_session_sha256||run.batch_locator)fail('owner-window-run-binding-mismatch');
+ require('./forge-write-claim').validateHeldClaim(run.write_claim);
+ const validated=roots.validateContract(contract,{owner,revalidate:true});
+ if(run.write_claim.schema_version!==2||!run.write_claim.generation||run.write_claim.unit!==unit
+   ||digest(run.write_claim.execution_contract)!==digest(validated))fail('owner-window-execution-claim-mismatch');
+ const leaseBytes=exactRead(lease.leaseFile(owner,unit)),held=JSON.parse(leaseBytes),begin=controller.lookupRecord(owner,'transaction',binding.begin_key);
+ if(!lease.validRecord(held,unit)||held.generation!==binding.lease_generation||digest(held.owner_token)!==binding.owner_token_sha256
+   ||held.request_id!==binding.begin_key||held.host_runtime!=='claude'
+   ||!begin||begin.action!=='begin'||begin.phase!=='committed'||begin.unit?.key!==unit||begin.milestone!==binding.task_id
+   ||begin.host_runtime!=='claude'||begin.lease_generation!==held.generation||begin.owner_digest!=='sha256:'+digest(held.owner_token)
+   ||controller.recordChecksum(begin)!==binding.begin_sha256
+   ||!controller.incompleteUnits(owner,binding.task_id).some(row=>row.idempotency_key===begin.idempotency_key))fail('owner-window-execution-lineage-mismatch');
+ const census=require('./forge-owner-recovery-roots').measure({owner,contract:validated,run});
+ const nativeRelay=require('./forge-native-boot-recovery').measureBootChannel(bootWitness,{owner,binding,metadata});
+ const scope={schema_version:3,measurement_profile:'native-execution-boot-unpersisted-request-v1',native_relay:nativeRelay,owner,task_id:binding.task_id,unit,
+  dispatch_id:binding.dispatch_id,previous_host_runtime:run.host_runtime,previous_host_session_sha256:digest(run.session_id),
+  owner_identity_sha256:identity(owner),run_sha256:digest(runBytes),request_sha256:binding.request_sha256,request_persisted:false,
+  claim_sha256:digest(run.write_claim),claim_generation:run.write_claim.generation,begin_key:begin.idempotency_key,begin_sha256:controller.recordChecksum(begin),
+  lease_sha256:digest(leaseBytes),lease_generation:held.generation,execution_contract_sha256:digest(validated),worktree_bindings:census.bindings,
+  coverage:{authority:'boot-anchor-and-epoch-only',artifacts_accepted:false,code_completed:false,writer_proof:'previous-local-kernel-epoch-ended'},
+  owner_surface_sha256:digest(require('./forge-task-execution').protectedSnapshot(owner)),
+  code_states:executionCodeStates(census,undefined,true),binding_sha256:seen.sha256,binding,custody:{owner_token:metadata.owner_token,generation:metadata.generation}};
+ return{owner,run,seen,metadata,scope,observation_sha256:digest(scope)};
+}
 function capture({owner,request,receiptCopy,bootWitness,svnSnapshotLimits}){
  if(receiptCopy!==undefined&&!request)fail('owner-window-request-required');
  owner=roots.realDirectory(owner);const seen=windows.observed(owner);if(!seen)return{owner,seen:null};
@@ -498,5 +539,5 @@ async function withAdministrativePermit(owner,permit,guard,commit){
  return result;
 }
 
-module.exports={inspect,recover,createHostAdapter,createObservedHostAdapter,capture,measureTask,measurePreparationCodeState,assertAdapter,observeStopped,actorWire,readEvidence:read,freezeChallenge:freeze,
+module.exports={inspect,recover,createHostAdapter,createObservedHostAdapter,capture,captureUnpersistedNative,measureTask,measurePreparationCodeState,assertAdapter,observeStopped,actorWire,readEvidence:read,freezeChallenge:freeze,
  createAdministrativeAdapter,inspectAdministrativeRetirement,retireAdministrativeSidecarWindow,withAdministrativePermit};
