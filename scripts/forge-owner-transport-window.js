@@ -78,14 +78,8 @@ function assertNoSidecarRetirementIntent(owner){
  if(present(path.join(path.dirname(windowFile(owner)),SIDECAR_INTENT)))throw error('sidecar-retirement-intent-held');
 }
 function strictSidecarLockDirectory(directory,metadata,hasIntent){
- const dir=fs.lstatSync(directory),marker='owner-'+metadata.owner_token;
- const physicalParent=fs.realpathSync.native(path.dirname(directory));
- if(!dir.isDirectory()||dir.isSymbolicLink()||roots.key(fs.realpathSync.native(directory))!==roots.key(path.join(physicalParent,path.basename(directory)))
-   ||!/^[A-Za-z0-9._-]{1,160}$/.test(metadata.owner_token))throw error('sidecar-retirement-lock-unmeasured');
- const names=['binding.json','metadata.json',marker,...(hasIntent?[SIDECAR_INTENT]:[])].sort();
- if(JSON.stringify(fs.readdirSync(directory).sort())!==JSON.stringify(names))throw error('sidecar-retirement-lock-unmeasured');
- const markerStat=fs.lstatSync(path.join(directory,marker));
- if(!markerStat.isDirectory()||markerStat.isSymbolicLink()||fs.readdirSync(path.join(directory,marker)).length)throw error('sidecar-retirement-lock-unmeasured');
+ const names=['binding.json','metadata.json',...(hasIntent?[SIDECAR_INTENT]:[])];
+ if(!locks.matchesDirectoryLayout(directory,metadata.owner_token,names))throw error('sidecar-retirement-lock-unmeasured');
 }
 function archiveEvidence(file){
  const bytes=require('./forge-owner-window-recovery').readEvidence(file,256*1024);
