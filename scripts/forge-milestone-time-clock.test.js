@@ -894,7 +894,7 @@ try {
   {
     const Module = require('module'), filename = require.resolve('./forge-milestone-time-clock');
     const isolated = new Module(filename, module); isolated.filename = filename; isolated.paths = Module._nodeModulePaths(path.dirname(filename));
-    isolated._compile(fs.readFileSync(filename, 'utf8') + String.fromCharCode(10) + 'module.exports.endpointCacheFixture = { createEndpointDeliveryCaches, createEndpointDeliveryCache, deliverySource, revalidateDeliveryCache, expandedCaptureScope, revalidateGlobScopes, validateCurrentSources };' + String.fromCharCode(10), filename);
+    isolated._compile(fs.readFileSync(filename, 'utf8') + String.fromCharCode(10) + 'module.exports.endpointCacheFixture = { createEndpointDeliveryCaches, createEndpointDeliveryCache, deliverySource, revalidateDeliveryCache, expandedCaptureScope, revalidateGlobScopes, validateCurrentSources, historicalCapture };' + String.fromCharCode(10), filename);
     const cacheApi = isolated.exports.endpointCacheFixture, MB = 1024 * 1024;
     const load = (cache, cwd, file, limit = MB) => cacheApi.deliverySource({ deliveryCache: cache }, cwd, file, limit);
     const revalidate = cache => cacheApi.revalidateDeliveryCache({ deliveryCache: cache });
@@ -1012,6 +1012,10 @@ try {
       assert.throws(() => cacheApi.validateCurrentSources(options(), { code_dir: cwd, revision, workspace: [] }, [file]), error => error.code === 'delivery-current-source-changed', 'a removal the capture did not record is drift');
       write(cwd, file, 'declare module "y";' + String.fromCharCode(10));
       assert.throws(() => cacheApi.validateCurrentSources(options(), removed, [file]), error => error.code === 'delivery-current-source-changed', 'a captured removal that reappears is drift');
+      const history = cacheApi.historicalCapture({ cwd, codeDir: cwd, completionAt: Date.now(), deliveryCache: fresh() }, 'envelope.json', { value: { ...removed, captured_at: new Date(Date.now() - 1000).toISOString() }, sha256: 'a'.repeat(64) }, [file, 'src/kept.ts'], { type: 'task', id: 'T01', slice: 'S01', milestone: 'M001' });
+      assert.deepEqual(history.source_bindings.find(b => b.path === file), { path: file, hash: null }, 'the captured removal binds as null');
+      assert.match(history.source_bindings.find(b => b.path === 'src/kept.ts').hash, /^[a-f0-9]{40,64}$/);
+      assert.throws(() => cacheApi.historicalCapture({ cwd, codeDir: cwd, completionAt: Date.now(), deliveryCache: fresh() }, 'envelope.json', { value: { ...removed, workspace: [{ path: file, hash: 'not-a-hash' }], captured_at: new Date(Date.now() - 1000).toISOString() }, sha256: 'a'.repeat(64) }, [file], { type: 'task', id: 'T01', slice: 'S01', milestone: 'M001' }), error => error.code === 'delivery-current-source-binding-missing', 'a malformed captured hash still refuses');
     });
     test('endpoint-caller-cannot-inject-cache-or-budget-overrides', () => {
       const f = setup(), options = { cwd: f.cwd, milestone: M, now: BASE + 12 }, expected = clock.readEndpointProof(options), hostile = { ...options };

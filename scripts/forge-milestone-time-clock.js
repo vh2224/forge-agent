@@ -187,6 +187,8 @@ function capturedSourceHash(options, envelope, relative, root) {
   const entries = envelope.workspace.filter(r => r.path === relative);
   if (entries.length > 1) fail('delivery-workspace-conflicting-path');
   if (entries.length) {
+    // A scoped row with hash null is the captured removal of a declared write: it binds as null.
+    if (entries[0].hash === null) return null;
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entries[0].hash)) fail('delivery-current-source-binding-missing');
     return entries[0].hash;
   }
@@ -244,8 +246,8 @@ function historicalCapture(options, reference, read, fullScope, expected) {
   const workspace = envelope.workspace.map(row => {
     if (!row || paths.has(row.path)) fail('delivery-workspace-conflicting-path');
     safeFile(codeRoot, row.path); paths.add(row.path);
-    // Out-of-scope dirty metadata can include deleted paths. Only scoped files
-    // are positive source evidence and require a concrete captured blob hash.
+    // Out-of-scope dirty metadata can include deleted paths. A scoped path binds
+    // a concrete captured blob hash, or null when the capture records its removal.
     return { path: row.path, hash: /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(row.hash) ? row.hash : null };
   }).filter(row => scope.includes(row.path));
   const bindings = scope.map(relative => ({ path: relative, hash: capturedSourceHash(options, envelope, relative, codeRoot) }));
