@@ -297,20 +297,29 @@ async function reviewCases() {
     assert(original.equals(fs.readFileSync(originalPath)), 'original partial receipt remains immutable');
     console.log('PASS ' + host + ': real partial plan-slice -> same-unit execution -> current captured done; response/unknown/foreign/old partial refuse');
   }
-  {
-    const missing = fixture('codex', 'plan-slice'), missingPause = missing.call('pause', missing.current.snapshot);
-    const before = controller.readEvents(controller.eventsFile(missing.cwd, missing.milestone));
-    assert.equal(missing.call('resume', missingPause.snapshot, { response: { choice: 'observed input' } }).reason_code, 'plan-source-missing');
-    assert.deepEqual(controller.readEvents(controller.eventsFile(missing.cwd, missing.milestone)).filter(row => row.action === 'complete'),
-      before.filter(row => row.action === 'complete'), 'a human response cannot commit a completion without plan outputs');
-    assert(lease.observe(missing.cwd, 'plan-slice/S01').lease, 'the legitimate resumed begin remains recoverable after its completion is refused');
+  for (const hasPriorPlan of [false, true]) {
     const f = fixture('codex', 'plan-slice');
-    await partial(f, f.current, [], 'done'); // Genuine plan transport delivered the owner bytes before this input-only pause.
+    const original = f.current.controller_result.details.transaction;
+    if (hasPriorPlan) await partial(f, f.current, [], 'done');
+    const oldReceipt = hasPriorPlan ? fs.readFileSync(f.receipt) : null;
     const paused = f.call('pause', f.current.snapshot); assert.equal(paused.lifecycle, 'paused');
-    assert.equal(f.call('resume', paused.snapshot, { resume_intent: 'execute' }).reason_code, 'execution-resume-boundary-invalid');
-    const resumed = f.call('resume', paused.snapshot, { response: { choice: 'observed input' } });
-    assert.equal(resumed.outcome, 'resumed', JSON.stringify(resumed));
-    console.log('PASS input-only planning pause retains response completion with canonical plan bytes; missing plans refuse');
+    const eventFile = controller.eventsFile(f.cwd, f.milestone), before = controller.readEvents(eventFile);
+    const refused = f.call('resume', paused.snapshot, { response: { choice: 'observed input' } });
+    assert.equal(refused.reason_code, 'execution-resume-intent-required');
+    assert.deepEqual(controller.readEvents(eventFile), before, 'response cannot add a BEGIN or completion');
+    assert.equal(lease.observe(f.cwd, f.current.unit.key).lease, null);
+
+    const resumed = f.call('resume', paused.snapshot, { resume_intent: 'execute' });
+    assert.equal(resumed.outcome, 'dispatch_required', JSON.stringify(resumed));
+    assert.equal(resumed.unit.key, f.current.unit.key);
+    const resumedBegin = resumed.controller_result.details.transaction;
+    assert.notEqual(resumedBegin.idempotency_key, original.idempotency_key);
+    assert.notEqual(resumedBegin.generation, original.generation);
+    assert.equal(lease.observe(f.cwd, f.current.unit.key).lease.generation, resumedBegin.generation);
+    assert.deepEqual(controller.readEvents(eventFile).filter(row => row.action === 'complete'),
+      before.filter(row => row.action === 'complete'), 'execution intent cannot commit a completion');
+    if (oldReceipt) assert(oldReceipt.equals(fs.readFileSync(f.receipt)), 'the prior plan receipt remains immutable');
+    console.log('PASS plain planning pause requires explicit same-unit dispatch even with prior plan: ' + hasPriorPlan);
   }
   {
     const f = fixture('codex', 'complete-milestone'), selected = f.current;
