@@ -1278,10 +1278,27 @@ function calculatePrepareBudget(unitCeilingMs,env){
 }
 function prepareBudgetForFacts(facts){return calculatePrepareBudget(api('worker-timeout').ceilingFromRoute(facts.route).ms,process.env);}
 // Each reviewed host version maps to exactly one wrapper/snapshot profile.
-const REVIEWED_PREPARE_PROFILES=Object.freeze({__proto__:null,'2.1.322':'claude-2.1.322-git-bash-three-shell-v1','2.1.333':'claude-2.1.333-git-bash-three-shell-v1','2.1.334':'claude-2.1.334-git-bash-three-shell-v1'});
+const REVIEWED_PREPARE_PROFILES=Object.freeze({__proto__:null,'2.1.322':'claude-2.1.322-git-bash-three-shell-v1','2.1.333':'claude-2.1.333-git-bash-three-shell-v1','2.1.334':'claude-2.1.334-git-bash-three-shell-v1',
+ // Claude 2.1.337 sends the command on stdin; see STDIN_PREPARE_WRAPPERS.
+ '2.1.337':'claude-2.1.337-git-bash-stdin-two-shell-v1'});
 // The Bash wrapper shape each reviewed profile observes. Claude 2.1.334 kept
 // the 2.1.333 wrapper byte-for-byte; only its shell snapshot CODE changed.
 const REVIEWED_PREPARE_WRAPPERS=Object.freeze({__proto__:null,'claude-2.1.322-git-bash-three-shell-v1':'claude-2.1.322-git-bash-three-shell-v1','claude-2.1.333-git-bash-three-shell-v1':'claude-2.1.333-git-bash-three-shell-v1','claude-2.1.334-git-bash-three-shell-v1':'claude-2.1.333-git-bash-three-shell-v1'});
+// Claude Code 2.1.337 (Windows Git-Bash) no longer puts the command in any
+// process command line: both shells of claude.exe -> bin/bash.exe ->
+// usr/bin/bash.exe -> node run this one constant body, which reads the
+// command from stdin and evals it. The body is pinned byte for byte. The
+// prepare literal itself stays bound by the node argv check above and by the
+// authenticated PostBash handoff (validateInitialPrepareCommand on
+// tool_input.command); the sourced snapshot is not observable, so this
+// profile records no snapshot measurement instead of inventing one.
+const STDIN_PREPARE_WRAPPERS=Object.freeze({__proto__:null,'claude-2.1.337-git-bash-stdin-two-shell-v1':"(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) && \\builtin printf . >> \"$__CLAUDE_MARK_PATH\" && IFS= \\builtin read -r -d '' __claude_bytes && [[ $__claude_bytes == [0-9][0-9][0-9][0-9][0-9] ]] && LC_ALL=C IFS= \\builtin read -r -N \"$__claude_bytes\" __claude_line && \\builtin printf . >> \"$__CLAUDE_MARK_PATH\" || { \\builtin echo 'This command did not run. The shell stopped waiting. Run it again.'; \\builtin exit 126; }; SECONDS=0; eval \"\\builtin unset -v __CLAUDE_MARK_PATH __claude_bytes __claude_line; $__claude_line\""});
+function parseObservedStdinPrepareChain(shells,profile){
+ if(!Object.hasOwn(STDIN_PREPARE_WRAPPERS,profile)||!Array.isArray(shells)||shells.length!==2)fail('native-host-prepare-shell-wrapper-unsupported');
+ const body=STDIN_PREPARE_WRAPPERS[profile],gitRoot=path.resolve(path.dirname(String(shells[1]?.exe)),'..'),expected=[path.join(gitRoot,'usr','bin','bash.exe'),path.join(gitRoot,'bin','bash.exe')];
+ for(let i=0;i<2;i++){const shell=shells[i];if(!shell||typeof shell.exe!=='string'||typeof shell.command_line!=='string')fail('native-host-prepare-shell-wrapper-unsupported');const args=liveArgv(shell.command_line);if(initialPathKey(shell.exe)!==initialPathKey(expected[i])||args.length!==3||initialPathKey(args[0])!==initialPathKey(shell.exe)||args[1]!=='-c'||args[2]!==body)fail('native-host-prepare-shell-wrapper-unsupported');}
+ return Object.freeze({profile,command_channel:'stdin',wrapper_sha256:hash(Buffer.from(body)),snapshot_sha256:null,snapshot_bytes:null});
+}
 // A version hint can only deny early. It is never host observation/admission.
 function assertReviewedPrepareVersion(version) {
  if(version===undefined||version==='')fail('native-host-prepare-version-missing');
@@ -1307,10 +1324,12 @@ function measureOriginalPrepare(enrollment,inputFile){
  const proof={context:enrollment.context,input:physical(inputFile),input_sha256:hash(read(inputFile)),node_exe:physical(parent.exe),node_pid:parent.pid,node_started:parent.started,argv_sha256:nativeDigest(expected),source_sha256:hash(read(__filename)),binding_sha256:originalPrepareBinding(facts),prepare_timeout_ms:prepareBudgetForFacts(facts).prepare_timeout_ms,session_exports:canonicalPrepareSessionExports(facts.actor,enrollment.bootstrap),consumed:false};
  // Measure every still-live shell between the original prepare and Claude.
  // Only the original direct literal, or exactly an observed three-shell
- // Claude 2.1.322/2.1.333/2.1.334 Git-Bash wrapper, is supported. Unknown wrappers still refuse.
+ // Claude 2.1.322/2.1.333/2.1.334 Git-Bash wrapper, or exactly the observed
+ // two-shell Claude 2.1.337 stdin wrapper, is supported. Unknown wrappers still refuse.
  const shells=[];let cursor=parent.ppid;while(cursor!==enrollment.bootstrap.pid&&shells.length<4){const shell=liveProcess(cursor);if(!['bash.exe','sh.exe'].includes(path.basename(shell.exe).toLowerCase())||hash(shell.sid)!==enrollment.bootstrap.sid_sha256)fail('native-host-prepare-shell-wrapper-unsupported');shells.push(shell);cursor=shell.ppid;}
- if(cursor!==enrollment.bootstrap.pid||![1,3].includes(shells.length))fail('native-host-prepare-shell-wrapper-unsupported');
- let snapshot=null;if(shells.length===1){assertClosedPrepareShell(shells[0].command_line,proof);}else{
+ const stdinProfile=Object.hasOwn(STDIN_PREPARE_WRAPPERS,reviewedPrepare.profile);
+ if(cursor!==enrollment.bootstrap.pid||!(stdinProfile?shells.length===2:[1,3].includes(shells.length)))fail('native-host-prepare-shell-wrapper-unsupported');
+ let snapshot=null;if(stdinProfile){if(process.platform!=='win32')fail('native-host-prepare-shell-wrapper-unsupported');proof.wrapper=parseObservedStdinPrepareChain(shells,reviewedPrepare.profile);}else if(shells.length===1){assertClosedPrepareShell(shells[0].command_line,proof);}else{
   if(process.platform!=='win32')fail('native-host-prepare-shell-wrapper-unsupported');const gitRoot=path.resolve(path.dirname(shells[2].exe),'..'),outer=path.join(gitRoot,'bin','bash.exe'),inner=path.join(gitRoot,'usr','bin','bash.exe');
   let selected=null;for(let i=0;i<shells.length;i++){const shell=shells[i],args=liveArgv(shell.command_line);if(initialPathKey(shell.exe)!==initialPathKey(i===2?outer:inner)||args.length!==3||initialPathKey(args[0])!==initialPathKey(shell.exe)||args[1]!=='-c')fail('native-host-prepare-shell-wrapper-unsupported');const current=parseObservedPrepareBody(args[2],proof);if(selected&&nativeDigest(current)!==nativeDigest(selected))fail('native-host-prepare-shell-wrapper-unsupported');selected=current;}
   // The observed wrapper must be the profile reviewed for the measured host version.
