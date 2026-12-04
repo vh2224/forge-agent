@@ -2072,6 +2072,51 @@ function testInterruptedOwnerForeignLeaseCensus() {
     } finally { cleanup(f.cwd); }
   } finally { if (oldSession === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = oldSession; }
 }
+function testLegacyInvokedReentryDischarged() {
+  // A reentry begun before the fence existed carries no pin. It discharges the
+  // obligation only when a later verified interruption names that exact begin
+  // with the recipient actor as the previous owner.
+  const oldSession = process.env.CODEX_THREAD_ID;
+  try {
+    const f = singleInvokedFixture();
+    try {
+      assert.strictEqual(f.settle().status, 'interrupted-and-transferred');
+      const again = f.next();
+      assert.strictEqual(again.outcome, 'completed', JSON.stringify(again));
+      const key = again.details.transaction.idempotency_key, file = controller.transactionFile(f.cwd, key);
+      const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+      delete stored.storage_checksum; delete stored.interruption_reentry; delete stored.event.interruption_reentry_sha256;
+      fs.writeFileSync(file, `${JSON.stringify({ ...stored, storage_checksum: f.digest(stored) }, null, 2)}\n`);
+      const events = controller.eventsFile(f.cwd, f.seed.milestone);
+      fs.writeFileSync(events, fs.readFileSync(events, 'utf8').split('\n').map(line => {
+        if (!line.includes(key)) return line;
+        const event = JSON.parse(line);
+        if (event.idempotency_key !== key) return line;
+        delete event.interruption_reentry_sha256; return JSON.stringify(event);
+      }).join('\n'));
+      const legacy = controller.lookupRecord(f.cwd, 'transaction', key);
+      assert.strictEqual(Object.hasOwn(legacy, 'interruption_reentry'), false, 'fixture models a pre-fence begin');
+      assert.strictEqual(controller.hasPendingInvokedReentry(f.cwd, f.seed.milestone), true,
+        'an unpinned begin alone does not discharge the obligation');
+      process.env.CODEX_THREAD_ID = 'fixture375-later';
+      const recordFile = f.runs.runFile(f.cwd, f.seed.milestone);
+      const later = { ...f.options, expectedSession: process.env.CODEX_THREAD_ID,
+        expectedRecordSha256: f.digest(fs.readFileSync(recordFile, 'utf8')),
+        lineage: { begin_key: key, begin_checksum: f.digest(legacy), successors: [] },
+        inspectInterruption: ({ begin }) => ({ begin_key: begin.idempotency_key, begin_checksum: f.digest(begin),
+          invocation_status: 'not-invoked', receipt_path: null, saved_response: 'none-observed',
+          roots: [{ root_id: 'primary', path: f.cwd }], pending_questions: [], observation_reference: f.observation }) };
+      assert.strictEqual(f.runs.settleInterruptedOwner(f.cwd, f.seed.milestone, later).status, 'interrupted-and-transferred');
+      assert.strictEqual(controller.hasPendingInvokedReentry(f.cwd, f.seed.milestone), false,
+        'the recipient-owned legacy reentry is recognized through the later verified witness');
+      const resumed = f.next({ owner_token: 'codex-fixture375-later', session: 'fixture375-later' });
+      assert.strictEqual(resumed.outcome, 'completed', JSON.stringify(resumed));
+      assert.strictEqual(resumed.unit.key, legacy.unit.key);
+      const begun = controller.lookupRecord(f.cwd, 'transaction', resumed.details.transaction.idempotency_key);
+      assert.strictEqual(Object.hasOwn(begun, 'interruption_reentry'), false, 'no pin is demanded after discharge');
+    } finally { cleanup(f.cwd); }
+  } finally { if (oldSession === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = oldSession; }
+}
 function testInterruptedSingleInvokedBegin() {
   const oldSession = process.env.CODEX_THREAD_ID;
   try {
@@ -2869,6 +2914,7 @@ if (process.argv[2] === '--discovery-reads-only') {
   testInterruptedSingleUninvokedBegin();
 } else if (process.argv[2] === '--single-invoked-interruption-only') {
   testInterruptedSingleInvokedBegin();
+  testLegacyInvokedReentryDischarged();
 } else if (process.argv[2] === '--foreign-interruption-lease-census-only') {
   testInterruptedOwnerForeignLeaseCensus();
 } else if (process.argv[2] === '--superseded-interruption-only') {
