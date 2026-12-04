@@ -816,7 +816,7 @@ function assertEmptyChannelProtectionContract(){
   }else console.log('SKIP actual Windows ACL probe on non-Windows; strict ordering DATA still checked');
  }finally{assert.equal(fs.readFileSync(path.join(root,'OWNED'),'utf8'),marker);assert.equal(path.dirname(root),fs.realpathSync.native(os.tmpdir()));assert(!fs.lstatSync(root).isSymbolicLink());fs.rmSync(root,{recursive:true,force:true});}
 }
-async function assertNativeOSFailureOwnerFixture(f,observationFile){
+async function assertNativeOSFailureOwnerFixture(f,observationFile,{unsealed=false}={}){
  const Module=require('node:module'),filename=require.resolve('./forge-native-host-bridge'),source=fs.readFileSync(filename,'utf8'),cached=require.cache[filename],copy=new Module(filename+'#canonical-failed-owner',module);copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
  copy._compile(source.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__failedOwner={enrollHost,originalOwnerChannel,row:c=>channels.get(c),executeOwner,safeError};\n',filename);require.cache[filename]=copy;
  const requestApi=require('./forge-native-host-request'),profile=require('./forge-native-host-profile'),windows=require('./forge-owner-transport-window'),lease=require('./forge-unit-lease'),originalBind=profile.bindSealedInvocation,originalJoined=profile.assertJoined;
@@ -825,14 +825,29 @@ async function assertNativeOSFailureOwnerFixture(f,observationFile){
   const context=requestApi.buildOwnerContext(f.input),host=copy.exports.__failedOwner.enrollHost(context,observationFile),channel=copy.exports.__failedOwner.originalOwnerChannel(context,host,'synthetic-owner-input'),row=copy.exports.__failedOwner.row(channel);
   row.profile=profile.enrollForegroundProfile(context,host);row.requestHandle=requestApi.buildExecutionRequest(context,channel);
   const leaseBefore=lease.readLease(lease.leaseFile(f.owner,'execute-task/T01')).record;assert(lease.validRecord(leaseBefore,'execute-task/T01'));
-  profile.bindSealedInvocation=(...args)=>{originalBind(...args);callbackCalls++;throw Object.assign(Error('SECRET_SYNTHETIC_OS_MESSAGE'),{code:'native-host-os-observation-refused',os_diagnostic:{...diagnostic,packet:'SECRET_PACKET',path:'SECRET_PATH'}});};
+  profile.bindSealedInvocation=(...args)=>{if(!unsealed)originalBind(...args);callbackCalls++;throw Object.assign(Error('SECRET_SYNTHETIC_OS_MESSAGE'),{code:'native-host-os-observation-refused',os_diagnostic:{...diagnostic,packet:'SECRET_PACKET',path:'SECRET_PATH'}});};
   profile.assertJoined=(...args)=>{joinedCalls++;return originalJoined(...args);};
   await assert.rejects(()=>copy.exports.__failedOwner.executeOwner(row),error=>{
    assert.equal(error.code,'native-host-os-observation-refused');assert.equal(error.stage,'native-lifecycle');assert.deepEqual(error.os_diagnostic,diagnostic);
-   assert.equal(error.owner_window.status,'held');assert.equal(error.owner_window.possible_native_writers,'unknown');assert.equal(error.owner_window.reason_code,'native-host-os-observation-refused');
+   if(unsealed){
+    // Never sealed: the profile fence proves no native writer, so the same process releases its window.
+    assert.match(error.owner_window.status,/^closed/);assert.equal(error.owner_window.possible_native_writers,0);assert.equal(error.owner_window.provider_called,false);
+    assert.equal(error.provider_called,false);assert.equal(copy.exports.__failedOwner.safeError(error).provider_called,false);
+   }else{assert.equal(error.owner_window.status,'held');assert.equal(error.owner_window.possible_native_writers,'unknown');}
+   assert.equal(error.owner_window.reason_code,'native-host-os-observation-refused');
    assert(!JSON.stringify(copy.exports.__failedOwner.safeError(error)).includes('SECRET_'));return true;
   });
-  assert.equal(callbackCalls,1);assert.equal(joinedCalls,0,'failed action never enters assertJoined settlement');assert(windows.observed(f.owner),'canonical private owner window remains held');
+  assert.equal(callbackCalls,1);assert.equal(joinedCalls,0,'failed action never enters assertJoined settlement');
+  if(unsealed){
+   assert.equal(windows.observed(f.owner),null,'unsealed failure releases the window, so later host hooks pass through');
+   assert.throws(()=>profile.fenceUnsealed(row.profile),e=>e.code==='native-host-unsealed-fence-refused');
+   assert.throws(()=>originalBind(row.profile,row.requestHandle,null,{}),e=>e.code==='native-host-sealed-after-unsealed-fence','the fence forbids any later seal');
+   const leaseAfter=lease.readLease(lease.leaseFile(f.owner,'execute-task/T01')).record;assert(lease.validRecord(leaseAfter,'execute-task/T01'));assert.equal(leaseAfter.generation,leaseBefore.generation);
+   assert.equal(row.ready,null);assert.equal(row.joined,null);
+   console.log(JSON.stringify({fixture_unsealed_failure:true,canonical_window_released:true,provider_called:false,lease_generation_preserved:true,Agent_calls:0,scope:'isolated fixture, not Original/I6'}));
+   return;
+  }
+  assert(windows.observed(f.owner),'canonical private owner window remains held');
   const leaseAfter=lease.readLease(lease.leaseFile(f.owner,'execute-task/T01')).record;assert(lease.validRecord(leaseAfter,'execute-task/T01'));assert.equal(leaseAfter.generation,leaseBefore.generation);
   assert.equal(profile.describeProfile(row.profile).joined,false);assert.equal(profile.describeProfile(row.profile).known_workers,0);assert.equal(row.ready,null);assert.equal(row.joined,null);
   const files=fs.readdirSync(row.directory).filter(name=>/^native-result\.invocation\.[a-f0-9]{64}\.json$/.test(name));assert.equal(files.length,1);const persisted=JSON.parse(fs.readFileSync(path.join(row.directory,files[0])));
@@ -847,6 +862,11 @@ async function assertChannelACLAndPrimaryFailure(){
  assert.equal(child.status,0,'isolated canonical owner failure fixture must join naturally');assert.equal(child.signal,null);assert.equal(child.stderr,'');
  const lines=child.stdout.split(/\r?\n/).filter(line=>line.startsWith('{"fixture_os_failure":')),proof=lines.map(line=>JSON.parse(line));assert.equal(proof.length,1);assert.equal(proof[0].canonical_window_held,true);assert.equal(proof[0].profile_joined,false);assert.equal(proof[0].Agent_calls,0);
  console.log('PASS canonical failed owner child JOIN0: primary OS detail retained, private window/lease held, stopped unknown, no fabricated joined writer');
+ const unsealed=cp.spawnSync(process.execPath,[__filename,'--owner-unsealed-failure-fixture'],{encoding:'utf8',windowsHide:true,maxBuffer:4*1024*1024});
+ assert.equal(unsealed.status,0,'isolated unsealed owner failure fixture must join naturally: '+unsealed.stderr);assert.equal(unsealed.signal,null);
+ const released=unsealed.stdout.split(/\r?\n/).filter(line=>line.startsWith('{"fixture_unsealed_failure":')).map(line=>JSON.parse(line));assert.equal(released.length,1);
+ assert.equal(released[0].canonical_window_released,true);assert.equal(released[0].provider_called,false);assert.equal(released[0].Agent_calls,0);
+ console.log('PASS unsealed failed owner: profile fence, window released, provider_called false, later seal refused, lease generation kept');
 }
 
 function assertPendingPreparedOrderingData(){
@@ -972,7 +992,7 @@ const originalLoad=Module._load;Module._load=function(request,parent,isMain){if(
  }finally{for(const k of Object.keys(process.env))if(!(k in saved))delete process.env[k];Object.assign(process.env,saved);assert.equal(fs.realpathSync.native(lab),lab);assert.equal(path.dirname(lab),base);assert.equal(fs.readFileSync(path.join(lab,'OWNED'),'utf8'),marker);if(fixtureComplete)fs.rmSync(lab,{recursive:true,force:true});else console.error(JSON.stringify({kind:'locator-fixture-retained',directory:lab,owned_marker_verified:true}));}
 }
 
-async function main({partialPublication=false,manifestOnly=false,osFailureOnly=false}={}){
+async function main({partialPublication=false,manifestOnly=false,osFailureOnly=false,unsealedFailure=false}={}){
  if(!osFailureOnly){
   if(!partialPublication&&!manifestOnly)await assertManifestSpoolBounds();
   await assertOwnerLocatorHookPhases();
@@ -1048,7 +1068,7 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
       effort_observation:{transport:'agent-argument',value:'high',source_fingerprint:hash(fs.readFileSync(effortFile)),observation_reference:effortFile},
       agent_definition:{agent_type:'forge-executor',physical_path:agentFile,sha256:hash(fs.readFileSync(agentFile))},provenance:'fixture-origin'};
     const observationFile=path.join(root,'host-observation.json');put(observationFile,observation);
-    if(osFailureOnly){await assertNativeOSFailureOwnerFixture(f,observationFile);return;}
+    if(osFailureOnly){await assertNativeOSFailureOwnerFixture(f,observationFile,{unsealed:unsealedFailure});return;}
     if(manifestOnly){await assertAutoManifestStart(f,observationFile);return;}
     const ownerDigest=()=>{const rows=[];function walk(dir){for(const name of fs.readdirSync(dir).sort()){const file=path.join(dir,name),st=fs.lstatSync(file);assert(!st.isSymbolicLink());if(st.isDirectory())walk(file);else rows.push([path.relative(f.owner,file),hash(fs.readFileSync(file))]);}}walk(f.owner);return digest(rows);};
     // DATA-only reviewed version hint; this budget lookup grants no original host authority.
@@ -1222,6 +1242,7 @@ if(require.main===module){
   else if(kind==='--manifest-spool-only')assertManifestSpoolBounds().then(()=>main({manifestOnly:true})).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
   else if(kind==='--owner-locator-phases-only')assertOwnerLocatorHookPhases().catch(e=>{const d=fixtureOSDiagnostic(e),s=fixtureTestSourceError(e);console.error(JSON.stringify({code:typeof e.code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(e.code)?e.code:'owner-locator-fixture-failed',...(d?{os_diagnostic:d}:{}),...(s?{test_source_error:s}:{})}));process.exitCode=1;});
   else if(kind==='--channel-acl-failure-only')assertAgentMaterializationData().then(()=>assertChannelACLAndPrimaryFailure()).catch(e=>{const osDiagnostic=fixtureOSDiagnostic(e);console.error(JSON.stringify({code:typeof e.code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(e.code)?e.code:'channel-acl-fixture-failed',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{})}));process.exitCode=1;});
+  else if(kind==='--owner-unsealed-failure-fixture')main({osFailureOnly:true,unsealedFailure:true}).catch(e=>{console.error(e.code||'canonical-owner-unsealed-fixture-failed');process.exitCode=1;});
   else if(kind==='--owner-os-failure-fixture')main({osFailureOnly:true}).catch(e=>{console.error(e.code||'canonical-owner-failure-fixture-failed');process.exitCode=1;});
   else if(kind==='--agent-materialization-data-only')assertAgentMaterializationData().catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
   else if(kind==='--prepare-budget-only')assertPrepareBudgetRegressions();

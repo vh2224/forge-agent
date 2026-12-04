@@ -736,6 +736,30 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
       return true;
     },
   });
+  // A failure before any sealed Agent invocation: the profile fence proves no
+  // native writer was or can be launched, no custody or publication exists and
+  // no receipt was written. Only then is the window released by this same
+  // process; any other failure keeps the retained window and live settlement.
+  function receiptPresent() {
+    const base = path.basename(r.resultFile) + '.receipt.json';
+    return fs.readdirSync(path.dirname(r.resultFile)).some(name => name === base || name.startsWith(base + '.'));
+  }
+  function releaseUnsealed(error) {
+    if (joinedCustody || publicationAttemptWitness || publicationWitness || settled || coordinationClosed || leaseClosed) return null;
+    try { if (receiptPresent()) return null; syncProfile('fenceUnsealed', profileHandle); } catch { return null; }
+    const reason = /^[A-Za-z0-9_.-]{1,160}$/.test(error?.code || '') ? error.code : 'native-owner-failed';
+    try {
+      fileLocks.releaseAll();
+      windows.close(ownerWindow, challenge => {
+        if (receiptPresent()) fail('native-owner-receipt-changed');
+        return { challenge_sha256: roots.digest(challenge), joined: true, possible_writers: 0,
+          reference: 'native-unsealed-refusal:' + reason + ':profile-fenced:receipt-absent:same-process' };
+      });coordinationClosed = true;
+    } catch { return null; }
+    let closedLease = null;try { closedLease = leaseWindow.close(); } catch {}
+    leaseClosed = true;scopes.delete(scope);
+    return { status: closedLease?.ok ? 'closed' : 'closed-lease-unsettled', reason_code: reason, possible_native_writers: 0, provider_called: false };
+  }
   scopes.add(scope);
   let value, failure;
   try { value = await enter(() => { ownerBefore = execution.protectedSnapshot(owner);return action(scope); }); }
@@ -749,6 +773,8 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
     await scope.retrySettlement();
   } catch (error) {
     if (!failure) failure = error;
+    const released = releaseUnsealed(failure);
+    if (released) { failure.owner_window = released;failure.provider_called = false;throw failure; }
     failure.owner_window = { status: coordinationClosed ? 'closed-lease-unsettled' : 'held',
       reason_code: error.code || 'protected-owner-writer-unproven', possible_native_writers: joinedCustody ? 'observed-joined' : 'unknown' };
   }

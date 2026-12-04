@@ -569,6 +569,12 @@ async function ownerMain(inputFile,observationFile) {
     // Preflight errors use the same bounded IPC refusal, even before a channel exists.
     if(row)signalCompletion(row,error);
     tellParent({kind:'refused',error:original,...(row?{directory:row.directory}:{})});
+    // The activity released its window only for an unsealed, fenced, receipt-free
+    // failure. Nothing is left to observe: stop serving so this owner can exit.
+    const released=error?.owner_window;
+    if(row&&!row.sealed&&released?.possible_native_writers===0&&/^closed/.test(released.status||'')&&row.server&&!row.serverClosing){
+      row.serverClosing=true;row.server.close(closeError=>{if(closeError)row.closeError=safeError(closeError);});
+    }
     // Retain uncertain process/window state; never delete a channel or mint a new BEGIN.
   }
   if(row?.ready)signalCompletion(row); // Original owner remains warm until a genuine ready receipt.
@@ -987,6 +993,8 @@ function agentInputOutputLimit(reply){
 
 function liveHookOutput(phase,allowed){return phase==='pre'?{hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:allowed?'allow':'deny',permissionDecisionReason:allowed?'Native files profile admitted':'Native files profile refused'}}:{};}
 function retainLiveObservation(row,phase,raw,authentication,agentInput){
+ // No sealed invocation: nothing exists for this observation to bind to.
+ if(!row.sealed)fail('native-host-live-unsealed-window');
  const retained=retainMessage(row,'live-observation','original-hook',crypto.randomUUID(),raw,{phase,sequence:authentication.sequence,foreground_proven:authentication.foreground==='1',...(agentInput?{agent_input:{kind:agentInput.kind,nonce:agentInput.nonce,pointer_sha256:agentInput.pointer_sha256,tool_use_id:agentInput.tool_use_id,raw_arguments_sha256:agentInput.raw_arguments_sha256,effective_arguments_sha256:agentInput.effective_arguments_sha256}}:{})});
  const handle=own({});observations.set(handle,{owner:row,context:row.context,file:retained.file,sha256:retained.sha256,value:{dispatch_id:row.dispatch,invocation_sha256:row.sealed.invocation_sha256,host_session:row.enrollment.observation.host_session,event_type:phase,provenance:'observed-host',live_authenticated:true,foreground_proven:authentication.foreground==='1',...(agentInput?{agent_input:structuredClone(agentInput)}:{})}});
  const decision=api('native-host-profile').admitLiveObservation(row.profile,handle);acquireLiveWriteFileLock(row,phase,parse(raw,LIMIT.body));if(agentInput)row.agentWire.tool_use_id=agentInput.tool_use_id;
