@@ -320,4 +320,9 @@ try{
 }
 
 }
-if(require.main===module){const args=process.argv.slice(2);assert(args.length===0||args.length===1&&['--auto-plan-gate-only','--synchronous-prelude-only'].includes(args[0]),'unknown request test selector');assertSuccessorBeginKeyGrammar();assertSynchronousReadPrelude();assertOwnerCheckEligibilityFallbacks();if(args[0]!=='--synchronous-prelude-only')main({autoOnly:args.length===1});}
+// SVN roots render shared (no branch); only git and svn are accepted.
+function assertSvnRenderIsolation(){const api=require('./forge-native-host-request'),dir=fs.realpathSync.native(os.tmpdir());
+ assert.deepEqual(api.currentRenderIsolation({primary_root_id:'p',code_roots:[{id:'p',vcs:'svn',path:dir}]}),{mode:'shared',primary_root_id:'p',code_dir:dir,branch:null});
+ for(const contract of [{primary_root_id:'p',code_roots:[{id:'p',vcs:'hg',path:dir}]},{primary_root_id:'x',code_roots:[{id:'p',vcs:'svn',path:dir}]}])
+  assert.throws(()=>api.currentRenderIsolation(contract),/native-host-render-isolation-unsupported/);}
+if(require.main===module){const args=process.argv.slice(2);assertSvnRenderIsolation();assert(args.length===0||args.length===1&&['--auto-plan-gate-only','--synchronous-prelude-only'].includes(args[0]),'unknown request test selector');assertSuccessorBeginKeyGrammar();assertSynchronousReadPrelude();assertOwnerCheckEligibilityFallbacks();if(args[0]!=='--synchronous-prelude-only')main({autoOnly:args.length===1});}

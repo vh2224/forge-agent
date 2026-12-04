@@ -1240,3 +1240,9 @@ A real working copy passed the explicit byte limit and exceeded the fixed 60-sec
 Accept a bounded `timeoutMs` in the Sidecar recovery snapshot limits and carry it through inspection and fenced remeasurement. The default whole-root and individual command budgets still apply when the corresponding deadline is not overridden. Require complete root coverage and the original writer and origin checks before either recovery or administrative retirement.
 
 The owner fixtures compare different time budgets and preserve original metadata when bound evidence changes. The VCS fixture exercises the distinction between the ordinary and extended deadlines with an injected clock and real SVN commands.
+
+## 2026-12-04 — Render SVN primary roots as shared in the native host bridge
+
+The Claude native host bridge refused every task whose primary code root was SVN (`native-host-render-isolation-unsupported`), because it always rendered worktree isolation with the observed git branch. SVN has no branch or worktree isolation, and forge-isolation already runs SVN roots shared. The only remaining route for those projects was the CLI sidecar, which requires a separately registered account.
+
+For an SVN primary root, render `shared` isolation with CODE_DIR equal to the primary checkout and no branch. This matches the sidecar prompt for the same unit. Git roots keep worktree isolation with the observed branch. Other VCS values and a missing primary root still refuse. The snapshot, delivery and read-only guard paths already handle SVN.
