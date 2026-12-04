@@ -45,18 +45,47 @@ function capturePolicy(root, snapshot) {
         || first.stat.mtimeMs !== last.stat.mtimeMs || first.stat.ctimeMs !== last.stat.ctimeMs) fail();
   } catch { fail(); }
 }
+function physicallyAbsent(root, relative) {
+  if (typeof relative !== 'string' || relative.length > 1024 || /[\\\x00-\x1f:]/.test(relative)) return false;
+  const parts = relative.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) return false;
+  let at = root;
+  for (const part of parts) {
+    at = path.join(at, part);
+    try {
+      const entry = fs.lstatSync(at);
+      if (!entry.isDirectory() || entry.isSymbolicLink()) return false;
+    } catch (error) { return error.code === 'ENOENT'; }
+  }
+  return false;
+}
+function measuredRemovals(root, snapshot) {
+  const nullPaths = snapshot.pre_dirty.filter(row => row.hash === null).map(row => row.path);
+  if (!nullPaths.length) return [];
+  const options = { maxBuffer: 4 * 1024 * 1024, timeout: 10000,
+    env: { GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1' } };
+  try {
+    const missing = git(root, ['ls-files', '--deleted', '-z'], options);
+    const staged = git(root, ['diff-index', '--cached', '--no-renames', '--diff-filter=D', '--name-only', '-z', snapshot.start_sha, '--'], options);
+    const candidates = new Set([...missing.split('\0'), ...staged.split('\0')].filter(Boolean));
+    if (candidates.size > 65536 || nullPaths.length > 65536) fail();
+    return [...new Set(nullPaths.filter(relative => candidates.has(relative) && physicallyAbsent(root, relative)))].sort();
+  } catch { fail(); }
+}
 function capture(root, snapshot) {
   if (snapshot.vcs !== 'git') return;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(snapshot.start_sha || '') || !Array.isArray(snapshot.pre_dirty)) fail();
   const ignored = ignoredInventory(root);
+  const removed = measuredRemovals(root, snapshot);
   capturePolicy(root, snapshot);
   // No history reader inventories today's ignores. The captured inventory is
   // bound to the same revision and exact dirty overlay as its source envelope.
   const final = require('./forge-surgical-reset').captureAttemptSnapshot(root);
   if (final.start_sha !== snapshot.start_sha || digest(final.pre_dirty) !== digest(snapshot.pre_dirty)
-      || digest(ignoredInventory(root)) !== digest(ignored)) fail();
+      || digest(ignoredInventory(root)) !== digest(ignored)
+      || digest(measuredRemovals(root, final)) !== digest(removed)) fail();
   const body = { schema_version: 1, revision: snapshot.start_sha,
-    workspace_sha256: digest(snapshot.pre_dirty), ignored };
+    workspace_sha256: digest(snapshot.pre_dirty), ignored, ...(removed.length ? { removed } : {}) };
   return { ...body, sha256: digest(body) };
 }
 function irrelevantRule(rule, pattern) {
