@@ -195,6 +195,46 @@ administrativa e a entrada nova não são delivery: só a entrega real da unidad
 nova permite seu fechamento normal.
 
 
+### Begin único invocado pelo owner encerrado
+
+Quando o owner encerrou depois de despachar um único begin de `execute-task`,
+a interrupção aceita a linhagem sem sucessores com o original observado como
+`invoked-unverified`, `receipt_path:null` e `saved_response:'none-observed'`.
+O host precisa verificar processo parado e raízes reconciliadas pelos callbacks
+`processProbe` e `reconcileRoots`. Perguntas ou decisões pendentes bloqueiam
+esse caminho até a resolução.
+
+O challenge de atestação inclui `reentry` com `unit`, `slice`, `begin_key` e
+`observation_reference`, além de `mode:'ordinary-begin-same-unit'` e
+`artifacts_accepted:false`. O callback vivo deve devolver `reentry_authorized:true`
+e uma `reentry_reference` com a autorização explícita do operador. A referência
+fica no manifesto e no resultado do terminal. A retomada de uma interrupção
+parcialmente registrada confere a mesma observação e autorização.
+
+O terminal é `expired-safe` (resultado `cancelled`, `reason_code:
+owner-stopped-unverified-begin`, `worker_result:'unverified'`,
+`provider_called:'unknown'`, `artifacts_accepted:false`). A seleção precisa
+retornar a mesma task no mesmo slice antes de registrar a interrupção e novamente
+antes do primeiro begin ordinário. Se o inventário atualizado fizer a seleção
+avançar, o controlador recusa em `owner-interruption-reentry-selection-mismatch`
+até a reconciliação. O novo begin recebe outra geração e exige nova entrega
+verificada para concluir a task.
+
+Enquanto a autorização aguarda o primeiro begin, a transferência ordinária
+para uma sessão diferente e a remoção do registro recusam em
+`owner-interruption-reentry-pending`. A limpeza por idade preserva esse
+registro e pode remover outros runs elegíveis.
+
+### Censo de leases na transferência
+
+A interrupção retira só a linhagem do próprio run. Outra lease mantém bloqueada
+a interrupção e a transferência final, inclusive se o registro da lease
+identificar exatamente um begin comprometido de outra milestone. Se ela já
+estiver presente na primeira checagem, a operação recusa antes da atestação e
+da publicação. Se aparecer depois de encerrar a linhagem, o novo owner só pode
+ser gravado depois que o censo voltar a confirmar a condição exigida. O
+`resumeOwner` ordinário mantém as mesmas condições preexistentes de censo.
+
 ### Begin único nunca invocado (#550)
 
 Quando o owner encerrou com **um só** begin aberto e o despacho dele nunca começou
@@ -203,9 +243,9 @@ ou resposta salva), a mesma operação aceita a linhagem sem sucessores
 (`lineage.successors: []`). Nesse caso o `inspectInterruption` vivo precisa
 observar o original como `not-invoked`, com `receipt_path:null` e
 `saved_response:'none-observed'`; `processProbe`, `reconcileRoots`, a atestação
-viva e as perguntas continuam exigidos exatamente como acima. Original
-`invoked-unverified` sem sucessor, status desconhecido ou resposta salva continuam
-recusados sem efeito.
+viva e as perguntas continuam exigidos exatamente como acima. Status desconhecido,
+receipt ou resposta salva continuam recusados sem efeito; original
+`invoked-unverified` sem sucessor segue a subseção seguinte.
 
 Como não houve worker, o terminal administrativo é `expired-safe` (resultado
 `cancelled`, `reason_code: owner-stopped-uninvoked-begin`, `provider_called:false`,
@@ -416,3 +456,23 @@ As APIs existentes `forge-runs.settleInterruptedOwner`, `forge-unit-controller.p
 O observador precisa devolver a identidade esperada do attempt que o host realmente observou independentemente (resultFile, owner/cwd/roots, unidade, workflow e dispatch); não pode inferi-la somente do receipt/arquivo retido. O contexto de supersession ainda precisa provar sua cadeia e o último nativo receiptless, processos parados e roots reconciliadas. Callback ausente não preenche request legado perdido; JSON approved/observer ou prova importada não é capacidade. O caminho com request externo exato permanece anterior e não consulta esse observador. Contexto receiptless positivamente não invocado também permanece anterior. Broker/linked membership não são recriados, e a integração administrativa não autoriza replay/publicação sem as capacidades vivas originais.
 
 Uso no embedding host: mantenha os callbacks/atestações reais existentes de `settleInterruptedOwner` e acrescente `observeOriginalAttempt` com a observação independente desse host; `inspectInterruption` fornece o receipt real junto das observações já exigidas. Não é necessário chamar `createArchivedRequestInspector` nem transportar sua chave WeakMap entre callbacks. O helper é uma API de host com função executável, não uma flag JSON/CLI que observa ferramentas por conta própria.
+
+### Resposta retida com alterações dos hooks do Claude (#591)
+
+Quando `execution-protected-metadata` deixa uma resposta retida, percorra os
+controles de reconciliação do owner e das raízes antes de reparar a verificação.
+Os sinais PostCompact podem integrar um delta aprovado quando as duas cópias
+têm os mesmos bytes do formato do hook, a sessão atual é observada pelo Claude
+e o run e o worker correspondem. O reparo revalida os sinais durante a operação.
+Esses sinais indicam compactação e podem ter sido atualizados depois da tentativa.
+
+Para um lock criado depois da baseline, confirme o alvo e a geração e reconcilie
+os escritores. O detentor pode usar a liberação canônica do `forge-filelock` com
+o token e a geração da própria aquisição. Confira se o registro v2 e seu mutex
+voltaram à ausência registrada na baseline e se os locks anteriores foram
+preservados. Sem essa custódia, conserve o lock e os registros para análise.
+O vencimento e a observação isolada de um PID não conferem essa custódia.
+
+Recalcule o delta depois da liberação e obtenha aprovação para o novo conjunto.
+Os controles de verificação então podem consumir a resposta retida vinculada à
+tentativa. O recibo e a resposta originais permanecem no histórico.

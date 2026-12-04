@@ -1932,8 +1932,8 @@ function testInterruptedSingleUninvokedBegin() {
       } finally { cleanup(f.cwd); }
     }
     const negatives = [
-      ['single invoked original keeps the #375 contract', f => { const old = f.options.inspectInterruption;
-        f.options.inspectInterruption = q => ({ ...old(q), invocation_status: 'invoked-unverified' }); }, 'owner-interruption-invocation-unknown'],
+      ['single invoked non-task is outside ordinary reentry scope', f => { const old = f.options.inspectInterruption;
+        f.options.inspectInterruption = q => ({ ...old(q), invocation_status: 'invoked-unverified' }); }, 'owner-interruption-reentry-scope-invalid'],
       ['single unknown invocation', f => { const old = f.options.inspectInterruption;
         f.options.inspectInterruption = q => ({ ...old(q), invocation_status: 'unknown' }); }, 'owner-interruption-invocation-unknown'],
       ['single with a saved response', f => { const old = f.options.inspectInterruption;
@@ -1951,6 +1951,352 @@ function testInterruptedSingleUninvokedBegin() {
         assert.deepStrictEqual(f.monitored(), before, label + ': no run/begin/lease/event/state effect');
         assert(!fs.existsSync(path.join(f.cwd, '.gsd/forge/owner-interruptions')), label + ': no administrative intent');
         assert(!fs.existsSync(path.join(f.cwd, '.gsd/forge/file-lock-recovery')), label + ': no lock archived');
+      } finally { cleanup(f.cwd); }
+    }
+  } finally { if (oldSession === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = oldSession; }
+}
+// Follow-up of #550: a lone begin that the stopped owner DID invoke (native Agent,
+// no receipt, no saved response). Nothing it wrote is accepted; the live host must
+// attest the same stopped-owner/quiescence facts AND an explicit reentry
+// authorization. The unit then takes an ordinary new begin; delivery stays required.
+function singleInvokedFixture() {
+  const cwd = temp(), runs = require('./forge-runs'), milestone = 'M-20260812160209-invoked-single', slice = 'S01';
+  const dir = path.join(cwd, '.gsd', 'milestones', milestone), sliceDir = path.join(dir, 'slices', slice);
+  fs.mkdirSync(sliceDir, { recursive: true });
+  const plan = path.join(sliceDir, `${slice}-PLAN.md`), pending = '# Slice\n- [ ] **T01: Interrupted**\n- [ ] **T02: Later**\n';
+  fs.writeFileSync(path.join(dir, `${milestone}-ROADMAP.md`), '# Roadmap\n- [ ] **S01: Work** `depends:[]`\n');
+  fs.writeFileSync(plan, pending);
+  state.write(cwd, { milestone, phase: 'idle', active_slice: slice, active_task: '\u2014' });
+  process.env.CODEX_THREAD_ID = 'fixture375-old';
+  runs.add(cwd, { id: milestone, kind: 'milestone', session_id: process.env.CODEX_THREAD_ID, host_runtime: 'codex',
+    owner_session_source: 'CODEX_THREAD_ID', pending_decisions: [] });
+  const next = require('./forge-orchestrate').run;
+  const old = next('next', { cwd, milestone, host_runtime: 'codex', owner_token: 'old-invoked-owner-token' }, { prefsReader });
+  assert.strictEqual(old.unit.key, 'execute-task/T01', JSON.stringify(old));
+  const begin = controller.lookupRecord(cwd, 'transaction', old.details.transaction.idempotency_key);
+  const digest = controller.recordChecksum, beginKey = begin.idempotency_key;
+  const recordFile = runs.runFile(cwd, milestone);
+  const seed = { milestone, expectedRecordSha256: digest(fs.readFileSync(recordFile, 'utf8')),
+    lineage: { begin_key: beginKey, begin_checksum: digest(begin), successors: [] } };
+  process.env.CODEX_THREAD_ID = 'fixture375-new';
+  const observation = 'disposable fixture: invoked without receipt, no actual provider call';
+  const options = { ...seed, prefsReader, hostRuntime: 'codex', expectedSession: process.env.CODEX_THREAD_ID,
+    inspectInterruption: ({ begin }) => ({ begin_key: begin.idempotency_key, begin_checksum: digest(begin),
+      invocation_status: 'invoked-unverified', receipt_path: null, saved_response: 'none-observed',
+      roots: [{ root_id: 'primary', path: cwd }], pending_questions: [], observation_reference: observation }),
+    processProbe: () => 'stopped', reconcileRoots: ({ root }) => ({ root_id: root.root_id, process_stopped: true, reconciled: true }),
+    attestOwnerInterruption: challenge => ({ challenge_sha256: digest(challenge), previous_owner_stopped: true, workspace_quiescent: true,
+      reference: 'disposable stopped-owner attestation', reentry_authorized: true,
+      reentry_reference: 'disposable fixture: operator explicitly authorized re-running the same unit' }),
+  };
+  const summary = path.join(sliceDir, 'tasks', 'T01', 'T01-SUMMARY.md');
+  const monitored = () => Object.fromEntries([recordFile, state.statePath(cwd, milestone), controller.eventsFile(cwd, milestone),
+    controller.transactionFile(cwd, beginKey), lease.leaseFile(cwd, begin.unit.key), lease.leaseFile(cwd, 'execute-task/T02'), plan, summary]
+    .map(file => [file, fs.existsSync(file) ? digest(fs.readFileSync(file, 'utf8')) : null]));
+  return { cwd, seed, options, runs, digest, monitored, beginKey, observation, plan, pending, summary,
+    next: (changes, overrides) => next('next', { cwd, milestone, host_runtime: 'codex', ...changes }, { prefsReader, ...overrides }),
+    settle: () => runs.settleInterruptedOwner(cwd, milestone, options) };
+}
+function otherMilestoneLeaseFixture(f) {
+  // A committed begin of ANOTHER milestone whose lease was never released.
+  const other = 'M-20260812160209-other-lineage';
+  fs.mkdirSync(path.join(f.cwd, '.gsd/milestones', other), { recursive: true });
+  state.write(f.cwd, { milestone: other, kind: 'milestone', phase: 'idle', active_slice: '—', active_task: '—', auto_mode: 'off', next_action: 'research' });
+  const began = controller.begin(f.cwd, { milestone: other, unit: 'research-milestone/' + other, host_runtime: 'codex',
+    owner_token: 'other-owner', idempotency_key: 'other-milestone-begin' }, { prefsReader });
+  assert.strictEqual(began.ok, true);
+  const now = Date.now(), physicalRoot = fs.realpathSync.native(f.cwd);
+  const run = f.runs.add(f.cwd, { id: other, kind: 'milestone', session_id: 'fixture-foreign-owner', host_runtime: 'codex',
+    owner_session_source: 'CODEX_THREAD_ID', cwd: physicalRoot, root: physicalRoot, worker: `fixture-worker:${process.pid}`,
+    worker_started: now, last_heartbeat: now });
+  assert.strictEqual(run.active, true);
+  assert.strictEqual(run.cwd, physicalRoot);
+  assert.strictEqual(run.last_heartbeat, now);
+  assert(run.worker && !run.write_claim, 'a fresh shared-root foreign worker may lack a claim');
+  return { other, file: lease.leaseFile(f.cwd, 'research-milestone/' + other), runFile: f.runs.runFile(f.cwd, other),
+    beginFile: controller.transactionFile(f.cwd, 'other-milestone-begin') };
+}
+function testInterruptedOwnerForeignLeaseCensus() {
+  const oldSession = process.env.CODEX_THREAD_ID;
+  const refuseLease = error => error.code === 'owner-resume-lease-present';
+  const foreignSnapshot = foreign => [foreign.file, foreign.runFile, foreign.beginFile].map(file => fs.readFileSync(file));
+  const fixtures = [singleInvokedFixture, singleUninvokedFixture, interruptionFixture];
+  try {
+    for (const makeFixture of fixtures) {
+      const f = makeFixture();
+      try {
+        const foreign = otherMilestoneLeaseFixture(f), before = f.monitored(), beforeForeign = foreignSnapshot(foreign);
+        f.options.attestOwnerInterruption = () => assert.fail('do not attest quiescence with a foreign lease present');
+        assert.throws(f.settle, refuseLease, makeFixture.name);
+        assert.deepStrictEqual(f.monitored(), before, 'target run, begins, leases and events are unchanged');
+        assert.deepStrictEqual(foreignSnapshot(foreign), beforeForeign, 'the foreign run, begin and lease are unchanged');
+        assert(!fs.existsSync(path.join(f.cwd, '.gsd/forge/owner-interruptions')), 'no administrative intent');
+      } finally { cleanup(f.cwd); }
+    }
+    const f = singleInvokedFixture();
+    try {
+      const foreign = otherMilestoneLeaseFixture(f), beforeForeign = foreignSnapshot(foreign);
+      const checkedOutLease = path.join(f.cwd, 'fixture-foreign-lease-outside-census.json');
+      fs.renameSync(foreign.file, checkedOutLease);
+      let reachedTransferBoundary = false;
+      f.options.failpoint = point => {
+        if (point === 'owner-interruption-before-owner-transfer') {
+          fs.renameSync(checkedOutLease, foreign.file);
+          reachedTransferBoundary = true;
+        }
+        return false;
+      };
+      assert.throws(f.settle, refuseLease, 'an attributable lease that appears late blocks transfer');
+      delete f.options.failpoint;
+      assert(reachedTransferBoundary, 'the final census is reached after settling the original lineage');
+      assert.strictEqual(f.runs.get(f.cwd, f.seed.milestone).session_id, 'fixture375-old');
+      assert.deepStrictEqual(foreignSnapshot(foreign), beforeForeign);
+      const before = f.monitored();
+      assert.throws(f.settle, refuseLease, 'a persisted interruption cannot bypass the census');
+      assert.deepStrictEqual(f.monitored(), before);
+      // Only the disposable fixture moves its file out of the census again.
+      fs.renameSync(foreign.file, checkedOutLease);
+      assert.strictEqual(f.settle().status, 'interrupted-and-transferred');
+      const started = f.next();
+      assert.strictEqual(started.outcome, 'completed');
+      assert.strictEqual(controller.pause(f.cwd, { milestone: f.seed.milestone, unit: started.unit, host_runtime: 'codex',
+        owner_token: 'forge-orchestrate', generation: started.details.transaction.generation }, { prefsReader }).ok, true);
+      fs.renameSync(checkedOutLease, foreign.file);
+      process.env.CODEX_THREAD_ID = 'fixture375-third';
+      const resumeBefore = f.monitored();
+      assert.throws(() => f.runs.resumeOwner(f.cwd, f.seed.milestone, { hostRuntime: 'codex',
+        expectedSession: process.env.CODEX_THREAD_ID, expectedRecordSha256: resumeBefore[f.runs.runFile(f.cwd, f.seed.milestone)],
+        confirmOwnerStopped: true, confirmWorkspaceQuiescent: true, prefsReader }), refuseLease, 'ordinary resume remains strict');
+      assert.deepStrictEqual(f.monitored(), resumeBefore);
+      assert.deepStrictEqual(foreignSnapshot(foreign), beforeForeign);
+    } finally { cleanup(f.cwd); }
+  } finally { if (oldSession === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = oldSession; }
+}
+function testInterruptedSingleInvokedBegin() {
+  const oldSession = process.env.CODEX_THREAD_ID;
+  try {
+    {
+      const f = singleInvokedFixture();
+      try {
+        const original = controller.lookupRecord(f.cwd, 'transaction', f.beginKey);
+        const originalBytes = fs.readFileSync(controller.transactionFile(f.cwd, f.beginKey));
+        let challengeSeen;
+        const attest = f.options.attestOwnerInterruption;
+        f.options.attestOwnerInterruption = challenge => { challengeSeen = challenge; return attest(challenge); };
+        const result = f.settle();
+        assert.strictEqual(result.status, 'interrupted-and-transferred');
+        assert.deepStrictEqual(challengeSeen.reentry, { unit: original.unit.key, begin_key: f.beginKey, slice: 'S01',
+          observation_reference: f.observation, mode: 'ordinary-begin-same-unit', artifacts_accepted: false }, 'the live callback sees what it authorizes');
+        assert(fs.readFileSync(controller.transactionFile(f.cwd, f.beginKey)).equals(originalBytes), 'original begin preserved');
+        assert.strictEqual(lease.observe(f.cwd, original.unit.key).lease, null, 'old generation lease released');
+        const tx = controller.lookupRecord(f.cwd, 'transaction', result.interruption.terminals[0].key);
+        assert.strictEqual(tx.action, 'expired-safe'); assert.strictEqual(tx.boundary.handoff_ready, true);
+        assert.strictEqual(tx.result.status, 'cancelled'); assert.strictEqual(tx.result.reason_code, 'owner-stopped-unverified-begin');
+        assert.strictEqual(tx.result.output.worker_result, 'unverified');
+        assert.strictEqual(tx.result.output.provider_called, 'unknown');
+        assert.strictEqual(tx.result.output.artifacts_accepted, false);
+        assert.strictEqual(tx.result.output.reentry_authorization_reference,
+          'disposable fixture: operator explicitly authorized re-running the same unit');
+        assert(!Object.hasOwn(tx, 'terminal_failure'), 'no linked entry is demanded');
+        const manifest = JSON.parse(fs.readFileSync(path.join(f.cwd, '.gsd/forge/owner-interruptions', result.interruption.operation_id + '.json'), 'utf8'));
+        assert.deepStrictEqual(manifest.safety[0].provenance_gaps, ['receiptless-legacy-native']);
+        assert.strictEqual(manifest.safety[0].invocation_status, 'invoked-unverified');
+        assert.strictEqual(controller.administrativelyReleasedBegin(f.cwd, f.beginKey, f.digest(original)), true);
+        assert.strictEqual(controller.incompleteUnits(f.cwd, f.seed.milestone).length, 0, 'the old begin is closed');
+        assert.strictEqual(controller.failureProjection(f.cwd, f.seed.milestone).length, 0);
+        const before = f.monitored();
+        assert.strictEqual(f.settle().status, 'already-settled'); assert.deepStrictEqual(f.monitored(), before);
+        // Tampering the durable authorization reference invalidates the witness.
+        const manifestFile = path.join(f.cwd, '.gsd/forge/owner-interruptions', result.interruption.operation_id + '.json');
+        const manifestBytes = fs.readFileSync(manifestFile);
+        const forged = JSON.parse(manifestBytes); forged.safety[0].reentry_authorization_reference = 'forged';
+        fs.writeFileSync(manifestFile, JSON.stringify(forged));
+        try { assert.throws(() => controller.verifyOwnerInterruption(f.cwd, result.interruption), error => ['owner-interruption-witness-invalid', 'record-conflict'].includes(error.code)); }
+        finally { fs.writeFileSync(manifestFile, manifestBytes); }
+        const manifestDir = path.dirname(manifestFile), moved = `${manifestDir}-fixture`;
+        fs.renameSync(manifestDir, moved);
+        try {
+          const baseline = f.monitored();
+          assert.strictEqual(f.next().reason_code, 'owner-interruption-witness-invalid');
+          assert.throws(() => controller.begin(f.cwd, { milestone: f.seed.milestone, unit: 'execute-task/T02', slice: 'S01',
+            host_runtime: 'codex', owner_token: 'codex-fixture375-new', idempotency_key: 'reentry-without-manifest' }, { prefsReader }),
+          { code: 'owner-interruption-witness-invalid' });
+          assert.deepStrictEqual(f.monitored(), baseline);
+        } finally { fs.renameSync(moved, manifestDir); }
+        const actorBaseline = f.monitored();
+        process.env.CODEX_THREAD_ID = 'fixture375-third';
+        try {
+          assert.strictEqual(f.next({ session: 'fixture375-third' }).reason_code, 'owner-interruption-actor-mismatch');
+        } finally { process.env.CODEX_THREAD_ID = 'fixture375-new'; }
+        assert.strictEqual(f.next({ session: 'fixture375-third' }).reason_code, 'owner-interruption-actor-mismatch');
+        assert.strictEqual(f.next({ owner_token: 'unbound-token', session: 'fictional-owner' }).reason_code, 'owner-interruption-actor-mismatch');
+        assert.strictEqual(f.next({ host_runtime: 'claude' }).reason_code, 'owner-interruption-actor-mismatch');
+        assert.deepStrictEqual(f.monitored(), actorBaseline, 'foreign session, asserted session and token have no effect');
+        fs.writeFileSync(f.plan, f.pending.replace('- [ ] **T01:', '- [x] **T01:'));
+        const dirty = f.monitored();
+        assert.strictEqual(f.next().reason_code, 'owner-interruption-reentry-selection-mismatch');
+        assert.throws(() => controller.begin(f.cwd, { milestone: f.seed.milestone, unit: 'execute-task/T02', slice: 'S01',
+          host_runtime: 'codex', owner_token: 'new-invoked-owner-token', idempotency_key: 'wrong-reentry' }, { prefsReader }),
+        { code: 'owner-interruption-reentry-selection-mismatch' });
+        assert.deepStrictEqual(f.monitored(), dirty, 'post-transfer drift cannot commit or lease a successor');
+        fs.writeFileSync(f.plan, f.pending);
+        const again = f.next();
+        assert.strictEqual(again.outcome, 'completed', JSON.stringify(again));
+        assert.strictEqual(again.unit.key, original.unit.key);
+        const begun = controller.lookupRecord(f.cwd, 'transaction', again.details.transaction.idempotency_key);
+        assert.notStrictEqual(begun.idempotency_key, original.idempotency_key);
+        assert.strictEqual(begun.linked_entry, undefined);
+        assert.notStrictEqual(begun.lease_generation, original.lease_generation);
+        assert.match(begun.event.interruption_reentry_sha256, /^[a-f0-9]{64}$/);
+        assert.strictEqual(begun.interruption_reentry.actor.host_runtime, 'codex');
+        assert.strictEqual(lease.readLease(lease.leaseFile(f.cwd, again.unit.key)).record.session, 'fixture375-new');
+        const forgedResult = require('./forge-orchestrate').run('complete', { cwd: f.cwd, milestone: f.seed.milestone,
+          host_runtime: 'codex', unit: again.unit, begin_key: begun.idempotency_key,
+          result: { status: 'done' } }, { prefsReader });
+        assert.strictEqual(forgedResult.reason_code, 'execution-delivery-required');
+        assert.strictEqual(lease.observe(f.cwd, again.unit.key).lease.generation, begun.lease_generation);
+      } finally { cleanup(f.cwd); }
+    }
+    {
+      // The default token can be reused by the correct actor only, even after a crash.
+      const f = singleInvokedFixture();
+      try {
+        assert.strictEqual(f.settle().status, 'interrupted-and-transferred');
+        assert.throws(() => f.next({}, { failpoint: name => name === 'after-intent' }), /failpoint/);
+        const [intent] = controller.pendingTransactions(f.cwd);
+        assert.strictEqual(intent.phase, 'intent');
+        const read = () => ({ ...f.monitored(), intent: f.digest(fs.readFileSync(controller.transactionFile(f.cwd, intent.idempotency_key), 'utf8')) });
+        const frozen = read();
+        process.env.CODEX_THREAD_ID = 'fixture375-third';
+        try {
+          assert.strictEqual(f.next().reason_code, 'owner-interruption-actor-mismatch');
+          assert.throws(() => controller.resume(f.cwd, { idempotency_key: intent.idempotency_key, owner_token: 'forge-orchestrate' }, { prefsReader }),
+            { code: 'owner-interruption-actor-mismatch' });
+          assert.deepStrictEqual(read(), frozen, 'the marked intent cannot be committed by a different observed session');
+        } finally { process.env.CODEX_THREAD_ID = 'fixture375-new'; }
+        assert.throws(() => controller.resume(f.cwd, { idempotency_key: intent.idempotency_key, owner_token: 'forge-orchestrate', session: 'fixture375-third' }, { prefsReader }),
+          { code: 'owner-interruption-actor-mismatch' });
+        assert.deepStrictEqual(read(), frozen);
+        assert.strictEqual(f.next().outcome, 'completed');
+        assert.strictEqual(controller.lookupRecord(f.cwd, 'transaction', intent.idempotency_key).phase, 'committed');
+      } finally { cleanup(f.cwd); }
+    }
+    {
+      // An ordinary owner transfer cannot inherit the original actor's explicit reentry.
+      const f = singleInvokedFixture();
+      try {
+        assert.strictEqual(f.settle().status, 'interrupted-and-transferred');
+        process.env.CODEX_THREAD_ID = 'fixture375-later';
+        const nextOwner = { hostRuntime: 'codex', expectedSession: process.env.CODEX_THREAD_ID };
+        const observed = f.runs.inspectOwnerResume(f.cwd, f.seed.milestone, nextOwner);
+        const before = f.monitored();
+        assert.throws(() => f.runs.resumeOwner(f.cwd, f.seed.milestone, { ...nextOwner, expectedRecordSha256: observed.record_sha256,
+          confirmOwnerStopped: true, confirmWorkspaceQuiescent: true }), { code: 'owner-interruption-reentry-pending' });
+        assert.strictEqual(f.next({ owner_token: 'codex-fixture375-later', session: 'fixture375-later' }).reason_code, 'owner-interruption-actor-mismatch');
+        assert.deepStrictEqual(f.monitored(), before, 'a later owner has no authority to discharge this obligation');
+        process.env.CODEX_THREAD_ID = 'fixture375-new';
+        const started = f.next();
+        assert.strictEqual(started.outcome, 'completed');
+        assert.strictEqual(controller.pause(f.cwd, { milestone: f.seed.milestone, unit: started.unit, host_runtime: 'codex',
+          owner_token: 'forge-orchestrate', generation: started.details.transaction.generation }, { prefsReader }).ok, true);
+        process.env.CODEX_THREAD_ID = 'fixture375-later';
+        const after = f.runs.inspectOwnerResume(f.cwd, f.seed.milestone, nextOwner);
+        assert.strictEqual(f.runs.resumeOwner(f.cwd, f.seed.milestone, { ...nextOwner, expectedRecordSha256: after.record_sha256,
+          confirmOwnerStopped: true, confirmWorkspaceQuiescent: true }).status, 'transferred', 'a consumed authorization no longer blocks transfer');
+      } finally { cleanup(f.cwd); }
+    }
+    {
+      const f = singleInvokedFixture();
+      try {
+        assert.strictEqual(f.settle().status, 'interrupted-and-transferred');
+        f.runs.update(f.cwd, f.seed.milestone, { last_heartbeat: 1 });
+        const unrelated = 'M002';
+        f.runs.add(f.cwd, { id: unrelated, kind: 'milestone', session_id: 'fixture-other' });
+        f.runs.update(f.cwd, unrelated, { active: false, last_heartbeat: 1 });
+        const before = f.monitored();
+        assert.throws(() => f.runs.remove(f.cwd, f.seed.milestone), { code: 'owner-interruption-reentry-pending' });
+        assert.deepStrictEqual(f.runs.cleanupStale(f.cwd, 1000), [unrelated]);
+        assert.deepStrictEqual(f.monitored(), before, 'cleanup keeps the witnessed owner and pending authorization');
+        const started = f.next();
+        assert.strictEqual(started.outcome, 'completed');
+        assert.strictEqual(controller.pause(f.cwd, { milestone: f.seed.milestone, unit: started.unit, host_runtime: 'codex',
+          owner_token: 'forge-orchestrate', generation: started.details.transaction.generation }, { prefsReader }).ok, true);
+        f.runs.remove(f.cwd, f.seed.milestone);
+        assert.strictEqual(f.runs.get(f.cwd, f.seed.milestone), null, 'the exact completed begin consumes the authorization');
+      } finally { cleanup(f.cwd); }
+    }
+    // Crash between every durable phase, then retry with the same live callbacks.
+    for (const point of ['owner-interruption-after-manifest','owner-interruption-after-intent','after-result-published',
+      'after-event-published','after-boundary-pending','after-state-published','after-lease-release-pending',
+      'after-lease-released','after-boundary-ready','after-committed','owner-interruption-before-owner-transfer']) {
+      const f = singleInvokedFixture();
+      try {
+        f.options.failpoint = actual => actual === point;
+        assert.throws(f.settle, /failpoint/, point);
+        delete f.options.failpoint;
+        assert.strictEqual(f.runs.get(f.cwd, f.seed.milestone).session_id, 'fixture375-old', point);
+        const result = f.settle();
+        assert.strictEqual(result.status, 'interrupted-and-transferred', point);
+        assert.strictEqual(controller.readEvents(controller.eventsFile(f.cwd, f.seed.milestone))
+          .filter(row => row.reason_code === 'owner-stopped-unverified-begin').length, 1, point + ': one terminal event');
+        assert.strictEqual(controller.incompleteUnits(f.cwd, f.seed.milestone).length, 0, point);
+      } finally { cleanup(f.cwd); }
+    }
+    // A replayed phase whose live observation drifts refuses; it never skips the reentry check.
+    for (const [label, drift, code] of [
+      ['invocation flips to not-invoked', f => { const old = f.options.inspectInterruption;
+        f.options.inspectInterruption = q => ({ ...old(q), invocation_status: 'not-invoked' }); }, 'owner-interruption-evidence-changed'],
+      ['reentry reference changes', f => { const old = f.options.attestOwnerInterruption;
+        f.options.attestOwnerInterruption = c => ({ ...old(c), reentry_reference: 'another authorization' }); }, 'owner-interruption-reentry-authorization-required'],
+      ['invocation observation reference changes', f => { const old = f.options.inspectInterruption;
+        f.options.inspectInterruption = q => ({ ...old(q), observation_reference: 'different invocation observation' }); }, 'owner-interruption-evidence-changed'],
+      ['reentry withdrawn', f => { const old = f.options.attestOwnerInterruption;
+        f.options.attestOwnerInterruption = c => ({ ...old(c), reentry_authorized: false }); }, 'owner-interruption-reentry-authorization-required'],
+    ]) {
+      const f = singleInvokedFixture();
+      try {
+        f.options.failpoint = actual => actual === 'after-result-published';
+        assert.throws(f.settle, /failpoint/, label); delete f.options.failpoint;
+        drift(f);
+        assert.throws(f.settle, error => error.code === code, label);
+        assert.strictEqual(f.runs.get(f.cwd, f.seed.milestone).session_id, 'fixture375-old', label + ': no owner transfer');
+        assert(controller.pendingOwnerInterruptions(f.cwd).length > 0, label + ': interruption stays pending');
+      } finally { cleanup(f.cwd); }
+    }
+    const negatives = [
+      ['unreconciled checklist would advance to a different task', f => {
+        fs.writeFileSync(f.plan, f.pending.replace('- [ ] **T01:', '- [x] **T01:'));
+        fs.mkdirSync(path.dirname(f.summary), { recursive: true }); fs.writeFileSync(f.summary, '# Unverified output\n');
+      }, 'owner-interruption-reentry-selection-mismatch'],
+      ['unanswered functional question on the interrupted task', f => { const old = f.options.inspectInterruption;
+        f.options.inspectInterruption = q => ({ ...old(q), pending_questions: [{ id: 'real-question', question: 'Choose the behavior?' }] }); }, 'pending-questions'],
+      ['durable unanswered question omitted by the caller', f => { require('./forge-pending-questions').openQuestions({ cwd: f.cwd,
+        milestone: f.seed.milestone, unit: 'execute-task/T01', decision_set: 'interruption-decision',
+        questions: [{ id: 'durable-question', question: 'Choose an observable outcome?' }] }); }, 'pending-questions'],
+      ['reentry not authorized', f => { const old = f.options.attestOwnerInterruption;
+        f.options.attestOwnerInterruption = c => ({ ...old(c), reentry_authorized: false }); }, 'owner-interruption-reentry-authorization-required'],
+      ['reentry authorized without reference', f => { const old = f.options.attestOwnerInterruption;
+        f.options.attestOwnerInterruption = c => ({ ...old(c), reentry_reference: ' ' }); }, 'owner-interruption-reentry-authorization-required'],
+      ['invoked with a saved response', f => { const old = f.options.inspectInterruption;
+        f.options.inspectInterruption = q => ({ ...old(q), saved_response: 'present' }); }, 'saved-response-replay-required'],
+      ['invoked with a receipt', f => { const old = f.options.inspectInterruption;
+        f.options.inspectInterruption = q => ({ ...old(q), receipt_path: path.join(f.cwd, 'receipt.json') }); }, 'saved-response-replay-required'],
+      ['invoked with active process', f => { f.options.processProbe = () => 'unknown'; }, 'process-not-stopped'],
+      ['invoked with unreconciled root', f => { f.options.reconcileRoots = ({ root }) => ({ root_id: root.root_id, process_stopped: true, reconciled: false }); }, 'roots-unreconciled'],
+      ['unattributed foreign lease', f => { fs.mkdirSync(path.join(f.cwd, '.gsd/forge/leases'), { recursive: true });
+        fs.writeFileSync(path.join(f.cwd, '.gsd/forge/leases', 'f'.repeat(64) + '.json'), '{"unit":"x"}'); }, 'owner-resume-lease-present'],
+      ['lease of a same-milestone begin outside the roster', f => { controller.begin(f.cwd, { milestone: f.seed.milestone, unit: 'execute-task/T42',
+        host_runtime: 'codex', owner_token: 'same-milestone', idempotency_key: 'same-milestone-other-unit' }, { prefsReader }); }, 'owner-interruption-foreign-lineage'],
+      ['other milestone lease whose owner differs from its begin', f => { const foreign = otherMilestoneLeaseFixture(f);
+        const row = JSON.parse(fs.readFileSync(foreign.file, 'utf8')); row.owner_token = 'someone-else';
+        fs.writeFileSync(foreign.file, JSON.stringify(row)); }, 'owner-resume-lease-present'],
+    ];
+    for (const [label, change, code] of negatives) {
+      const f = singleInvokedFixture();
+      try { change(f); const before = f.monitored();
+        assert.throws(f.settle, error => error.code === code, label);
+        assert.deepStrictEqual(f.monitored(), before, label + ': no run/begin/lease/event/state effect');
+        assert(!fs.existsSync(path.join(f.cwd, '.gsd/forge/owner-interruptions')), label + ': no administrative intent');
       } finally { cleanup(f.cwd); }
     }
   } finally { if (oldSession === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = oldSession; }
@@ -2458,6 +2804,8 @@ function main() {
   test('interrupted owner review R1/R2/R3: successor questions, cleanup archive and prepublication capacity', testInterruptedOwnerReviewGuards);
   test('receiptless interrupted-owner lineage: actor separation, failure-only settlement, zero-effect negatives and eleven fresh-process crashes', testInterruptedOwnerLineage);
   test('issue 550: lone never-invoked begin of an ended owner closes expired-safe and the unit begins again normally', testInterruptedSingleUninvokedBegin);
+  test('lone invoked begin of an ended owner closes expired-safe only with a live reentry authorization', testInterruptedSingleInvokedBegin);
+  test('owner interruption and ordinary resume keep a strict foreign lease census', testInterruptedOwnerForeignLeaseCensus);
   console.log(`forge-unit-controller tests on ${process.platform}`);
   test('fresh enrolled milestone CLI matches API before OPTIONS and selection is read-only', testEnrolledCliSelectionParity);
   test('S02 review R60: scoped completed slice proof survives another milestone boundary', testScopedSliceProofSurvivesOtherMilestone);
@@ -2519,6 +2867,10 @@ if (process.argv[2] === '--discovery-reads-only') {
   }
 } else if (process.argv[2] === '--single-uninvoked-interruption-only') {
   testInterruptedSingleUninvokedBegin();
+} else if (process.argv[2] === '--single-invoked-interruption-only') {
+  testInterruptedSingleInvokedBegin();
+} else if (process.argv[2] === '--foreign-interruption-lease-census-only') {
+  testInterruptedOwnerForeignLeaseCensus();
 } else if (process.argv[2] === '--superseded-interruption-only') {
   testSupersededInterruptedOwner();
 } else if (process.argv[2] === '--selection-phases-only') {
