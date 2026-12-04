@@ -146,25 +146,25 @@ function assertLongDirectoryRefusesReparse(data){
  }finally{fs.rmSync(base,{recursive:true,force:true});}
 }
 function assertStdinPrepareChain(data){
- const P='claude-2.1.337-git-bash-stdin-two-shell-v1',body=data.STDIN_PREPARE_WRAPPERS[P];
+ const P='claude-2.1.337-git-bash-stdin-three-shell-v1',body=data.STDIN_PREPARE_WRAPPERS[P];
  assert.deepEqual(data.assertReviewedPrepareVersion('2.1.337'),{profile:P,admission:false});
  assert.deepEqual(Object.keys(data.STDIN_PREPARE_WRAPPERS),[P]);assert(!Object.hasOwn(data.REVIEWED_PREPARE_WRAPPERS,P),'the stdin profile has no three-shell wrapper');
  assert.equal(hash(Buffer.from(body)),'5a78c963f5f4f0f77b5f10ad8aa0555a84a2c2d35976ab146797b56d4e409fe9','observed 2.1.337 wrapper body is pinned');
  assert(body.includes('__claude_line')&&!/forge-native-host-bridge/.test(body),'the command is not part of the observed body');
  const quote=v=>'"'+v.replace(/"/g,'\\"')+'"',root='C:\\Program Files\\Git',inner=root+'\\usr\\bin\\bash.exe',outer=root+'\\bin\\bash.exe';
- const line=(exe,argv0,b=body,extra='')=>quote(argv0)+extra+' -c '+quote(b),shells=[{exe:inner,command_line:line(inner,root+'\\bin\\..\\usr\\bin\\bash.exe')},{exe:outer,command_line:line(outer,outer)}];
+ const line=(exe,argv0,b=body,extra='')=>quote(argv0)+extra+' -c '+quote(b),forked={exe:inner,command_line:line(inner,root+'\\bin\\..\\usr\\bin\\bash.exe')},shells=[forked,{...forked},{exe:outer,command_line:line(outer,outer)}];
  assert.deepEqual({...data.parseObservedStdinPrepareChain(shells,P)},{profile:P,command_channel:'stdin',wrapper_sha256:hash(Buffer.from(body)),snapshot_sha256:null,snapshot_bytes:null});
  const refuse=(label,value,profile=P)=>assert.throws(()=>data.parseObservedStdinPrepareChain(value,profile),e=>e.code==='native-host-prepare-shell-wrapper-unsupported',label);
  for(const profile of ['claude-2.1.334-git-bash-three-shell-v1','claude-2.1.333-git-bash-three-shell-v1','__proto__'])refuse('non-stdin profile '+profile,shells,profile);
- refuse('one shell',[shells[0]]);refuse('three shells',[shells[0],shells[1],shells[1]]);refuse('swapped order',[shells[1],shells[0]]);refuse('not an array',{0:shells[0],1:shells[1],length:2});
- refuse('appended writer',[{...shells[0],command_line:shells[0].command_line+' ; echo writer'},shells[1]]);
- refuse('edited inner body',[{...shells[0],command_line:line(inner,inner,body.replace('SECONDS=0','SECONDS=1'))},shells[1]]);
- refuse('edited outer body',[shells[0],{...shells[1],command_line:line(outer,outer,body.replace('exit 126','exit 0'))}]);
- refuse('command in body',[{...shells[0],command_line:line(inner,inner,body+'; node forge-native-host-bridge.js prepare')},shells[1]]);
- refuse('extra shell option',[{...shells[0],command_line:line(inner,inner,body,' --norc')},shells[1]]);
- refuse('foreign inner bash',[{...shells[0],exe:'C:\\Other\\usr\\bin\\bash.exe'},shells[1]]);refuse('argv0 mismatch',[{...shells[0],command_line:line(inner,outer)},shells[1]]);
- refuse('missing command line',[{exe:inner},shells[1]]);
- const measure=data.measureOriginalPrepare.toString();assert(measure.includes('stdinProfile?shells.length===2:[1,3].includes(shells.length)'),'the stdin profile admits only its two-shell chain');assert(measure.includes('proof.wrapper=parseObservedStdinPrepareChain(shells,reviewedPrepare.profile)'));
+ refuse('one shell',[shells[0]]);refuse('two shells',[shells[0],shells[2]]);refuse('four shells',[shells[0],shells[0],shells[0],shells[2]]);refuse('outer first',[shells[2],shells[0],shells[1]]);refuse('outer in the middle',[shells[0],shells[2],shells[2]]);refuse('not an array',{0:shells[0],1:shells[1],2:shells[2],length:3});
+ refuse('appended writer',[{...shells[0],command_line:shells[0].command_line+' ; echo writer'},shells[1],shells[2]]);
+ refuse('edited inner body',[{...shells[0],command_line:line(inner,inner,body.replace('SECONDS=0','SECONDS=1'))},shells[1],shells[2]]);refuse('edited middle body',[shells[0],{...shells[1],command_line:line(inner,inner,body.replace('SECONDS=0','SECONDS=1'))},shells[2]]);
+ refuse('edited outer body',[shells[0],shells[1],{...shells[2],command_line:line(outer,outer,body.replace('exit 126','exit 0'))}]);
+ refuse('command in body',[{...shells[0],command_line:line(inner,inner,body+'; node forge-native-host-bridge.js prepare')},shells[1],shells[2]]);
+ refuse('extra shell option',[{...shells[0],command_line:line(inner,inner,body,' --norc')},shells[1],shells[2]]);
+ refuse('foreign inner bash',[{...shells[0],exe:'C:\\Other\\usr\\bin\\bash.exe'},shells[1],shells[2]]);refuse('argv0 mismatch',[{...shells[0],command_line:line(inner,outer)},shells[1],shells[2]]);
+ refuse('missing command line',[{exe:inner},shells[1],shells[2]]);
+ const measure=data.measureOriginalPrepare.toString();assert(measure.includes('stdinProfile?shells.length===3:[1,3].includes(shells.length)'),'the stdin profile admits only its three-shell chain');assert(measure.includes('proof.wrapper=parseObservedStdinPrepareChain(shells,reviewedPrepare.profile)'));
 }
 function assertPrepareBudgetRegressions(data=readonlyBridgeData()){
  assert.deepEqual(data.assertReviewedPrepareVersion('2.1.322'),{profile:'claude-2.1.322-git-bash-three-shell-v1',admission:false});
@@ -175,7 +175,8 @@ function assertPrepareBudgetRegressions(data=readonlyBridgeData()){
  assert(data.measureOriginalPrepare.toString().includes('measureObservedPrepareFiles({...selected,profile:reviewedPrepare.profile},enrollment)'),'snapshot CODE is checked under the reviewed version profile');
  // Claude Code 2.1.337 Windows Git-Bash stdin wrapper. Observed 2026-12-04 on
  // claude.exe --version 2.1.337: claude.exe -> bin/bash.exe -> usr/bin/bash.exe
- // -> node, both shells running this exact body; the command arrives on stdin.
+ // -> usr/bin/bash.exe (MSYS fork) -> node, all three shells running this exact
+ // body; the command arrives on stdin.
  assertStdinPrepareChain(data);
  const request=require('./forge-native-host-request'),originalBuild=request.buildOwnerContext,priorVersion=process.env.FORGE_NATIVE_HOST_EXE_VERSION;let builds=0;
  try{
