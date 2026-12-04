@@ -1,14 +1,14 @@
 'use strict';
 // Genuine canonical owner family plus explicitly labeled private DATA call-count checks; DATA grants no LIVE capability.
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),crypto=require('node:crypto');
-function createOwnerFixture({root=null,legacy=false,workflow='M901',mode='step',securityScope=false}={}){
+function createOwnerFixture({root=null,legacy=false,workflow='M901',mode='step',securityScope=false,primaryVcs='git'}={}){
  if(root){root=fs.realpathSync.native(root);for(const key of ['HOME','USERPROFILE','CODEX_HOME','CLAUDE_CONFIG_DIR']){const rel=path.relative(root,path.resolve(process.env[key]||''));if(!rel||rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel))throw Error('fixture homes must be isolated before Forge imports');}}
  const controller=require('./forge-unit-controller'),runs=require('./forge-runs'),claims=require('./forge-write-claim'),lab=require('./forge-code-roots.test');
  const put=(file,text)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,typeof text==='string'?text:JSON.stringify(text));};
  let f;
- if(!root)f=lab.fixture();else{
+ if(!root)f=lab.fixture(primaryVcs);else{
  const dir=fs.realpathSync.native(fs.mkdtempSync(path.join(root,'owner-fixture-'))),mark=crypto.randomBytes(16).toString('hex');fs.writeFileSync(path.join(dir,'OWNED'),mark);
- const owner=path.join(dir,'owner');fs.mkdirSync(owner);const a=lab.checkout(path.join(dir,'alpha')),b=lab.checkout(path.join(dir,'beta'));
+ const owner=path.join(dir,'owner');fs.mkdirSync(owner);const a=lab.checkout(path.join(dir,'alpha'),primaryVcs),b=lab.checkout(path.join(dir,'beta'));
  const contract=require('./forge-code-roots').validateContract({schema_version:2,owner,primary_root_id:'alpha',code_roots:[{id:'alpha',path:a},{id:'beta',path:b}]});
  f={dir,owner,a,b,contract,cleanup(){assert.equal(path.dirname(fs.realpathSync.native(dir)),root);assert(!fs.lstatSync(dir).isSymbolicLink());assert.equal(fs.readFileSync(path.join(dir,'OWNED'),'utf8'),mark);fs.rmSync(dir,{recursive:true,force:true});}};
  }
@@ -187,7 +187,7 @@ function assertOwnerCheckEligibilityFallbacks(){
  function hashBytes(x){return crypto.createHash('sha256').update(x).digest('hex');}
 }
 
-function main({autoOnly=false}={}){
+function main({autoOnly=false,svnOnly=false}={}){
 const saved={...process.env},privateRoot=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-native463-request-'))),marker=crypto.randomBytes(16).toString('hex');
 fs.writeFileSync(path.join(privateRoot,'OWNED'),marker);
 for(const [key,rel]of Object.entries({HOME:'home',USERPROFILE:'home',CODEX_HOME:'home/codex',CLAUDE_CONFIG_DIR:'home/claude',FORGE_HOME:'forge'})){process.env[key]=path.join(privateRoot,rel);fs.mkdirSync(process.env[key],{recursive:true});}
@@ -209,6 +209,35 @@ const accounts=require('./forge-accounts'),oldLaunch=accounts.resolveLaunch;acco
 const request=require('./forge-native-host-request'),controller=require('./forge-unit-controller'),runs=require('./forge-runs'),claims=require('./forge-write-claim'),questions=require('./forge-pending-questions'),lab=require('./forge-code-roots.test');
 const fixture=options=>createOwnerFixture(options);
 function code(name,fn){assert.throws(fn,error=>typeof error.code==='string'&&error.code.includes(name));}
+function assertSvnRenderIsolation() {
+  const f = fixture({ root: privateRoot, primaryVcs: 'svn' });
+  try {
+    const primary = f.contract.code_roots[0], secondary = f.contract.code_roots[1];
+    assert.equal(primary.id, f.contract.primary_root_id);
+    assert.equal(primary.vcs, 'svn');
+    assert.equal(secondary.vcs, 'git');
+    runs.update(f.owner, f.milestone, { branch: 'forge/unrelated-registry-branch' });
+    const context = request.buildOwnerContext(f.input);
+    const facts = request.assertOwnerContext(context);
+    assert.deepEqual(facts.render_isolation, { mode: 'shared', primary_root_id: primary.id, code_dir: primary.path, branch: null });
+    assert.deepEqual(facts.execution_contract, f.contract);
+    assert.deepEqual(facts.writes.map(row => row.root_id), [primary.id, secondary.id]);
+    const prompt = require('./forge-prompt').renderPrompt({
+      cwd: facts.owner, codeDir: facts.render_isolation.code_dir, isolationMode: facts.render_isolation.mode,
+      branch: facts.render_isolation.branch, unitType: 'execute-task', milestoneId: facts.milestone_id,
+      sliceId: facts.slice_id, taskId: facts.task_id, autoCommit: false, unitEffort: facts.route.effort,
+    }).prompt;
+    assert(prompt.includes('WORKING_DIR: ' + f.owner));
+    assert(prompt.includes('--cwd "' + primary.path + '"'));
+    assert(!/^(?:ISOLATION|BRANCH):/m.test(prompt));
+    code('owned-channel-required', () => request.buildExecutionRequest(context, {}));
+    runs.update(f.owner, f.milestone, { session_id: 'other-fixture-owner' });
+    code('actor-required', () => request.assertOwnerContext(context));
+  } finally {
+    f.cleanup();
+  }
+  console.log('PASS SVN primary renders shared with its physical code dir and the genuine owner claim and lease');
+}
 function assertAutoPlanGateOwner(){const auto=fixture({mode:'auto'});try{
  const gateFile=auto.planFile.replace('-PLAN.md','-PLAN-GATE.md');fs.unlinkSync(gateFile);
  const context=request.buildOwnerContext(auto.input),facts=request.assertOwnerContext(context),adapters=request.ownerAdapters(context);
@@ -224,7 +253,10 @@ function assertAutoPlanGateOwner(){const auto=fixture({mode:'auto'});try{
  }finally{auto.cleanup();}}
 
 try{
+ if(svnOnly){assertSvnRenderIsolation();return;}
  if(autoOnly){assertAutoPlanGateOwner();console.log('forge-native-host-request auto owner context/closed adapter regressions passed; full-channel positive remains integration evidence');return;}
+ if(require('./forge-svn-lab').hasSvnToolchain()) assertSvnRenderIsolation();
+ else console.log('SKIP SVN primary render: svn and svnadmin are required');
  const f=fixture();try{
   const context=request.buildOwnerContext(f.input),one=request.assertOwnerContext(context),two=request.assertOwnerContext(context);
   assert.deepEqual(two,one,'complete real canonical owner and route remain stable');
@@ -320,9 +352,12 @@ try{
 }
 
 }
-// SVN roots render shared (no branch); only git and svn are accepted.
-function assertSvnRenderIsolation(){const api=require('./forge-native-host-request'),dir=fs.realpathSync.native(os.tmpdir());
- assert.deepEqual(api.currentRenderIsolation({primary_root_id:'p',code_roots:[{id:'p',vcs:'svn',path:dir}]}),{mode:'shared',primary_root_id:'p',code_dir:dir,branch:null});
- for(const contract of [{primary_root_id:'p',code_roots:[{id:'p',vcs:'hg',path:dir}]},{primary_root_id:'x',code_roots:[{id:'p',vcs:'svn',path:dir}]}])
-  assert.throws(()=>api.currentRenderIsolation(contract),/native-host-render-isolation-unsupported/);}
-if(require.main===module){const args=process.argv.slice(2);assertSvnRenderIsolation();assert(args.length===0||args.length===1&&['--auto-plan-gate-only','--synchronous-prelude-only'].includes(args[0]),'unknown request test selector');assertSuccessorBeginKeyGrammar();assertSynchronousReadPrelude();assertOwnerCheckEligibilityFallbacks();if(args[0]!=='--synchronous-prelude-only')main({autoOnly:args.length===1});}
+if(require.main===module){
+ const [selector,...extra]=process.argv.slice(2);
+ assert(!extra.length&&[undefined,'--auto-plan-gate-only','--synchronous-prelude-only','--svn-render-only'].includes(selector),'unknown request test selector');
+ if(selector==='--svn-render-only')main({svnOnly:true});
+ else{
+  assertSuccessorBeginKeyGrammar();assertSynchronousReadPrelude();assertOwnerCheckEligibilityFallbacks();
+  if(selector!=='--synchronous-prelude-only')main({autoOnly:selector==='--auto-plan-gate-only'});
+ }
+}

@@ -333,4 +333,4 @@ function validateExecutionRequest(handle,nativeInvocation){const r=assertExecuti
 if(!nativeInvocation||nativeInvocation.ok!==true)fail('native-host-preflight-required');
 const validate=()=>require('./forge-unit-sidecar').validateRecoveryRequest(r,{nativeInvocation}),adapter=executionPlanGateAdapter(requests.get(handle).context);
 const check=adapter?require('./forge-task-execution').withAutoPlanGateAdapterSync(adapter,r,validate):validate();if(check.supported!==true)fail('native-host-request-preflight-refused');return r;}
-module.exports={currentRenderIsolation,runSynchronousReadPrelude,synchronousReadPreludeActive,normalizeOwnerInput,scanSecurityPlan,buildOwnerContext,assertOwnerContext,describeOwnerContext,ownerAdapters,buildExecutionRequest,assertExecutionRequest,readExecutionRequest,validateExecutionRequest};
+module.exports={runSynchronousReadPrelude,synchronousReadPreludeActive,normalizeOwnerInput,scanSecurityPlan,buildOwnerContext,assertOwnerContext,describeOwnerContext,ownerAdapters,buildExecutionRequest,assertExecutionRequest,readExecutionRequest,validateExecutionRequest};
