@@ -209,6 +209,13 @@ function validateCurrentSources(options, envelope, fullScope) {
   if (!sameRoot(envelope.code_dir, codeRoot)) fail('delivery-code-root-mismatch');
   for (const relative of scope) {
     const source = deliverySource(options, codeRoot, relative, sourceLimit, false, true);
+    // A declared write the task removed is captured as a workspace row with hash null.
+    // It stays proven only while the file is still absent; any other mismatch is drift.
+    const removed = envelope.workspace.filter(r => r.path === relative);
+    if (removed.length === 1 && removed[0].hash === null) {
+      if (source.status !== 'absent') fail('delivery-current-source-changed');
+      continue;
+    }
     if (source.status !== 'valid') fail('delivery-current-source-changed');
     const expected = capturedSourceHash(options, envelope, relative, codeRoot);
     const key = codeRoot + '\0' + relative;

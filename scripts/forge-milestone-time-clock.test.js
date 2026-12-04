@@ -1001,6 +1001,18 @@ try {
       const bounded = cacheApi.createEndpointDeliveryCaches(), counters = { ...bounded.current.endpointBudget }; write(cwd, file, Buffer.alloc(8 * MB + 1, 122));
       assert.throws(() => cacheApi.validateCurrentSources({ ...options, deliveryCache: bounded.current }, envelope, [file]), error => error.code === 'clock-source-limit'); assert.equal(bounded.current.files.size, 0); assert.equal(bounded.current.bytes, 0); assert.deepEqual(bounded.current.endpointBudget, counters, 'oversize source is refused before admission');
     });
+    test('current-source-accepts-a-declared-write-captured-as-removed-only-while-absent', () => {
+      const cwd = fs.realpathSync.native(root()), git = args => require('./forge-git-process').git(cwd, args), file = 'src/removed.d.ts';
+      git(['init', '--quiet']); write(cwd, file, 'declare module "x";' + String.fromCharCode(10)); write(cwd, 'src/kept.ts', 'export {};' + String.fromCharCode(10)); git(['add', '.']); git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'removal-fixture']);
+      const revision = git(['rev-parse', 'HEAD']).trim(), fresh = () => ({ files: new Map(), hashes: new Map(), blobs: new Map(), bytes: 0 });
+      const options = () => ({ cwd, codeDir: cwd, deliveryCache: fresh(), proofMode: 'current-source-strict' });
+      const removed = { code_dir: cwd, revision, workspace: [{ path: file, hash: null }] };
+      fs.unlinkSync(path.join(cwd, file));
+      cacheApi.validateCurrentSources(options(), removed, [file, 'src/kept.ts']);
+      assert.throws(() => cacheApi.validateCurrentSources(options(), { code_dir: cwd, revision, workspace: [] }, [file]), error => error.code === 'delivery-current-source-changed', 'a removal the capture did not record is drift');
+      write(cwd, file, 'declare module "y";' + String.fromCharCode(10));
+      assert.throws(() => cacheApi.validateCurrentSources(options(), removed, [file]), error => error.code === 'delivery-current-source-changed', 'a captured removal that reappears is drift');
+    });
     test('endpoint-caller-cannot-inject-cache-or-budget-overrides', () => {
       const f = setup(), options = { cwd: f.cwd, milestone: M, now: BASE + 12 }, expected = clock.readEndpointProof(options), hostile = { ...options };
       for (const name of ['deliveryCache', 'endpointBudget', 'historyCache', 'currentCache', 'maxBytes']) Object.defineProperty(hostile, name, { get() { throw new Error('caller override must never be read'); } });
