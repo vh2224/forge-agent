@@ -91,9 +91,9 @@ const INVENTORY = [
   { key: 'thinking.sonnet_phases', type: 'string', default: 'disabled', source: 'forge-agent-prefs.md § Thinking Settings (sonnet does not support extended thinking)' },
   // — ids —
   { key: 'ids.format', type: 'string', default: 'timestamp', source: 'scripts/forge-ids.js readIdFormat (value === sequential ? sequential : timestamp)' },
-  // — svn_snapshot (defaults = historical strict snapshot) —
-  { key: 'svn_snapshot.ignored_content', type: 'string', default: 'hash', source: 'scripts/forge-surgical-reset.js svnSnapshotPreference (absent → content hash)' },
-  { key: 'svn_snapshot.timeout_ms', type: 'integer', default: 60000, source: 'scripts/forge-surgical-reset.js svnSnapshotPreference (absent → SVN_STRICT_TIMEOUT_MS)' },
+  { key: 'svn_snapshot.timeout_ms', type: 'integer', default: 60000, source: 'scripts/forge-vcs.js SVN_STRICT_TIMEOUT_MS' },
+  { key: 'svn_snapshot.max_file_bytes', type: 'integer', default: 536870912, source: 'scripts/forge-vcs.js SVN_STRICT_POLICY.maxFileBytes' },
+  { key: 'svn_snapshot.max_total_bytes', type: 'integer', default: 8589934592, source: 'scripts/forge-vcs.js SVN_STRICT_POLICY.maxTotalBytes' },
   // — forge_isolation —
   { key: 'forge_isolation.mode', type: 'string', default: 'shared', source: 'scripts/forge-isolation.js:40 readIsolationPrefs (let mode = shared)' },
   { key: 'forge_isolation.branch_pattern', type: 'string', default: 'forge/{M###}', source: 'scripts/forge-isolation.js:41 (let branchPattern)' },

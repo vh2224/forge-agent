@@ -550,8 +550,8 @@ const SVN_SNAPSHOT_VERSION = 2;
 const SVN_REVIEW_PROFILE = 'native-review-source-containers-v1';
 const SVN_REVIEW_LIMITATION = 'Only the retained source containers, structural ancestors and physical .gsd were observed. Writes outside this scope are not observed; native tools have no per-call OS write sandbox. Claims authorize only their exact files.';
 const SVN_STRICT_TIMEOUT_MS = 60_000;
-// Ceiling for an explicitly configured whole-tree strict budget (svn_snapshot.timeout_ms).
 const SVN_STRICT_MAX_TIMEOUT_MS = 600_000;
+const SVN_SNAPSHOT_PREFERENCE_MAX_BYTES = 64 * 1024 ** 3;
 const SVN_COORDINATION_MAX_TIMEOUT_MS = 3_600_000;
 const SVN_STRICT_POLICY = Object.freeze({ maxEntries: 500000, maxDepth: 128,
   maxFileBytes: 512 * 1024 * 1024, maxTotalBytes: 8 * 1024 * 1024 * 1024 });
@@ -831,12 +831,6 @@ function svnStrictSnapshot(cwd, opts = {}) {
     const root = fs.realpathSync.native(cwd), policy = { ...SVN_STRICT_POLICY, ...(opts.strictLimits || {}) };
     if (Object.keys(policy).sort().join(',') !== Object.keys(SVN_STRICT_POLICY).sort().join(',')) throw new Error('svn-snapshot-policy-invalid');
     for (const value of Object.values(policy)) if (!Number.isSafeInteger(value) || value < 1) throw new Error('svn-snapshot-policy-invalid');
-    // Opt-in (project preference svn_snapshot.ignored_content): files SVN reports
-    // as ignored, directly or through an ignored ancestor, are fingerprinted by
-    // size/mtime/inode instead of content. Everything else keeps content hashes.
-    const ignoredContent = opts.ignoredContent === undefined ? 'hash' : opts.ignoredContent;
-    if (!['hash', 'metadata'].includes(ignoredContent)) throw new Error('svn-snapshot-policy-invalid');
-    if (ignoredContent === 'metadata' && opts.reviewObservation) throw new Error('svn-snapshot-policy-invalid');
     // Report only the effective, validated numeric policy, including when the
     // inventory refuses before content or SVN commands are read.
     diagnostic.limits = { ...policy };
@@ -871,9 +865,7 @@ function svnStrictSnapshot(cwd, opts = {}) {
       } else {
         if (!stat.isFile()) throw new Error('svn-snapshot-kind-unsupported');
         diagnostic.inventory_bytes += stat.size;
-        // In metadata mode byte limits apply only to the content actually hashed
-        // below; the inventory still bounds entries and depth.
-        if (ignoredContent === 'hash' && (stat.size > policy.maxFileBytes || diagnostic.inventory_bytes > policy.maxTotalBytes)) throw new Error('svn-snapshot-limit');
+        if (stat.size > policy.maxFileBytes || diagnostic.inventory_bytes > policy.maxTotalBytes) throw new Error('svn-snapshot-limit');
       }
     }
     if (observation) for (const scope of observation.roots) inventory(scope.path, 0);
@@ -951,12 +943,6 @@ function svnStrictSnapshot(cwd, opts = {}) {
       }
       return { item: basePaths.has(relative) ? 'normal' : missing ? 'none' : 'unversioned', props: 'none' };
     }
-    function ignoredBySvn(relative) {
-      for (let current = relative; current && current !== '.'; current = path.posix.dirname(current)) {
-        if (statusMap.get(current)?.item === 'ignored') return true;
-      }
-      return false;
-    }
     function visit(relative, depth) {
       checkBudget('content');
       if (depth > policy.maxDepth || entries.length >= policy.maxEntries) throw new Error('svn-snapshot-limit');
@@ -1004,15 +990,6 @@ function svnStrictSnapshot(cwd, opts = {}) {
         }
       } else {
         if (!stat.isFile()) throw new Error('svn-snapshot-kind-unsupported');
-        if (ignoredContent === 'metadata' && ignoredBySvn(key)) {
-          const exact = fs.lstatSync(absolute, { bigint: true });
-          if (!exact.isFile()) throw new Error('svn-snapshot-unstable');
-          state.hash = evidenceHash(JSON.stringify(['svn-ignored-metadata-v1', String(exact.size), String(exact.mtimeNs),
-            String(exact.ino), String(exact.dev)]));
-          state.content = 'metadata';
-          entries.push(state);
-          return;
-        }
         if (stat.size > policy.maxFileBytes || bytes + stat.size > policy.maxTotalBytes) throw new Error('svn-snapshot-limit');
         const digest = crypto.createHash('sha256');
         const fd = fs.openSync(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
@@ -1052,9 +1029,9 @@ function svnStrictSnapshot(cwd, opts = {}) {
     checkBudget('finalize');
     const coverage = { version: SVN_SNAPSHOT_VERSION, complete: true, scope: observation ? SVN_REVIEW_PROFILE : 'all-local-descendants', code_dir: root,
       ...(observation ? { observation } : {}),
+      ...(!coordination && budgetMs > SVN_STRICT_TIMEOUT_MS ? { strict_timeout_ms: budgetMs } : {}),
       links: 'opaque-no-follow',
-      ignored: true, ...(ignoredContent === 'metadata' ? { ignored_content: 'metadata' } : {}),
-      properties: true, administrative_exclusion: '.svn', policy, count: entries.length, bytes,
+      ignored: true, properties: true, administrative_exclusion: '.svn', policy, count: entries.length, bytes,
       fingerprint: evidenceHash(JSON.stringify(entries)) };
     return { vcs: 'svn', ok: true, entries, coverage, baseline: before };
   } catch (error) { return { vcs: 'svn', ok: false, entries: [], error: error.message,
@@ -1067,7 +1044,10 @@ function validateSvnStrictSnapshot(snapshot) {
       || coverage.links !== 'opaque-no-follow'
       || coverage.complete !== true || !['all-local-descendants', SVN_REVIEW_PROFILE].includes(coverage.scope) || coverage.ignored !== true
       || coverage.properties !== true || coverage.administrative_exclusion !== '.svn'
-      || (coverage.ignored_content !== undefined && (coverage.ignored_content !== 'metadata' || coverage.scope !== 'all-local-descendants'))
+      || coverage.ignored_content !== undefined
+      || (coverage.strict_timeout_ms !== undefined && (coverage.scope !== 'all-local-descendants'
+        || !Number.isSafeInteger(coverage.strict_timeout_ms)
+        || coverage.strict_timeout_ms <= SVN_STRICT_TIMEOUT_MS || coverage.strict_timeout_ms > SVN_STRICT_MAX_TIMEOUT_MS))
       || !Array.isArray(snapshot.entries) || coverage.count !== snapshot.entries.length
       || !validateSvnMaterialBaseline(snapshot.baseline) || coverage.code_dir !== snapshot.baseline.code_dir) return false;
   if (!coverage.policy || Object.keys(coverage.policy).sort().join(',') !== Object.keys(SVN_STRICT_POLICY).sort().join(',')
@@ -1079,26 +1059,14 @@ function validateSvnStrictSnapshot(snapshot) {
       || JSON.stringify(coverage.observation) !== JSON.stringify(snapshot.baseline.observation))) return false;
   for (const entry of snapshot.entries) {
     if (!entry || typeof entry.path !== 'string' || !['dir', 'file', 'missing', 'link'].includes(entry.kind)
+        || entry.content !== undefined
         || (['file', 'link'].includes(entry.kind) ? !/^[a-f0-9]{64}$/.test(entry.hash) : entry.hash !== null)
         || (entry.kind === 'link' && (typeof entry.link_target !== 'string' || entry.hash !== evidenceHash(entry.link_target)))
-        || (entry.content !== undefined && (entry.content !== 'metadata' || entry.kind !== 'file' || coverage.ignored_content !== 'metadata'))
         || !/^[a-f0-9]{64}$/.test(entry.properties_hash) || !entry.status
         || typeof entry.status.item !== 'string' || typeof entry.status.props !== 'string' || seen.has(entry.path)) return false;
     try { if (svnEvidencePath(coverage.code_dir, entry.path || '.') !== entry.path) return false; } catch { return false; }
     if (coverage.scope === SVN_REVIEW_PROFILE && !svnObservedPath(coverage.observation, entry.path)) return false;
     seen.add(entry.path);
-  }
-  // A metadata-only entry must sit under a path the snapshot itself records as SVN-ignored.
-  if (coverage.ignored_content === 'metadata') {
-    const byPath = new Map(snapshot.entries.map(entry => [entry.path, entry]));
-    for (const entry of snapshot.entries) {
-      if (entry.content !== 'metadata') continue;
-      let ignored = false;
-      for (let current = entry.path; current && current !== '.'; current = path.posix.dirname(current)) {
-        if (byPath.get(current)?.status?.item === 'ignored') { ignored = true; break; }
-      }
-      if (!ignored) return false;
-    }
   }
   return seen.has('') && (coverage.scope !== SVN_REVIEW_PROFILE || coverage.observation.roots.every(entry => seen.has(entry.path)))
     && coverage.fingerprint === evidenceHash(JSON.stringify(snapshot.entries));
@@ -1106,8 +1074,10 @@ function validateSvnStrictSnapshot(snapshot) {
 
 function svnStrictPostChanges(cwd, snapshot, opts) {
   if (!validateSvnStrictSnapshot(snapshot)) return { vcs: 'svn', ok: false, entries: [], error: 'svn-snapshot-invalid' };
+  const recordedTimeout = snapshot.coverage.strict_timeout_ms;
   const after = svnStrictSnapshot(cwd, { ...opts, strictLimits: snapshot.coverage.policy,
-    ...(snapshot.coverage.ignored_content ? { ignoredContent: snapshot.coverage.ignored_content } : {}),
+    ...(recordedTimeout !== undefined && opts.strictTimeoutMs === undefined && opts.coordinationTimeoutMs === undefined
+      ? { strictTimeoutMs: recordedTimeout } : {}),
     ...(snapshot.coverage.scope === SVN_REVIEW_PROFILE ? { reviewObservation: snapshot.coverage.observation } : {}) });
   if (!after.ok) return after;
   if (after.coverage.code_dir !== snapshot.coverage.code_dir || after.baseline.fingerprint !== snapshot.baseline.fingerprint) {
@@ -1559,7 +1529,8 @@ function workingStatus(cwd, opts = {}) {
 
 module.exports = {
   SVN_REVIEW_PROFILE, deriveSvnReviewObservation, validateSvnReviewObservation, isSvnProtectedMetadata,
-  SVN_STRICT_POLICY, SVN_STRICT_TIMEOUT_MS, SVN_STRICT_MAX_TIMEOUT_MS, SVN_COORDINATION_MAX_TIMEOUT_MS, svnMaterialBaseline, validateSvnMaterialBaseline, parseSvnEvidenceXml, validateSvnStrictSnapshot,
+  SVN_STRICT_POLICY, SVN_STRICT_TIMEOUT_MS, SVN_STRICT_MAX_TIMEOUT_MS, SVN_SNAPSHOT_PREFERENCE_MAX_BYTES,
+  SVN_COORDINATION_MAX_TIMEOUT_MS, svnMaterialBaseline, validateSvnMaterialBaseline, parseSvnEvidenceXml, validateSvnStrictSnapshot,
   detectVcs,
   baselineId,
   hashPath,

@@ -845,47 +845,41 @@ test('strict SVN fails closed on count, bytes, depth and read/access failure; li
   } finally { fs.openSync = original; }
 }));
 
-test('strict SVN metadata mode fingerprints ignored files without content and still detects writes', () => strictSvnFixture(({ lab, svn, write }) => {
-  svn('propset', 'svn:ignore', 'cache', '.'); svn('commit', '-m', 'ignore cache');
-  write('cache/big/a.bin', '0123456789'); write('src.txt', 'tracked\n');
-  // Byte limits bind only hashed content: the ignored 10 bytes do not count.
-  const snapshot = vcs.captureDirty(lab.wc, { vcs: 'svn', strict: true, ignoredContent: 'metadata', strictLimits: { maxTotalBytes: 9, maxFileBytes: 9 } });
-  assert.strictEqual(snapshot.ok, true, snapshot.error); assert(vcs.validateSvnStrictSnapshot(snapshot));
-  assert.strictEqual(snapshot.coverage.ignored_content, 'metadata');
-  const ignored = snapshot.entries.find(entry => entry.path === 'cache/big/a.bin');
-  assert.strictEqual(ignored.content, 'metadata'); assert.match(ignored.hash, /^[a-f0-9]{64}$/);
-  assert.strictEqual(snapshot.entries.find(entry => entry.path === 'src.txt').content, undefined);
-  assert.strictEqual(snapshot.coverage.bytes, 8);
-  // Default mode keeps hashing the ignored file and its bytes count.
-  assert.strictEqual(vcs.captureDirty(lab.wc, { vcs: 'svn', strict: true, strictLimits: { maxTotalBytes: 9 } }).error, 'svn-snapshot-limit');
-  const unchanged = vcs.postChanges(lab.wc, snapshot, { vcs: 'svn', strict: true }); assert(unchanged.ok, unchanged.error);
-  assert.deepStrictEqual(unchanged.entries, []);
-  write('cache/big/a.bin', '01234567890'); write('cache/new.bin', 'x');
-  const delta = vcs.postChanges(lab.wc, snapshot, { vcs: 'svn', strict: true }); assert(delta.ok, delta.error);
-  assert.deepStrictEqual(delta.entries.map(entry => [entry.path, entry.status]), [['cache/big/a.bin', 'M'], ['cache/new.bin', 'A']]);
-  for (const bad of ['content', 'yes', '']) assert.strictEqual(vcs.captureDirty(lab.wc, { vcs: 'svn', strict: true, ignoredContent: bad }).error, 'svn-snapshot-policy-invalid');
-  const tampered = JSON.parse(JSON.stringify(snapshot)); tampered.entries.find(entry => entry.path === 'src.txt').content = 'metadata';
-  tampered.coverage.fingerprint = require('crypto').createHash('sha256').update(JSON.stringify(tampered.entries)).digest('hex');
-  assert.strictEqual(vcs.validateSvnStrictSnapshot(tampered), false);
-  const mislabeled = JSON.parse(JSON.stringify(snapshot)); delete mislabeled.coverage.ignored_content;
-  assert.strictEqual(vcs.validateSvnStrictSnapshot(mislabeled), false);
-}));
-
-test('surgical capture reads svn_snapshot preference and refuses an invalid one', () => strictSvnFixture(({ lab, svn, write }) => {
-  svn('propset', 'svn:ignore', 'cache', '.'); svn('commit', '-m', 'ignore cache');
-  write('cache/a.bin', 'abc');
+test('strict SVN applies the resolved byte budgets and still hashes ignored content', () => strictSvnFixture(({ lab, svn, write }) => {
+  svn('propset', 'svn:ignore', 'cache', '.');
+  svn('commit', '-m', 'ignore cache');
+  write('cache/a.bin', 'alpha');
   const reset = require('./forge-surgical-reset');
-  const prefs = path.join(lab.wc, '.gsd', 'forge-prefs.jsonc'); fs.mkdirSync(path.dirname(prefs), { recursive: true });
-  fs.writeFileSync(prefs, JSON.stringify({ svn_snapshot: { ignored_content: 'metadata', timeout_ms: 120000 } }));
-  const captured = reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' });
-  assert.strictEqual(captured.svn_state.coverage.ignored_content, 'metadata');
-  assert.strictEqual(captured.svn_state.entries.find(entry => entry.path === 'cache/a.bin').content, 'metadata');
-  for (const value of [{ ignored_content: 'fast' }, { timeout_ms: 1000 }, { timeout_ms: 600001 }, { other: 1 }, 'metadata']) {
-    fs.writeFileSync(prefs, JSON.stringify({ svn_snapshot: value }));
-    assert.throws(() => reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }), error => error.code === 'svn-snapshot-policy-invalid');
+  const prefs = path.join(lab.wc, '.gsd', 'forge-prefs.jsonc');
+  fs.mkdirSync(path.dirname(prefs), { recursive: true });
+  const configure = value => fs.writeFileSync(prefs, JSON.stringify({ svn_snapshot: value }));
+  configure({ max_file_bytes: 4096, max_total_bytes: 1 });
+  assert.throws(() => reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }), { code: 'svn-snapshot-limit' });
+  configure({ timeout_ms: 120000, max_file_bytes: 4096, max_total_bytes: 8192 });
+  const initial = reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }).svn_state;
+  assert(vcs.validateSvnStrictSnapshot(initial));
+  assert.strictEqual(initial.coverage.policy.maxFileBytes, 4096);
+  assert.strictEqual(initial.coverage.policy.maxTotalBytes, 8192);
+  assert.strictEqual(initial.coverage.strict_timeout_ms, 120000);
+  const ignored = initial.entries.find(row => row.path === 'cache/a.bin');
+  assert.strictEqual(ignored.hash, require('node:crypto').createHash('sha256').update('alpha').digest('hex'));
+  write('cache/a.bin', 'bravo');
+  const next = vcs.postChanges(lab.wc, initial, { vcs: 'svn', strict: true });
+  assert(next.ok, next.error);
+  assert.deepStrictEqual(next.entries, [{ path: 'cache/a.bin', status: 'M' }]);
+  assert.strictEqual(next.coverage.policy.maxTotalBytes, 8192);
+  const partial = structuredClone(initial);
+  partial.coverage.ignored_content = 'metadata';
+  assert.strictEqual(vcs.validateSvnStrictSnapshot(partial), false);
+  for (const value of [null, [], 'metadata', { ignored_content: 'metadata' }, { timeout_ms: 1000 },
+    { timeout_ms: 600001 }, { max_file_bytes: 0 }, { max_total_bytes: 68719476737 }]) {
+    configure(value);
+    assert.throws(() => reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }), { code: 'svn-snapshot-policy-invalid' });
   }
   fs.writeFileSync(prefs, '{}');
-  assert.strictEqual(reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }).svn_state.coverage.ignored_content, undefined);
+  const defaults = reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }).svn_state.coverage;
+  assert.deepStrictEqual(defaults.policy, vcs.SVN_STRICT_POLICY);
+  assert.strictEqual(defaults.strict_timeout_ms, undefined);
 }));
 
 test('strict SVN rejects oversized inventory before content reads or SVN commands', () => strictSvnFixture(({ lab, write }) => {
@@ -937,7 +931,7 @@ test('strict SVN bounds each command by remaining time and preserves timeout cau
   assert.strictEqual(timeout.diagnostic.stage, 'svnversion');
 }));
 
-test('strict SVN extends the deadline only up to its caps and keeps the command cap', () => strictSvnFixture(({ lab, write }) => {
+test('strict SVN carries an extended whole-tree deadline and preserves the owner coordination cap', () => strictSvnFixture(({ lab, write }) => {
   write('a.txt', 'content');
   let clock = 0;
   const timeouts = [];
@@ -950,14 +944,28 @@ test('strict SVN extends the deadline only up to its caps and keeps the command 
   const standard = vcs.captureDirty(lab.wc, opts);
   assert.strictEqual(standard.error, 'svn-snapshot-timeout');
   assert.strictEqual(standard.diagnostic.budget_ms, 60000);
-  // Whole-tree strict snapshots accept an explicit budget up to SVN_STRICT_MAX_TIMEOUT_MS.
   const outOfScope = vcs.captureDirty(lab.wc, { ...opts, strictTimeoutMs: vcs.SVN_STRICT_MAX_TIMEOUT_MS + 1 });
   assert.strictEqual(outOfScope.error, 'svn-snapshot-policy-invalid');
+  clock = 0;
+  const full = vcs.captureDirty(lab.wc, { ...opts, strictTimeoutMs: 120000 });
+  assert(full.ok, full.error);
+  assert.strictEqual(full.coverage.strict_timeout_ms, 120000);
+  assert(clock > 60000);
+  clock = 0;
+  const compared = vcs.postChanges(lab.wc, full, opts);
+  assert(compared.ok, compared.error);
+  assert.deepStrictEqual(compared.entries, []);
+  assert.strictEqual(compared.coverage.strict_timeout_ms, 120000);
+  assert(clock > 60000);
+  assert(!vcs.validateSvnStrictSnapshot({ ...full, coverage: { ...full.coverage, strict_timeout_ms: 600001 } }));
+  clock = 0;
+  assert.strictEqual(vcs.postChanges(lab.wc, full, { ...opts, strictTimeoutMs: 60000 }).error, 'svn-snapshot-timeout');
   clock = 0;
   timeouts.length = 0;
   const extended = vcs.captureDirty(lab.wc, { ...opts, captureMode: true, coordinationTimeoutMs: 120000 });
   assert(extended.ok, extended.error);
   assert(vcs.validateSvnStrictSnapshot(extended));
+  assert.strictEqual(extended.coverage.strict_timeout_ms, undefined);
   assert(clock > 60000);
   assert(timeouts.every(timeout => timeout > 0 && timeout <= 15000));
 }));

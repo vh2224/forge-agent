@@ -1241,12 +1241,10 @@ Accept a bounded `timeoutMs` in the Sidecar recovery snapshot limits and carry i
 
 The owner fixtures compare different time budgets and preserve original metadata when bound evidence changes. The VCS fixture exercises the distinction between the ordinary and extended deadlines with an injected clock and real SVN commands.
 
-## 2026-12-04 — Fingerprint SVN-ignored files by metadata on explicit opt-in
+## 2026-12-04 — Budget full SVN snapshots for larger working copies (#593)
 
-A real SVN working copy held 15 GB, about 14 GB of it webpack caches under ignored `node_modules`. The whole-tree strict snapshot hashed every local file, so it exceeded `maxTotalBytes` and `maxFileBytes` before any Sidecar dispatch and could not finish in 60 seconds even with larger limits.
+The reporting working copy contained about 15 GB of data, much of it ignored build cache. The ordinary 8 GiB total budget refused it before dispatch. The before/after checks use content hashes to establish whether writes stayed within the claim, including when an ignored path is explicitly claimed.
 
-Add the project preference `svn_snapshot`. With `ignored_content: metadata`, a file SVN reports as ignored, directly or through an ignored ancestor, is recorded by size, nanosecond mtime, inode and device instead of content, and its bytes do not count against the byte limits. Versioned and unversioned files keep content hashes. The coverage records `ignored_content`, the comparison reuses it, and validation refuses a metadata entry outside a recorded ignored path. `timeout_ms` widens the whole-tree budget up to 600 seconds. The scoped review-fix observation refuses both relaxations.
+Use the root's resolved `svn_snapshot` preferences to set time and byte budgets for an ordinary whole-tree SVN snapshot. The default remains 60 seconds, 512 MiB per file and 8 GiB total. The configured ceiling is 600 seconds and 64 GiB for each byte limit. Every measured file, including ignored files, keeps its content hash.
 
-Tradeoff: a write to an ignored file that preserves its size, mtime and inode is not detected. Ignored files are outside the claim and the VCS, so this matches what SVN itself tracks for them. Absent preference keeps the historical behavior; an invalid value refuses the snapshot.
-
-Measured on the reporting working copy: 183,486 entries, 149,848 metadata-only files, 198 MB hashed, 67 seconds, valid snapshot.
+The comparison reuses the snapshot's byte limits and recorded extended deadline unless given an explicit deadline. The profile for scoped review-fix and the fenced owner coordination API retain their own limits. A larger budget can increase the time spent at each checkpoint, and an over-budget tree still refuses the snapshot. The altered path has been tested with an isolated SVN fixture and controlled time, with no measurement of the reporting working copy.

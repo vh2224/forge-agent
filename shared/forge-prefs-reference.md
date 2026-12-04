@@ -320,20 +320,25 @@ Como múltiplos /forge-auto//forge-task simultâneos isolam suas mudanças (M004
 
 ## svn_snapshot
 
-Snapshot estrito de raízes SVN (opt-in, para cópias de trabalho grandes). AUSENTE mantém o comportamento histórico: hash do conteúdo de todo arquivo local, inclusive ignorado, com orçamento de 60 s. ignored_content=metadata registra arquivos que o SVN reporta como ignorados (diretamente ou por um ancestral ignorado) por tamanho, mtime e inode, sem ler o conteúdo e sem contar no limite de bytes; arquivos versionados e não versionados continuam com hash de conteúdo. Uma escrita do worker num arquivo ignorado continua detectada pela mudança de metadados, mas um conteúdo trocado com tamanho, mtime e inode preservados não é. timeout_ms amplia o orçamento do snapshot de árvore inteira (60000 a 600000). Valor presente e inválido recusa o snapshot (svn-snapshot-policy-invalid). Lido da camada de prefs da própria raiz de código.
-
-### `svn_snapshot.ignored_content`
-
-- **Tipo:** string
-- **Default:** `"hash"`
-- **Valores permitidos:** `hash`, `metadata`
-- **Descrição:** hash (padrão) ou metadata para arquivos ignorados pelo SVN.
+Orçamento do snapshot completo de uma raiz SVN, resolvido pelas preferências globais e locais da raiz de código. Todos os arquivos locais, inclusive ignorados, continuam com hash de conteúdo. O perfil escopado de review-fix e a recuperação da janela do owner usam seus próprios limites.
 
 ### `svn_snapshot.timeout_ms`
 
 - **Tipo:** integer
 - **Default:** `60000`
-- **Descrição:** Orçamento do snapshot estrito de árvore inteira, em ms.
+- **Descrição:** Prazo total em milissegundos. A comparação reaproveita o prazo registrado no snapshot. Cada comando SVN continua sujeito ao seu limite.
+
+### `svn_snapshot.max_file_bytes`
+
+- **Tipo:** integer
+- **Default:** `536870912`
+- **Descrição:** Limite de bytes por arquivo medido. O valor padrão é 512 MiB.
+
+### `svn_snapshot.max_total_bytes`
+
+- **Tipo:** integer
+- **Default:** `8589934592`
+- **Descrição:** Limite de bytes para a árvore medida. O valor padrão é 8 GiB. Uma medição que excede o limite é recusada antes do despacho.
 
 ## multi_run
 
