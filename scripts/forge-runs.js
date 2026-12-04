@@ -13,7 +13,10 @@
 //
 // CLI usage (see --help):
 //   node forge-runs.js --list
-//   node forge-runs.js --add --id M065 --kind milestone --session abc --cwd <path>
+//   node forge-runs.js --add --observed-owner --host-runtime claude --expected-owner-session <sid> --id M065 --kind milestone --session <sid> --cwd <path>
+//     (without --observed-owner the record carries no host binding: it cannot be resumed
+//      by another session nor run a protected sidecar window until adopted explicitly with
+//      --resume-owner --adopt-unbound-binding)
 //   node forge-runs.js --bump M065
 //   node forge-runs.js --cleanup-stale
 //   node forge-runs.js --migrate-legacy
@@ -724,9 +727,25 @@ function knownResumeBinding(record) {
       || record.host_runtime === 'claude' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(record.session_id)
       && record.owner_session_source === 'claude-sessionstart-env-v1');
 }
+// A record registered without any host binding (no host_runtime and no
+// owner_session_source at all, e.g. `--add` without --observed-owner or an older
+// version). It is never adopted implicitly: only an explicit adoption request with
+// both caller attestations binds it to the observed owner, preserving every claim.
+function unboundResumeRecord(record) {
+  return record?.kind === 'milestone' && !Object.hasOwn(record, 'host_runtime')
+    && !Object.hasOwn(record, 'owner_session_source') && typeof record.active === 'boolean'
+    && typeof record.session_id === 'string' && record.session_id.trim() !== ''
+    && (!Object.hasOwn(record, 'owner_resume_history')
+      || Array.isArray(record.owner_resume_history) && record.owner_resume_history.length === 0);
+}
 function inspectOwnerResume(cwd, id, options = {}) {
   const observed = observedResumeOwner(options), current = resumeRecord(cwd, id), record = current.record;
-  if (!knownResumeBinding(record)) throw resumeError('owner-resume-binding-unknown');
+  if (!knownResumeBinding(record)) {
+    if (options.adoptUnboundBinding !== true || !unboundResumeRecord(record)) throw resumeError('owner-resume-binding-unknown');
+    return { status: 'unbound-adoption', record_sha256: current.sha256, current_host: observed.hostRuntime,
+      previous_host: null, previous_session_sha256: resumeDigest(record.session_id),
+      required_attestations: ['owner-stopped','workspace-quiescent'], attestation_is_os_proof: false };
+  }
   const same = record.session_id === observed.sessionId && record.host_runtime === observed.hostRuntime;
   return { status: same ? record.active === true ? 'same-owner-active' : 'same-owner-inactive' : 'transfer-required',
     record_sha256: current.sha256, current_host: observed.hostRuntime,
@@ -910,8 +929,11 @@ function resumeOwner(cwd, id, options = {}) {
     return withRegistryFence(cwd, guard => {
       const snapshot = resumeRecord(cwd, id), current = snapshot.record;
       if (snapshot.sha256 !== options.expectedRecordSha256) throw resumeError('owner-resume-snapshot-changed');
-      if (!knownResumeBinding(current)) throw resumeError('owner-resume-binding-unknown');
-      const same = current.session_id === observed.sessionId && current.host_runtime === observed.hostRuntime;
+      const adopting = !knownResumeBinding(current);
+      if (adopting && (options.adoptUnboundBinding !== true || !unboundResumeRecord(current))) throw resumeError('owner-resume-binding-unknown');
+      if (adopting && (options.deliveryRepair || options.attemptRecovery)) throw resumeError('owner-resume-unbound-recovery-conflict');
+      // An unbound record never counts as the same owner: its host was never observed.
+      const same = !adopting && current.session_id === observed.sessionId && current.host_runtime === observed.hostRuntime;
       if (same && current.active === true && !options.deliveryRepair && !options.attemptRecovery) return { status: 'unchanged', record: get(cwd,id) };
       if (!same && options.confirmOwnerStopped !== true) throw resumeError('owner-resume-owner-stop-attestation-required');
       if (options.confirmWorkspaceQuiescent !== true) throw resumeError('owner-resume-workspace-quiescent-attestation-required');
@@ -919,27 +941,28 @@ function resumeOwner(cwd, id, options = {}) {
         options.deliveryRepair ? { deliveryRepair: options.deliveryRepair } : options.attemptRecovery ? { attemptRecovery: options.attemptRecovery } : same && typeof options.inspectAttempt === 'function' ? options : null);
       const history = current.owner_resume_history === undefined ? [] : current.owner_resume_history;
       if (!Array.isArray(history)) throw resumeError('owner-resume-history-unknown');
-      if(options.deliveryRepair) require('./forge-completion-delivery-recovery').publishPreparedResumeBaseline(cwd,current,options.deliveryRepair,boundary.delivery_repair);
       const evidence = { at: new Date().toISOString(), previous_record_sha256: snapshot.sha256,
-        previous_session_sha256: resumeDigest(current.session_id), previous_host_runtime: current.host_runtime,
+        previous_session_sha256: resumeDigest(current.session_id), previous_host_runtime: adopting ? null : current.host_runtime,
         current_session_sha256: resumeDigest(observed.sessionId), current_host_runtime: observed.hostRuntime,
-        kind: same ? 'same-owner-reactivation' : 'stopped-owner-transfer', boundary,
+        kind: adopting ? 'unbound-binding-adoption' : same ? 'same-owner-reactivation' : 'stopped-owner-transfer', boundary,
         workspace_quiescent_attested: true, previous_owner_stopped_attested: !same,
         mechanism: 'trusted-caller-attestation-v1', os_process_death_proven: false };
       const patch = { session_id: observed.sessionId, host_runtime: observed.hostRuntime,
         owner_session_source: observed.source, active: true, last_heartbeat: Date.now(), owner_resume_history: [...history, evidence] };
-      if (Buffer.byteLength(JSON.stringify({ ...current, ...patch }, null, 2)) > 65536) throw resumeError('owner-resume-history-limit');
+      if (interruptedOwnerSize(current, patch) > 65536) throw resumeError('owner-resume-history-limit');
+      if(options.deliveryRepair) require('./forge-completion-delivery-recovery').publishPreparedResumeBaseline(cwd,current,options.deliveryRepair,boundary.delivery_repair);
       const result = updateWith(cwd, id, record => {
         // Recheck after acquiring the run lock, preserving all claims, receipts,
         // pending questions and unrelated metadata. No JSON supplies authority.
         if (resumeRecord(cwd,id).sha256 !== options.expectedRecordSha256) throw resumeError('owner-resume-snapshot-changed');
+        if (adopting && !unboundResumeRecord(record)) throw resumeError('owner-resume-binding-unknown');
         const live = observedResumeOwner(options);
         if (live.sessionId !== observed.sessionId || live.hostRuntime !== observed.hostRuntime || live.source !== observed.source) throw resumeError('owner-session-unavailable');
         assertResumeQuiescence(cwd, record, observed.hostRuntime, boundaryGuard.noLeases,
           options.deliveryRepair ? { deliveryRepair: options.deliveryRepair } : options.attemptRecovery ? { attemptRecovery: options.attemptRecovery } : same && typeof options.inspectAttempt === 'function' ? options : null);
         return patch;
       }, guard);
-      return { status: same ? 'reactivated' : 'transferred', record: result.record };
+      return { status: adopting ? 'adopted' : same ? 'reactivated' : 'transferred', record: result.record };
     });
   });
 }
@@ -975,6 +998,9 @@ Flags:
   --inspect-owner-resume <id> --observed-owner --host-runtime claude|codex
   --resume-owner <id> --observed-owner --host-runtime claude|codex --expected-record-sha256 <sha>
        --confirm-workspace-quiescent [--confirm-owner-stopped]
+       [--adopt-unbound-binding]   (inspect/resume an unbound milestone at a safe
+                                    boundary; adoption requires both attestations
+                                    and leaves unsettled attempts and leases intact)
        trusted caller attestations after actual process/receipt/root reconciliation; not OS proof
   --update <id> --json <patch-json>                       update fields
   --remove <id>            delete record
@@ -996,11 +1022,11 @@ Flags:
     if (args['inspect-owner-resume'] || args['resume-owner']) {
       if (!args['observed-owner']) throw resumeError('owner-session-observation-required');
       if (args.json !== undefined) throw resumeError('owner-resume-json-not-authority');
-      const allowed = new Set(['inspect-owner-resume','resume-owner','observed-owner','host-runtime','expected-owner-session','expected-record-sha256','confirm-owner-stopped','confirm-workspace-quiescent','cwd']);
+      const allowed = new Set(['inspect-owner-resume','resume-owner','observed-owner','host-runtime','expected-owner-session','expected-record-sha256','confirm-owner-stopped','confirm-workspace-quiescent','adopt-unbound-binding','cwd']);
       if (args['inspect-owner-resume'] && args['resume-owner'] || Object.keys(args).some(key => !allowed.has(key))) throw resumeError('owner-resume-arguments-invalid');
       const options = { hostRuntime: args['host-runtime'], expectedSession: args['expected-owner-session'],
         expectedRecordSha256: args['expected-record-sha256'], confirmOwnerStopped: args['confirm-owner-stopped'] === true,
-        confirmWorkspaceQuiescent: args['confirm-workspace-quiescent'] === true };
+        confirmWorkspaceQuiescent: args['confirm-workspace-quiescent'] === true, adoptUnboundBinding: args['adopt-unbound-binding'] === true };
       const result = args['inspect-owner-resume'] ? inspectOwnerResume(cwd, args['inspect-owner-resume'], options)
         : resumeOwner(cwd, args['resume-owner'], options);
       process.stdout.write(JSON.stringify(result, null, 2) + '\n');
@@ -1137,7 +1163,7 @@ module.exports = {
   listAll, listAllDetailed, boundedCensus, withRegistryFence, listActive, get, validateBatchLocator, validateBatchRetirements,
   add, update, updateWith, remove,
   bumpHeartbeat, cleanupStale,
-  inspectOwnerResume, resumeOwner, knownResumeBinding, settleInterruptedOwner,
+  inspectOwnerResume, resumeOwner, knownResumeBinding, unboundResumeRecord, settleInterruptedOwner,
   assertOwnerInterruptionAuthority, bindOwnerInterruptionAuthority, assertOwnerInterruptionCapacity,
   observeHostSession, ensureStepRun, resolveBySessionId, resolveBySessionOwner, bumpOwnedHeartbeat, bumpLegacyOwnedHeartbeat, oldestActive,
   refreshLegacyAlias, migrateLegacyState, oldestActiveRecord, legacyAliasProjection,
