@@ -195,6 +195,42 @@ administrativa e a entrada nova não são delivery: só a entrega real da unidad
 nova permite seu fechamento normal.
 
 
+### Begin único invocado pelo owner encerrado
+
+Quando o owner encerrou com **um só** begin aberto que ele **chegou a despachar**
+(por exemplo, um `Agent` nativo direto, sem receipt nem resposta salva), não existe
+sucessor para carregar a reentrada vinculada do #375, e a entrada vinculada não é
+admitida pelo bridge nativo. A mesma operação aceita então a linhagem sem sucessores
+com o original observado como `invoked-unverified` (`receipt_path:null`,
+`saved_response:'none-observed'`), mantendo `processProbe`, `reconcileRoots`, a
+atestação de owner parado/workspace quiescente e as perguntas como acima.
+
+O challenge da atestação ganha o campo `reentry` (`unit`, `begin_key`,
+`mode:'ordinary-begin-same-unit'`, `artifacts_accepted:false`), e o callback vivo
+precisa devolver também `reentry_authorized:true` e uma `reentry_reference` não
+vazia: é a autorização explícita do operador para refazer a mesma unidade, no lugar
+da autorização viva que a entrada vinculada exigiria. Sem ela a operação recusa com
+`owner-interruption-reentry-authorization-required`, sem efeito. A referência fica no
+manifesto (`safety[0].reentry_authorization_reference`) e no resultado do terminal,
+e o witness só confere se as duas coincidirem.
+
+O terminal é `expired-safe` (resultado `cancelled`, `reason_code:
+owner-stopped-unverified-begin`, `worker_result:'unverified'`,
+`provider_called:'unknown'`, `artifacts_accepted:false`), sem `terminal_failure`, e
+`provenance_gaps` registra `receiptless-legacy-native`. Nada do que a tentativa
+antiga escreveu é aceito: a unidade volta à seleção ordinária com begin normal
+(geração e owner novos) e só fecha com entrega genuína nova da unidade.
+
+### Lease de outra milestone
+
+A interrupção retira só a linhagem do próprio run. Uma lease cujo registro aponta,
+por `request_id`, para um begin `committed` de **outra** milestone com a mesma
+unidade, geração e dono não bloqueia mais a operação nem o census final de leases
+dela, e não é lida, liberada ou alterada. Lease corrompida, com link, sem begin
+atribuível, com dono/geração divergentes ou da mesma milestone continua recusando
+com `owner-resume-lease-present` (ou a recusa de linhagem correspondente). O
+`resumeOwner` ordinário mantém o census estrito.
+
 ### Begin único nunca invocado (#550)
 
 Quando o owner encerrou com **um só** begin aberto e o despacho dele nunca começou
@@ -203,9 +239,9 @@ ou resposta salva), a mesma operação aceita a linhagem sem sucessores
 (`lineage.successors: []`). Nesse caso o `inspectInterruption` vivo precisa
 observar o original como `not-invoked`, com `receipt_path:null` e
 `saved_response:'none-observed'`; `processProbe`, `reconcileRoots`, a atestação
-viva e as perguntas continuam exigidos exatamente como acima. Original
-`invoked-unverified` sem sucessor, status desconhecido ou resposta salva continuam
-recusados sem efeito.
+viva e as perguntas continuam exigidos exatamente como acima. Status desconhecido,
+receipt ou resposta salva continuam recusados sem efeito; original
+`invoked-unverified` sem sucessor segue a subseção seguinte.
 
 Como não houve worker, o terminal administrativo é `expired-safe` (resultado
 `cancelled`, `reason_code: owner-stopped-uninvoked-begin`, `provider_called:false`,

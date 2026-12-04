@@ -907,7 +907,7 @@ function settleInterruptedOwner(cwd, id, options = {}) {
       const interruption = controller.settleInterruptedLineage(cwd, handle, options);
       controller.verifyOwnerInterruption(cwd, { ...interruption, previous_record_sha256: snapshot.sha256 });
       assertCurrent();
-      if (!boundaryGuard.noLeases()) throw resumeError('owner-resume-lease-present');
+      if (!boundaryGuard.noLeases(undefined, { otherMilestonesOf: id })) throw resumeError('owner-resume-lease-present');
       const held = ownerInterruptionAuthorities.get(handle), basis = controller.verifyOwnerInterruption(cwd, { ...interruption, previous_record_sha256: snapshot.sha256 });
       const questions = controller.ownerInterruptionQuestions(basis);
       const { evidence, patch } = interruptedOwnerPatch(record, actor, snapshot.sha256, interruption, questions, held.transferClock);
