@@ -652,22 +652,31 @@ metadata for audit.
 
 ### Resume and recovery
 
-For a paused unfinished `execute-task`, `forge-long-workflow-adapter.js
---command resume` receives `resume_intent: "execute"` in its JSON input and the
-same paused snapshot. This authorizes dispatch of that exact task/slice through
-the normal routing, claims and gates; it returns `dispatch_required` and retains
-the unit and step count. It does not write a successful completion. A response
-alone is refused with `execution-resume-intent-required`, and combining an
-execution intent and a result response is refused as ambiguous. Refusal keeps the
-paused snapshot available for a corrected resume.
+When the controller pauses an open dispatch, resume the same snapshot with
+`forge-long-workflow-adapter.js --command resume` and `resume_intent: "execute"`
+in its JSON input. The committed begin and pause identify the unit, including
+research, planning, estimation and completion units. The controller acquires
+a new lease through normal admission and returns `dispatch_required` with the
+original workflow and reserved step. A response alone is refused with
+`execution-resume-intent-required`. Supplying a response and an execution
+intent together is also refused. The paused snapshot remains available.
 
 Only the later canonical `complete` call may finish that resumed task, after a
 genuine task delivery with complete independently captured source/verification
 evidence from the resumed begin. A claimed `status: done`, missing/invalid delivery
 or a capture from before that begin returns `execution-resume-delivery-required`.
-Committed and interrupted completion replay keeps its original historical proof;
-later mutable delivery sources do not rewrite it. Phases whose response itself
-is their result retain their existing answer-as-result resume behavior.
+An ordinary resumed research, planning, estimate or milestone completion
+dispatch uses the normal CLI completion after owner publication. Carry the
+resumed decision's `details.resumed_publication` as `resumedPublication` to the
+publisher. Its selected BEGIN key, checksum and lease generation must match the
+held entry at launch. One publisher owns that BEGIN and binds its terminal
+result and validated artifacts to the lease, workflow and dispatch. An ordinary
+pause with a registered publisher requires verified terminal publication. A
+possible writer requires the measured partial or failure path. The controller
+reads the current publication before committing. A resumed slice completion and any partial worker lineage retain the
+live stopped-writer and root reconciliation proofs. Committed completion replay
+retains its historical evidence. Responses apply to durable question pauses,
+and partial attempts still require resolution of outstanding questions.
 
 
 `resume` enumerates only non-committed intents, reuses their idempotency keys,

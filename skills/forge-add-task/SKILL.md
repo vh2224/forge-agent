@@ -58,11 +58,11 @@ A refusal is never bypassed by writing the files anyway, editing the mutation ch
 
 2. **Write `T##-PLAN.md`** with the complete frontmatter at column 0 — every new task declares all four blocks; none is optional or inferred:
    - `depends` — explicit task IDs of this slice that must finish first, `[]` only when there is no predecessor;
-   - `writes` — every product file or glob the task creates, modifies or deletes; `writes: []` only when it truly writes no product file; never a `.gsd`, `.git` or `.svn` path;
+   - `writes` — a nonempty list of every product file or glob the task creates, modifies or deletes. Use paths outside `.gsd`, `.git` and `.svn`.
    - `must_haves` — exactly `truths`, `artifacts` (`path`, `provides`, `min_lines`) and `key_links` (`from`, `to`, `via`);
-   - `expected_output` — the flat list of produced paths.
+   - `expected_output` — a nonempty list of produced paths covered by `writes`.
 
-   A missing, bare-empty, scalar, duplicate or malformed declaration is refused by `finish-mutation`; it never becomes a legacy or sequential plan.
+   `finish-mutation` refuses a missing, bare-empty, scalar, duplicate or malformed declaration, and an empty `writes` or `expected_output` list. Use host verification or a verification step of an existing task when the work has no deliverables.
    ```markdown
    ---
    depends: []

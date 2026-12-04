@@ -620,7 +620,7 @@ function decide(scope, options = {}) {
   catch (_) { return single('plan-generation-invalid'); }
   if (generation.status === 'unenrolled') return single('legacy-plan-sequential');
   try {
-    admission = pv.validateNewSlicePlan(pv.collectOwnerSlicePlan(input.cwd, { milestone: input.milestone, slice: input.slice }),
+    admission = pv.validateSlicePlanStructure(pv.collectOwnerSlicePlan(input.cwd, { milestone: input.milestone, slice: input.slice }),
       { owner: owner.real, milestone: input.milestone, slice: input.slice });
   } catch (_) { return single('plan-generation-invalid'); }
   if (generation.status !== 'current' || admission.graph_status !== 'valid' || admission.semantic_sha256 !== generation.semantic_sha256) {
@@ -744,7 +744,7 @@ function currentAdmission(cwd, owner, manifest) {
   try {
     const pv = planValidation(), slice = { milestone: manifest.milestone, slice: manifest.slice };
     pv.assertSliceGeneration(cwd, { owner: owner.real, ...slice });
-    const admitted = pv.validateNewSlicePlan(pv.collectOwnerSlicePlan(cwd, slice), { owner: owner.real, ...slice });
+    const admitted = pv.validateSlicePlanStructure(pv.collectOwnerSlicePlan(cwd, slice), { owner: owner.real, ...slice });
     return admitted.semantic_sha256 === manifest.generation.semantic_sha256 ? admitted : null;
   } catch (_) { return null; }
 }

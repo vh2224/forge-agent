@@ -2,6 +2,7 @@
 'use strict';
 
 const assert = require('assert');
+const { spawnSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -67,6 +68,206 @@ try {
     assert.strictEqual(JSON.stringify(resumed).includes(vectors.crlf_description), false);
   }
   assert.strictEqual(cases, 6);
+
+  {
+    const controller = require('./forge-unit-controller.js');
+    const cwd = setup('win32', 'claude'), unit = `complete-milestone/${milestone}`;
+    const root = path.join(cwd, '.gsd', 'milestones', milestone);
+    fs.writeFileSync(path.join(root, `${milestone}-ROADMAP.md`), '# Roadmap\n- [x] **S01: Finished** `depends:[]`\n');
+    const request = { cwd, milestone, owner_token: 'milestone-resume', prefsReader };
+    const initial = loop.create({ mode: 'step', workflow_id: 'complete-milestone-resume', host_runtime: 'claude', max_steps: 1 });
+    const first = loop.advance(initial, 'next', request);
+    assert.strictEqual(first.outcome, 'dispatch_required');
+    assert.strictEqual(first.unit.key, unit);
+    const paused = loop.advance(first.snapshot, 'pause', request);
+    assert.strictEqual(paused.lifecycle, 'paused');
+
+    const events = controller.eventsFile(cwd, milestone), before = fs.readFileSync(events);
+    for (const response of ['pode seguir', { choice: 'continue' }, { value: true }]) {
+      const blocked = loop.advance(paused.snapshot, 'resume', { ...request, response });
+      assert.strictEqual(blocked.reason_code, 'execution-resume-intent-required');
+      assert.deepStrictEqual(blocked.snapshot, paused.snapshot);
+      assert.deepStrictEqual(fs.readFileSync(events), before);
+    }
+    assert.strictEqual(controller.lookupRecord(cwd, 'transaction', `forge-orchestrate-resume:${paused.boundary.idempotency_key}:complete`), null);
+    for (const artifact of [`${milestone}-SUMMARY.md`, `${milestone}-DELIVERY.json`]) {
+      assert.strictEqual(fs.existsSync(path.join(root, artifact)), false);
+    }
+    assert.strictEqual(controller.discoverInventory(cwd, milestone, state.read(cwd, milestone)).milestone_complete, false);
+
+    const resume = { ...request, resume_intent: 'execute', host_runtime: 'codex' };
+    const foreign = { ...paused.snapshot, workflow_id: 'foreign-workflow' };
+    assert.strictEqual(loop.advance(foreign, 'resume', resume).reason_code, 'unit-identity-mismatch');
+    assert.deepStrictEqual(fs.readFileSync(events), before);
+    const reopened = loop.advance(paused.snapshot, 'resume', resume);
+    assert.strictEqual(reopened.outcome, 'dispatch_required');
+    assert.strictEqual(reopened.snapshot.step_count, first.snapshot.step_count);
+    assert.strictEqual(reopened.unit.key, unit);
+    const binding = reopened.controller_result.details.transaction;
+    const selection = reopened.controller_result.details.resumed_publication;
+    const original = first.controller_result.details.transaction;
+    assert.notStrictEqual(binding.generation, original.generation);
+    assert.deepStrictEqual(selection, { idempotency_key: binding.idempotency_key, begin_checksum: binding.begin_checksum,
+      generation: binding.generation });
+    const begin = controller.lookupRecord(cwd, 'transaction', binding.idempotency_key);
+    assert.strictEqual(begin.workflow_binding.workflow_id, initial.workflow_id);
+    assert.strictEqual(begin.host_runtime, 'codex');
+    assert.strictEqual(binding.workflow_binding_sha256, controller.recordChecksum(begin.workflow_binding));
+    assert.strictEqual(begin.resumed_pause.begin_checksum, original.begin_checksum);
+    assert.deepStrictEqual(loop.advance(paused.snapshot, 'resume', resume), reopened);
+    const completeCli = snapshot => {
+      const child = spawnSync(process.execPath, [path.join(__dirname, 'forge-long-workflow-adapter.js'),
+        '--host', 'codex', '--mode', 'step', '--command', 'complete',
+        '--json', JSON.stringify({ cwd, milestone, owner_token: request.owner_token, result: { status: 'done' } }),
+        '--snapshot', JSON.stringify(snapshot)], { cwd, encoding: 'utf8', timeout: 20000 });
+      assert.strictEqual(child.status, 0, child.stderr || child.error?.message);
+      return JSON.parse(child.stdout).result;
+    };
+    const completion = completeCli(reopened.snapshot);
+    assert.strictEqual(completion.reason_code, 'execution-resume-delivery-required');
+    assert.strictEqual(controller.lookupRecord(cwd, 'transaction', binding.idempotency_key + ':complete'), null);
+
+    const publish = (dispatch, summary, resultFile = path.join(temp('publish', 'cli'), dispatch + '.json'), transport = 'artifact', selected = selection) => {
+      const child = spawnSync(process.execPath, ['-e', `
+        const fs = require('fs'), path = require('path'), assert = require('assert');
+        const sidecar = require(process.argv[1]), delivery = require(process.argv[2]);
+        const [cwd, milestone, dispatch, summary, resultFile, transport, selected] = process.argv.slice(3);
+        const plan = '.gsd/milestones/' + milestone + '/' + milestone + '-ROADMAP.md';
+        const request = { unitType: 'complete-milestone', milestoneId: milestone, cwd, contextRoot: cwd,
+          workflowId: 'complete-milestone-resume', dispatchId: dispatch, resultFile,
+          route: { host_runtime: 'codex', resolved_worker_engine: 'codex', worker_mode: 'native' } };
+        if (selected !== 'null') request.resumedPublication = JSON.parse(selected);
+        const loc = sidecar.locations(request), unit = { type: 'milestone', id: milestone };
+        const input = { schema_version: 1, unit, plan, plan_fingerprint: delivery.sha256(fs.readFileSync(plan)),
+          bindings: [], expected_children: [] };
+        const output = delivery.buildDelivery(input, { ownerRoot: cwd, codeDir: cwd });
+        const candidate = { status: 'done', summary, questions: [], artifacts: [
+          { path: loc.required[0], content: '# ' + summary + '\\n' },
+          { path: loc.delivery.input, content: JSON.stringify(input) },
+          { path: loc.delivery.output, content: JSON.stringify(output) },
+        ] };
+        async function refuseReceiptWrite(launch) {
+          const receipt = path.join(fs.realpathSync.native(path.dirname(resultFile)), path.basename(resultFile) + '.receipt.json');
+          const write = fs.writeFileSync;
+          const error = Object.assign(new Error('Injected started receipt I/O failure'), { code: 'EIO' });
+          fs.writeFileSync = function(file, ...args) {
+            if (typeof file === 'string' && path.resolve(file) === receipt && args[1]?.flag === 'wx') throw error;
+            return write.call(this, file, ...args);
+          };
+          try {
+            await assert.rejects(async () => launch(), got => got === error && got.provider_called === false);
+            assert(!fs.existsSync(receipt));
+          } finally { fs.writeFileSync = write; }
+        }
+        async function publish() {
+          if (!transport.startsWith('sidecar')) {
+            if (transport === 'wrong-workflow') request.workflowId = 'other-workflow';
+            if (transport === 'missing-host') delete request.route.host_runtime;
+            if (transport === 'artifact-retry') await refuseReceiptWrite(() => sidecar.beginArtifactAttempt(request));
+            sidecar.beginArtifactAttempt(request);
+            return sidecar.acceptArtifactResult(request, candidate, { providerCalled: true });
+          }
+          request.roadmapFile = path.resolve(plan);
+          request.route = require(path.join(path.dirname(process.argv[1]), 'forge-dispatch-resolve.js')).resolveDispatch({
+            cwd, unitType: request.unitType, unitId: milestone, milestoneId: milestone, roadmapPath: request.roadmapFile, hostRuntime: 'codex',
+          });
+          if (request.route.worker_mode !== 'sidecar' || !request.route.dispatch_allowed || request.route.resolved_worker_engine !== 'claude') {
+            throw new Error('Fixture did not resolve the authorized Claude Sidecar route');
+          }
+          request.prompt = 'Local publication fixture';
+          const transportApi = require(path.join(path.dirname(process.argv[1]), 'forge-xllm.js'));
+          let providerCalls = 0;
+          transportApi.invokeClaudeTransport = async options => {
+            if (transport === 'sidecar-replay') throw new Error('Ready replay called the provider fixture');
+            assert.strictEqual(++providerCalls, 1);
+            if (transport === 'sidecar-competing') {
+              const resultFile = request.resultFile + '.competitor.json';
+              await assert.rejects(sidecar.runUnitSidecar({ ...request, dispatchId: dispatch + '-other', resultFile }),
+                error => error.code === 'execution-resume-delivery-required' && error.provider_called === false);
+              assert(!fs.existsSync(resultFile + '.receipt.json'));
+              const leases = require(path.join(path.dirname(process.argv[1]), 'forge-unit-lease.js'));
+              const leaseFile = leases.leaseFile(cwd, 'complete-milestone/' + milestone);
+              const held = leaseFile + '.fixture-held';
+              fs.renameSync(leaseFile, held);
+              try {
+                assert.throws(() => options.onBeforeSpawn(),
+                  error => error.code === 'execution-resume-delivery-required' && error.provider_called === false);
+              } finally { fs.renameSync(held, leaseFile); }
+            }
+            options.onBeforeSpawn();
+            return { candidate };
+          };
+          if (transport === 'sidecar-competing') {
+            await refuseReceiptWrite(() => sidecar.runUnitSidecar(request));
+            assert.strictEqual(providerCalls, 0);
+          }
+          return sidecar.runUnitSidecar(request);
+        }
+        publish().catch(error => { console.error(error); process.exitCode = 1; });
+      `, path.join(__dirname, 'forge-unit-sidecar.js'), path.join(__dirname, 'forge-delivery.js'),
+      cwd, milestone, dispatch, summary, resultFile, transport, JSON.stringify(selected)], { cwd, encoding: 'utf8', timeout: 20000 });
+      return { child, resultFile };
+    };
+    const previous = publish('previous-publication', 'Fixture summary', undefined, 'artifact-retry');
+    assert.strictEqual(previous.child.status, 0, previous.child.stderr);
+    const repaused = loop.advance(reopened.snapshot, 'pause', { ...request, host_runtime: 'codex' });
+    assert.strictEqual(repaused.lifecycle, 'paused', JSON.stringify(repaused));
+    const latest = loop.advance(repaused.snapshot, 'resume', resume);
+    const latestSelection = latest.controller_result.details.resumed_publication;
+    assert.strictEqual(latest.outcome, 'dispatch_required', JSON.stringify(latest));
+    assert.strictEqual(latest.snapshot.step_count, first.snapshot.step_count);
+    assert.strictEqual(completeCli(latest.snapshot).reason_code, 'execution-resume-delivery-required', 'old valid output is not a fresh publication');
+    const stale = publish('previous-publication', 'Fixture summary', previous.resultFile);
+    assert.strictEqual(stale.child.status, 1);
+    assert.match(stale.child.stderr, /execution-resume-delivery-required/);
+    for (const invalid of ['wrong-workflow', 'missing-host', 'missing-selection']) {
+      const refused = publish(invalid, 'Fixture summary', undefined, invalid, invalid === 'missing-selection' ? null : latestSelection);
+      assert.strictEqual(refused.child.status, 1);
+      assert.match(refused.child.stderr, /execution-resume-delivery-required/);
+      assert.match(refused.child.stderr, /provider_called: false/);
+      assert(!fs.existsSync(refused.resultFile + '.receipt.json'));
+    }
+    fs.writeFileSync(path.join(cwd, '.gsd', 'forge-prefs.jsonc'), JSON.stringify({
+      tier_models: Object.fromEntries(['light', 'standard', 'heavy', 'max'].map(tier => [tier, ['claude-sonnet-5']])),
+    }));
+    const fresh = publish('current-publication', 'Fixture summary', undefined, 'sidecar-competing', latestSelection);
+    assert.strictEqual(fresh.child.status, 0, fresh.child.stderr);
+    const replay = publish('current-publication', 'Fixture summary', fresh.resultFile, 'sidecar-replay', latestSelection);
+    assert.strictEqual(replay.child.status, 0, replay.child.stderr);
+    const completed = completeCli(latest.snapshot);
+    assert.strictEqual(completed.outcome, 'completed', JSON.stringify(completed));
+    const latestKey = latest.controller_result.details.transaction.idempotency_key;
+    const committed = controller.lookupRecord(cwd, 'transaction', latestKey + ':complete');
+    assert.strictEqual(committed.phase, 'committed');
+    assert.strictEqual(committed.result.resumed_publication.begin_key, latestKey);
+    assert.strictEqual(committed.result.resumed_publication.dispatch_id, 'current-publication');
+    assert.strictEqual(committed.result.resumed_publication.artifacts.length, 3);
+    assert.strictEqual(completeCli(latest.snapshot).outcome, 'completed', 'committed replay does not need a live lease');
+    const delayed = publish('delayed-publication', 'Delayed summary', undefined, 'sidecar', latestSelection);
+    assert.strictEqual(delayed.child.status, 1);
+    assert.match(delayed.child.stderr, /execution-resume-delivery-required/);
+    assert.match(delayed.child.stderr, /provider_called: false/);
+    assert(!fs.existsSync(delayed.resultFile + '.receipt.json'));
+  }
+  {
+    const controller = require('./forge-unit-controller.js');
+    const cwd = setup('win32', 'claude');
+    const request = input(cwd);
+    const initial = loop.create({ mode: 'step', workflow_id: 'slice-drift', host_runtime: 'claude' });
+    const first = loop.advance(initial, 'next', request);
+    assert.strictEqual(first.unit.key, 'execute-task/T01');
+    // An intervening STATE update cannot retarget an old T01 BEGIN to another slice.
+    state.updateFields(cwd, milestone, { active_slice: 'S02' });
+    const paused = loop.advance(first.snapshot, 'pause', request);
+    assert.strictEqual(paused.lifecycle, 'paused');
+    const events = controller.eventsFile(cwd, milestone), before = fs.readFileSync(events);
+    const beforeState = fs.readFileSync(state.statePath(cwd, milestone));
+    const resumed = loop.advance(paused.snapshot, 'resume', { ...request, resume_intent: 'execute' });
+    assert.strictEqual(resumed.reason_code, 'execution-resume-boundary-invalid');
+    assert.deepStrictEqual(fs.readFileSync(events), before);
+    assert.deepStrictEqual(fs.readFileSync(state.statePath(cwd, milestone)), beforeState);
+    assert.strictEqual(controller.lookupRecord(cwd, 'transaction', controller.resumedBeginKey(paused.boundary.idempotency_key)), null);
+  }
 
   // A second owner cannot convert an active lease into a new dispatch.
   const contested = setup('win32', 'claude');

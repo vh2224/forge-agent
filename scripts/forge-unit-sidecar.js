@@ -1004,10 +1004,12 @@ function verifyPlanValidationEvidence(evidence, marker) {
       || !Array.isArray(evidence.task_ids) || source.task_plans.length !== evidence.task_ids.length) invalid('source does not follow task_ids');
   return evidence;
 }
-// The shared strict admission of returned bytes under the trusted scope.
-function admitReturnedPlan(request, root, slicePlan, taskPlans, extra = {}) {
+// Fresh return uses admission rules. Only a caller replaying stored admission
+// evidence can select a structural recheck of its exact bytes.
+function admitReturnedPlan(request, root, slicePlan, taskPlans, { replay = false, ...extra } = {}) {
   try {
-    return planApi().validateNewSlicePlan({ slice_plan: { content: slicePlan },
+    const api = planApi(), validate = replay ? api.validateSlicePlanStructure : api.validateNewSlicePlan;
+    return validate({ slice_plan: { content: slicePlan },
       task_plans: taskPlans.map(plan => ({ id: plan.id, content: plan.content })) }, planScope(request, root));
   } catch (error) {
     if (error && typeof error === 'object') Object.assign(error, { diagnostic: { reason: 'validator-failed' }, stage: 'plan-admission' }, extra);
@@ -1078,7 +1080,7 @@ function nativePlanArtifactOrigin(request, root, options = {}) {
   } else planApi().assertSliceGeneration(root, planScope(request, root));
   return { begin, generation, checksum: controller.recordChecksum(begin) };
 }
-function admitNativeArtifactPlan(request, record, root) {
+function admitNativeArtifactPlan(request, record, root, options) {
   const artifacts = record.artifacts || record.result?.artifacts;
   const loc = locations(request), expected = loc.required[0];
   if (!Array.isArray(artifacts) || artifacts.length !== 1 || artifacts[0].path !== expected || typeof artifacts[0].content !== 'string') {
@@ -1089,7 +1091,7 @@ function admitNativeArtifactPlan(request, record, root) {
     if (source.status !== 'ok') planRefusal('plan-validation-source-mismatch', 'native plan task source is absent or unreadable');
     return { id, content: source.content };
   });
-  const admission = admitReturnedPlan(request, root, slice, tasks);
+  const admission = admitReturnedPlan(request, root, slice, tasks, options);
   for (const source of admission.source.task_plans) {
     const observed = planApi().readOwnerTaskPlan(root, { milestone: request.milestoneId, slice: request.sliceId, task: source.id });
     if (observed.status !== 'ok' || observed.sha256 !== source.sha256) planRefusal('plan-validation-source-mismatch', 'native task sources changed during admission');
@@ -1129,7 +1131,8 @@ function verifyNativeArtifactPlanPublication(request, record, root) {
   const origin = nativePlanArtifactOrigin(request, root, { replay: true });
   if (proof.begin_key !== origin.begin.idempotency_key || proof.begin_checksum !== origin.checksum
       || canonicalDigest(proof.generation) !== canonicalDigest(origin.generation)) invalid('native admission belongs to another real begin');
-  const checked = planApi().verifyPlanValidation(proof.validation, origin.generation), admission = admitNativeArtifactPlan(request, record, root);
+  const checked = planApi().verifyPlanValidation(proof.validation, origin.generation);
+  const admission = admitNativeArtifactPlan(request, record, root, { replay: true });
   const current = planApi().buildPlanValidation(origin.generation, admission, { validatedAt: checked.validated_at });
   if (canonicalDigest(current) !== canonicalDigest(checked)) planRefusal('plan-validation-source-mismatch', 'native plan source bytes changed since admission');
   return admission;
@@ -1186,9 +1189,9 @@ function assertPlanGenerationPublication(request, record, root) {
       planRefusal('plan-validation-source-mismatch', 'an artifact is not the admitted byte content');
     }
   }
-  // Independent re-admission of exactly those bytes: digests alone never authorize.
+  // Recompute the admitted structure of exactly those bytes. Digests alone never authorize.
   const admission = admitReturnedPlan(request, root, byPath.get(evidence.source.slice_plan.path).content,
-    evidence.source.task_plans.map(entry => ({ id: entry.id, content: byPath.get(entry.path).content })));
+    evidence.source.task_plans.map(entry => ({ id: entry.id, content: byPath.get(entry.path).content })), { replay: true });
   if (admission.semantic_sha256 !== evidence.semantic_sha256 || admission.graph_sha256 !== evidence.graph_sha256
       || canonicalDigest(admission.source) !== canonicalDigest(evidence.source)
       || canonicalDigest(admission.task_ids) !== canonicalDigest(evidence.task_ids)) {
@@ -1227,6 +1230,7 @@ function materialize(request, record, publicationGuard, publicationLock, options
   return require('./forge-artifact-reconciliation').withOwnerLock(root, () => {
   assertMilestoneDispatchOpen(request);
   publicationGuard?.();
+  assertResumedArtifactPublisher(request, record, root);
   // Issue 343 U0c: a new plan-slice generation publishes only its admitted bytes.
   assertPlanGenerationPublication(request, record, root);
   assertMilestoneDeliveryReplay(request, record, record.verification_successor && options.verificationSuccessor
@@ -1325,6 +1329,63 @@ function artifactFingerprint(request) {
   return request.partialContinuation === undefined ? base : hash(JSON.stringify({ base, partialContinuation: request.partialContinuation }));
 }
 
+function resumedArtifactPublisher(request, root, fingerprint, operation = 'validateResumedPublisher', preProvider = true, receipt) {
+  try {
+    if (!request.milestoneId || request.unitType === 'memory-extract') {
+      if (request.resumedPublication !== undefined) fail('execution-resume-delivery-required');
+      return null;
+    }
+    return require('./forge-unit-controller')[operation](root, {
+      unit: unitLabel(request, request.unitType === 'review-fix' ? locations(request) : undefined), milestone: request.milestoneId, slice: request.sliceId,
+      workflow_id: request.workflowId, host_runtime: request.route?.host_runtime,
+      dispatch_id: request.dispatchId, fingerprint, source: 'artifact-receipt', selected_begin: request.resumedPublication,
+    }, receipt);
+  } catch (error) {
+    if (preProvider) error.provider_called = false;
+    throw error;
+  }
+}
+function writeStartedArtifactReceipt(request, root, fingerprint, file, record, pretty = false) {
+  const write = binding => {
+    if (binding) record = { ...record, resumed_publication_binding: binding };
+    const serialized = pretty ? JSON.stringify(record, null, 2) + '\n' : JSON.stringify(record);
+    if (record.preparation_code_state && Buffer.byteLength(serialized) > 8 * 1024 * 1024) fail('preparation-code-state-bound');
+    fs.writeFileSync(file, serialized, { flag: 'wx', mode: 0o600 });
+  };
+  const binding = resumedArtifactPublisher(request, root, fingerprint, 'registerResumedPublisher', true, { file, write });
+  if (!binding) write(null);
+  return record;
+}
+function assertResumedArtifactPublisher(request, record, root) {
+  const expected = resumedArtifactPublisher(request, root, artifactFingerprint(request), 'validateResumedPublisher', false);
+  const binding = record.resumed_publication_binding;
+  if (!binding && !expected) return;
+  if (!binding || !expected || binding.fingerprint !== record.fingerprint
+      || hash(JSON.stringify(binding)) !== hash(JSON.stringify(expected))) fail('execution-resume-delivery-required');
+  require('./forge-unit-controller').assertResumedPublisher(root, binding);
+  const receiptFile = artifactAttemptFiles(request).receiptFile;
+  const read = require('./forge-autonomy-sources').readBoundedStableFile(receiptFile, 16 * 1024 * 1024);
+  if (read.error || read.stat.nlink !== 1) fail('execution-resume-delivery-required');
+  let saved;
+  try { saved = JSON.parse(read.buffer); } catch { fail('execution-resume-delivery-required'); }
+  const projection = value => ({ phase: value?.phase, fingerprint: value?.fingerprint, dispatch_id: value?.dispatch_id,
+    binding: value?.resumed_publication_binding, result: value?.result, artifacts: value?.artifacts });
+  if (saved?.phase !== 'ready' || JSON.stringify(projection(saved)) !== JSON.stringify(projection(record))) fail('execution-resume-delivery-required');
+}
+function sealResumedArtifactPublisher(request, record, result, guard) {
+  if (!record.resumed_publication_binding || record.phase !== 'ready' || result.status !== 'done') return;
+  const root = fs.realpathSync.native(request.contextRoot || request.cwd);
+  const controller = require('./forge-unit-controller');
+  const seal = () => {
+    assertResumedArtifactPublisher(request, record, root);
+    const terminal = hash(JSON.stringify({ fingerprint: record.fingerprint, dispatch_id: record.dispatch_id,
+      result: record.result, artifacts: record.artifacts }));
+    controller.sealResumedPublisher(root, record.resumed_publication_binding, terminal, record.artifacts);
+  };
+  if (guard) require('./forge-owner-transport-window').withPublicationContext(root, guard, seal);
+  else seal();
+}
+
 function artifactAttemptFiles(request) {
   const cwd = fs.realpathSync.native(request.cwd);
   const root = fs.realpathSync.native(request.contextRoot || cwd);
@@ -1367,6 +1428,7 @@ function beginArtifactAttemptInsideOwnerWindow(request) {
   const files = artifactAttemptFiles(request);
   const fingerprint = artifactFingerprint(request);
   if (!request.dispatchId || !request.workflowId) fail('dispatch-identity-required');
+  resumedArtifactPublisher(request, files.root, fingerprint);
   if (fs.existsSync(files.receiptFile)) {
     const record = JSON.parse(fs.readFileSync(files.receiptFile, 'utf8'));
     if (record.fingerprint !== fingerprint) fail('dispatch-identity-conflict');
@@ -1391,7 +1453,8 @@ function beginArtifactAttemptInsideOwnerWindow(request) {
   const retainedRequest = require('./forge-request-retention').retain(request);
   const preparationCodeState = request.scope === 'standalone-task' && request.route?.worker_mode === 'native'
     ? require('./forge-owner-transport-window').retainPreparationCodeState(request) : null;
-  const record = { phase: 'started', fingerprint, dispatch_id: request.dispatchId, before,
+  const record = writeStartedArtifactReceipt(request, files.root, fingerprint, files.receiptFile, {
+    phase: 'started', fingerprint, dispatch_id: request.dispatchId, before,
     retained_request: retainedRequest,
     recovery_identity_sha256: recoveryIdentity(request),
     ...(request.ownerBroker ? { broker_manifest_sha256: require('./forge-artifact-reconciliation').assertBroker(request.ownerBroker).manifest_sha256,
@@ -1403,10 +1466,7 @@ function beginArtifactAttemptInsideOwnerWindow(request) {
     input_pending_questions: request.pending_questions || [],
     request_fingerprint: request.preparationRequestFingerprint || null,
     preparation_identity: request.preparationIdentity || null,
-    route: request.route, route_identity: routeIdentity(request.route, request.unitType), provider_called: false };
-  const serialized = JSON.stringify(record, null, 2) + '\n';
-  if (record.preparation_code_state && Buffer.byteLength(serialized) > 8 * 1024 * 1024) fail('preparation-code-state-bound');
-  fs.writeFileSync(files.receiptFile, serialized, { flag: 'wx', mode: 0o600 });
+    route: request.route, route_identity: routeIdentity(request.route, request.unitType), provider_called: false }, true);
   return { state: 'started', record, loc, files, fingerprint };
 }
 
@@ -1414,6 +1474,10 @@ async function replayArtifactAttempt(request) {
   const attempt = beginArtifactAttempt(request);
   if (attempt.state !== 'ready') return { replayed: false, attempt };
   const result = await publishReadyRecord(request, attempt.record);
+  if (request.ownerBroker) {
+    require('./forge-artifact-reconciliation').assertBroker(request.ownerBroker).verify({ canonicalArtifacts: attempt.record.artifacts || [] });
+    sealResumedArtifactPublisher(request, attempt.record, result);
+  }
   json(attempt.files.resultFile, result);
   return { replayed: true, provider_called: false, result, record: attempt.record };
 }
@@ -1459,6 +1523,7 @@ async function acceptArtifactResult(request, rawResult, metadata = {}) {
   try {
     const accepted = await acceptArtifactResultCore(request, rawResult, metadata, guard);
     broker.verify({ canonicalArtifacts: accepted.record.artifacts || [] });
+    sealResumedArtifactPublisher(request, accepted.record, accepted.result, guard);
     return accepted;
   } finally { guard.release(); }
 }
@@ -1467,6 +1532,7 @@ async function acceptArtifactResultCore(request, rawResult, metadata = {}, publi
   const loc = locations(request);
   const files = artifactAttemptFiles(request);
   const fingerprint = artifactFingerprint(request);
+  resumedArtifactPublisher(request, files.root, fingerprint, 'validateResumedPublisher', false);
   if (!fs.existsSync(files.receiptFile)) fail('artifact-attempt-not-started');
   const existing = JSON.parse(fs.readFileSync(files.receiptFile, 'utf8'));
   if (existing.fingerprint !== fingerprint) fail('dispatch-identity-conflict');
@@ -1554,6 +1620,7 @@ async function acceptArtifactResultCore(request, rawResult, metadata = {}, publi
   const pendingQuestions = require('./forge-interaction').mergePendingQuestions(request.pending_questions || [], rawResult.questions || []);
   const record = { phase: 'ready', fingerprint, dispatch_id: request.dispatchId,
     ...(existing.retained_request ? { retained_request: existing.retained_request } : {}),
+    ...(existing.resumed_publication_binding ? { resumed_publication_binding: existing.resumed_publication_binding } : {}),
     ...(planContract ? { plan_contract: planContract } : {}),
     ...(nativeAdmission ? { [NATIVE_PLAN_ADMISSION_FIELD]: nativeAdmission } : {}), pending_questions: pendingQuestions,
     input_pending_questions: request.pending_questions || [],
@@ -1968,6 +2035,7 @@ async function publishReadyRecord(request, record, publicationGuard, publication
     });
     result = { ...result, transport_telemetry: { ...result.transport_telemetry, calibration_commit: outcome } };
   }
+  if (!request.ownerBroker) sealResumedArtifactPublisher(request, record, result, publicationLock);
   return result;
 }
 async function publishReadyRecordCore(request, record, publicationGuard, publicationLock, options = {}) {
@@ -2838,6 +2906,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   let transportReturned = false;
   let partialFixResult = false;
   let recoveryReady = runtime.assertRecoveryReady;
+  let resumedPublication;
+  let resumedTransportEntered = false;
   // Phase observer (bound below once the unit identity is validated). It only
   // reads: no durable write, no announcer stage, errors never reach the unit.
   let notifyPhase = () => {};
@@ -2852,6 +2922,22 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   // The typed pre-provider refusal raised by this attempt's own last launch hook, kept so that an
   // adapter that rewraps foreign exceptions of its packaging step cannot erase it (see the catch).
   let packagingRefusal = null;
+  const assertResumedLaunch = () => {
+    try {
+      const expected = resumedArtifactPublisher(r, root, fingerprint);
+      if (expected) {
+        if (!resumedPublication) fail('execution-resume-delivery-required');
+        require('./forge-unit-controller').assertResumedPublisher(root, resumedPublication);
+      }
+    } catch (refusal) {
+      if (refusal.code === 'execution-resume-delivery-required') {
+        // Once a launch passed, do not erase evidence from that prior call.
+        refusal.provider_called = transportReturned ? true : resumedTransportEntered ? 'unknown' : false;
+        packagingRefusal = refusal;
+      }
+      throw refusal;
+    }
+  };
   const admitFinalLaunch = () => {
     try {
       require('./forge-protected-owner-activity').assertPreflightAdmission();
@@ -2861,6 +2947,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       // Issue 343 U0c: beside the live last-spawn admission, the read-only recheck of the
       // enrolled plan-slice generation of a milestone execute-task, immediately before spawn.
       if (transport.mode === 'execute') assertExecutionPlanGeneration(r, root);
+      assertResumedLaunch();
     } catch (refusal) {
       if ((admissionRefusal(refusal) || planGenerationRefusal(refusal)) && refusal.provider_called === false) packagingRefusal = refusal;
       throw refusal;
@@ -2878,6 +2965,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     else admitTaskLaunch();
     // Issue 343 U0c: the same read-only generation recheck at every actual execute entry.
     if (transport.mode === 'execute') assertExecutionPlanGeneration(r, root);
+    assertResumedLaunch();
     // Issue 343 U3b: a cohort member's complete seam again at its launch (claim, begin and lease,
     // physical map and plan view), before any provider: a refusal here called none.
     if (member) {
@@ -2982,6 +3070,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   const memoryContract = transport.mode === 'memory' ? memoryEvidenceContract(r, loc.sourceUnit) : null;
   const legacyFingerprint = artifactFingerprint(r);
   const fingerprint = memoryContract ? memoryRequestFingerprint(legacyFingerprint, memoryContract) : legacyFingerprint;
+  resumedArtifactPublisher(r, root, fingerprint);
   let receiptFile = `${resultFile}.receipt.json`;
   if (runtime.verificationSuccessor !== undefined) {
     if (runtime.verification !== undefined) fail('verification-successor-policy-mixing');
@@ -3004,10 +3093,15 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     try { runtime.onPhase(Object.freeze(record)); } catch { /* observer errors never affect the unit */ }
   };
   // Publication seam: one observer call, then the unchanged canonical publication.
-  const publish = (record, publicationGuard) => {
+  const publish = async (record, publicationGuard) => {
     notifyPhase('publishing');
-    return publishReadyRecord(publicationRequest, record, publicationGuard, undefined,
+    const published = await publishReadyRecord(publicationRequest, record, publicationGuard, undefined,
       verificationSuccessor ? { verificationSuccessor: runtime.verificationSuccessor, receiptFile } : {});
+    if (record.resumed_publication_binding && publicationRequest.ownerBroker) {
+      require('./forge-artifact-reconciliation').assertBroker(publicationRequest.ownerBroker).verify({ canonicalArtifacts: record.artifacts || [] });
+      sealResumedArtifactPublisher(publicationRequest, record, published);
+    }
+    return published;
   };
   const completed = result => notifyPhase(result?.status === 'partial' ? 'waiting'
     : result?.status === 'blocked' ? 'failed' : 'completed',
@@ -3589,7 +3683,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     ? require('./forge-request-retention').retain(r) : null;
   const startedAt = new Date().toISOString();
   // Exclusive creation arbitrates concurrent invocations of the same attempt.
-  fs.writeFileSync(receiptFile, JSON.stringify({ phase: 'started', fingerprint, dispatch_id: dispatchId, before, started_at: startedAt,
+  const startedReceipt = writeStartedArtifactReceipt(r, root, fingerprint, receiptFile, {
+    phase: 'started', fingerprint, dispatch_id: dispatchId, before, started_at: startedAt,
     ...(retainedRequest ? { retained_request: retainedRequest } : {}),
     recovery_identity_sha256: recoveryIdentity(r), route, ...(verificationSeal ? { verification_seal: verificationSeal } : {}),
     ...(planGeneration ? { plan_generation: planGeneration } : {}),
@@ -3600,8 +3695,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     request_fingerprint: r.preparationRequestFingerprint || null,
     preparation_identity: r.preparationIdentity || null,
     ...(fix ? { kind: 'review-fix', review_fix_identity: fix.brief.identity, reset_state_file: fix.stateFile,
-      route_identity: routeIdentity(route, r.unitType), review_snapshot: fix.reviewSnapshot } : {}) }),
-  { flag: 'wx', mode: 0o600 });
+      route_identity: routeIdentity(route, r.unitType), review_snapshot: fix.reviewSnapshot } : {}) });
+  resumedPublication = startedReceipt.resumed_publication_binding;
   await event('started', null, null, false, fix ? { boundary: loc.reviewFix.boundary, items_total: fix.items.length } : null);
   const dispatchEvent = require('./forge-dispatch-event').buildDispatchEvent({
     unit: label,
@@ -3663,9 +3758,12 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       // retention and calibration afterwards. Its final spawn hook rechecks the same
       // live owner boundary after all of that work, immediately before spawn.
       admitFinalLaunch();
+      // Codex packages again with the server thread ID, directly before turn/start.
+      if (resumedPublication && packaged.final_evidence?.transport === 'app-server'
+          && packaged.final_evidence.request?.status === 'observed') resumedTransportEntered = true;
       return observed;
     },
-    onBeforeSpawn: admitFinalLaunch,
+    onBeforeSpawn: () => { admitFinalLaunch(); resumedTransportEntered = Boolean(resumedPublication); },
     hostRuntime: route.host_runtime, sidecarDeclared: true, model,
     effort: route.effort, timeoutSecs: ceilingFromRoute(route).seconds, resultFile, dispatchId,
     constraints: r.constraints || { auto_commit: false, deploy: false },
@@ -4059,9 +4157,11 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
         const saved = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
         if (!Object.hasOwn(saved, 'plan_generation')) planRefusal('plan-generation-marker-missing', 'the started receipt carries no plan_generation', { provider_called: true });
         const marker = verifyPlanGenerationMarker(saved.plan_generation, r, saved, root);
-        const admission = admitReturnedPlan(r, root, result.slice_plan.content, result.task_plans, { provider_called: true });
+        const replay = Object.hasOwn(saved, 'plan_validation');
+        if (replay) verifyPlanValidationEvidence(saved.plan_validation, marker);
+        const admission = admitReturnedPlan(r, root, result.slice_plan.content, result.task_plans, { replay, provider_called: true });
         const evidence = buildPlanValidationEvidence(marker, admission);
-        if (Object.hasOwn(saved, 'plan_validation')) {
+        if (replay) {
           if (canonicalDigest(saved.plan_validation) !== canonicalDigest(evidence)) {
             planRefusal('plan-validation-invalid', 'the receipt already carries other plan_validation evidence', { provider_called: true });
           }
@@ -4224,7 +4324,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     // that wrap reports no prompt I/O failure: the original typed refusal (code, provider_called
     // false, stage, layer) is restored. A prompt I/O failure without a recorded refusal stays as is.
     if (packagingRefusal && error !== packagingRefusal && error?.provider_called !== true
-        && error?.code === require('./forge-claude-sidecar').CLAUDE_SIDECAR_REASON_CODES.PROMPT_IO) error = packagingRefusal;
+        && (error?.code === require('./forge-claude-sidecar').CLAUDE_SIDECAR_REASON_CODES.PROMPT_IO
+          || error?.code === 'execution-resume-delivery-required' && error.code === packagingRefusal.code)) error = packagingRefusal;
     // A heartbeat proves a local process, not provider acceptance. A timeout
     // without adapter evidence stays unknown; an explicit pre-spawn refusal is false.
     providerCalled = typeof error.provider_called === 'boolean' ? error.provider_called

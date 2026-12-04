@@ -296,7 +296,9 @@ function resume(state, input, orchestrate) {
   if (state.lifecycle !== 'paused' || !state.boundary) return publicResult('resume', state, 'blocked', 'boundary-missing', 'stop', null);
   if (!own(input, 'response') && input.resume_intent === undefined) return publicResult('resume', state, 'blocked', ['execute-task', 'complete-slice'].includes(state.current_unit?.type) ? 'execution-resume-intent-required' : 'response-required', 'pause', null);
   const targetHost = host(input.host_runtime || input.hostRuntime || state.host_runtime);
-  const delegated = orchestrate.run('next', { ...delegateInput(input, { ...state, host_runtime: targetHost }), boundary: state.boundary, ...(own(input, 'response') ? { response: input.response } : {}) });
+  const delegated = orchestrate.run('next', { ...delegateInput(input, { ...state, host_runtime: targetHost }), boundary: state.boundary,
+    ...(own(input, 'response') ? { response: input.response } : {}) },
+  input.resume_intent === 'execute' ? { workflow: workflowOf(state) } : undefined);
   if (delegated.outcome !== 'completed') {
     return publicResult('resume', state, delegated.outcome === 'failed' ? 'failed' : 'blocked', delegated.reason_code || 'resume-refused', 'pause', delegated);
   }

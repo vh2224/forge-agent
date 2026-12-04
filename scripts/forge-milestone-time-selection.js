@@ -165,9 +165,23 @@ function producerProof(owner, milestone, suffix) {
   const committed = (r, action) => !!r && r.action === action && r.phase === 'committed' && r.milestone === milestone && r.unit?.key === unit;
   if (!begin) return { status: 'absent', key };
   if (!committed(begin, 'begin')) return { status: 'open', key };
-  const complete = c.lookupRecord(owner, 'transaction', key + ':complete');
-  if (!committed(complete, 'complete') || complete.result?.status !== 'succeeded') return { status: 'open', key };
-  return { status: 'complete', key, frozen_at: begin.created_at };
+  let attempt = begin;
+  const seen = new Set();
+  while (!seen.has(attempt.idempotency_key)) {
+    seen.add(attempt.idempotency_key);
+    const complete = c.lookupRecord(owner, 'transaction', attempt.idempotency_key + ':complete');
+    if (committed(complete, 'complete') && complete.result?.status === 'succeeded'
+        && complete.lease_generation === attempt.lease_generation && complete.owner_digest === attempt.owner_digest
+        && complete.host_runtime === attempt.host_runtime) return { status: 'complete', key, frozen_at: begin.created_at };
+    if (complete) break;
+    const successors = [c.dispatchPauseKey(attempt), attempt.idempotency_key + ':needs-input']
+      .map(pause => c.lookupRecord(owner, 'transaction', c.resumedBeginKey(pause)))
+      .filter(resumed => committed(resumed, 'begin')
+        && c.resumedPauseOrigin(owner, resumed)?.begin.idempotency_key === attempt.idempotency_key);
+    if (successors.length !== 1) break;
+    [attempt] = successors;
+  }
+  return { status: 'open', key };
 }
 // Only records whose frozen producer basis matches a real committed estimate are
 // proposals; the head is the latest one no other proven record names as predecessor.

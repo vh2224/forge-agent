@@ -423,7 +423,10 @@ function complete(inputValue, options) {
     if (key.startsWith('forge-orchestrate-resume-execution:') && !forgeController.lookupRecord(input.cwd, 'transaction', key + ':complete')) {
       const completedAt = typeof options?.now === 'function' ? options.now() : options?.now ?? Date.now();
       if (selected.type !== 'execute-task') {
-        forgeController.verifyCompletedAttempt(input.cwd, begun, options);
+        // Fresh restarted non-task dispatches verify their canonical owner
+        // publication inside the transaction fence. Older and partial attempts
+        // retain the live stopped-process and root proof below.
+        if (!begun.resumed_pause?.publication_required) forgeController.verifyCompletedAttempt(input.cwd, begun, options);
       } else {
       const proof = require('./forge-milestone-time-clock').readHistoricalTaskDelivery({ cwd: input.cwd, milestone: input.milestone,
         slice: begun.after.state.active_slice, task: selected.id, completedAt });
@@ -605,8 +608,7 @@ function pauseCurrent(inputValue, options = {}) {
       || binding.owner_digest !== begun.owner_digest) return refused('unit-identity-mismatch');
   // Issue 343 U1: a batch member is never paused (and later resumed) as a single unit.
   if (begun.batch) return refused('batch-member-operation-deferred');
-  const key = 'forge-orchestrate-pause:' + checksum({ milestone: begun.milestone, unit: begun.unit.key,
-    begin_key: begun.idempotency_key, generation: begun.lease_generation });
+  const key = forgeController.dispatchPauseKey(begun);
   const txOptions = { ...options, ...(input.prefsReader ? { prefsReader: input.prefsReader } : {}) };
   try {
     let paused = forgeController.lookupRecord(input.cwd, 'transaction', key);
@@ -639,6 +641,13 @@ function next(inputValue, options = {}) {
   if (own(inputValue, 'pause_current')) return pauseCurrent(inputValue, options);
   const input = normalizeInput(inputValue);
   if (!input.milestone) return nextInside(inputValue, options);
+  if (input.resume_intent !== undefined && (input.resume_intent !== 'execute' || input.response !== undefined)) {
+    return resumeExecution(input, options);
+  }
+  if (input.response !== undefined && input.boundary && input.resume_intent === undefined) {
+    const rejected = rejectedPauseResponse(input);
+    if (rejected) return rejected;
+  }
   // Before any time read or selection: the boundary output is what they observe.
   const prepared = prepareTimeOptions(input, options);
   return withPrepared(nextTimed(inputValue, input, options), prepared);
@@ -691,16 +700,15 @@ function nextInside(inputValue, options) {
   options = { ...(options || {}) };
   if (!options.inventoryReader && input.prefsReader && input.inventory) options.inventoryReader = () => input.inventory;
   if (!input.milestone) throw error('invalid-request', 'milestone é obrigatório para next');
+  // Selection and resumed admission must measure the same actual CODE_DIR.
+  if (input.code) options.timeOptionsCode = input.code;
+  else delete options.timeOptionsCode;
   if (input.resume_intent !== undefined) return resumeExecution(input, options);
   if (input.response !== undefined && !input.boundary) {
     const result = base('next', 'blocked', 'needs-input-boundary', input);
     return result;
   }
   if (input.response !== undefined && input.boundary) return resumeResponse(input, options);
-  // The same CODE_DIR locator reaches selection and the mutating guard, so both
-  // derive the estimate key from one owner capture.
-  if (input.code) options.timeOptionsCode = input.code;
-  else delete options.timeOptionsCode;
   // Issue 343 U1: only the loop's auto mode (a trusted in-process option, never JSON) asks the
   // controller for the cohort enumeration of an execute-task selection.
   const auto = !!options.workflow && typeof options.workflow === 'object' && options.workflow.mode === 'auto';
@@ -887,20 +895,29 @@ function resumeExecution(input, options = {}) {
   if (!boundary?.idempotency_key || !selected?.key) return refuse('execution-resume-boundary-invalid');
   try {
     durableBoundary(input, boundary);
-    const paused = forgeController.lookupRecord(input.cwd, 'transaction', boundary.idempotency_key);
-    if (!paused || paused.action !== 'pause' || paused.phase !== 'committed' || paused.milestone !== input.milestone
-        || paused.unit.key !== selected.key || boundary.milestone !== input.milestone) return refuse('execution-resume-boundary-invalid');
-    const partial = paused.result?.output?.partial_attempt;
-    // Non-executor input-only pauses retain their response-only contract.
-    if (!partial && !['execute-task', 'complete-slice'].includes(selected.type)) return refuse('execution-resume-boundary-invalid');
-    const slice = paused.after.state.active_slice, sliceScoped = /slice|plan-check|execute-task/.test(selected.type);
+    const origin = forgeController.readPauseOrigin(input.cwd, boundary.idempotency_key);
+    if (!origin || origin.kind === 'question' || origin.paused.milestone !== input.milestone
+        || origin.paused.unit.key !== selected.key || boundary.milestone !== input.milestone) return refuse('execution-resume-boundary-invalid');
+    const { begin: original, paused } = origin;
+    const slice = original.after.state.active_slice, sliceScoped = /slice|plan-check|execute-task/.test(selected.type);
     if (sliceScoped && (typeof slice !== 'string' || !/^S\d{2,}$/.test(slice))) return refuse('execution-resume-boundary-invalid');
-    const key = 'forge-orchestrate-resume-execution:' + boundary.idempotency_key, completeKey = key + ':complete';
+    const key = forgeController.resumedBeginKey(boundary.idempotency_key), completeKey = key + ':complete';
     let prior = forgeController.lookupRecord(input.cwd, 'transaction', key);
-    let finished = forgeController.lookupRecord(input.cwd, 'transaction', completeKey);
+    const finished = forgeController.lookupRecord(input.cwd, 'transaction', completeKey);
     const txOptions = { ...options, ...(input.prefsReader ? { prefsReader: input.prefsReader } : {}) };
+    const workflow = original.workflow_binding;
+    if (workflow) {
+      if (options.workflow && (options.workflow.workflow_id !== workflow.workflow_id || options.workflow.mode !== workflow.mode))
+        return refuse('unit-identity-mismatch');
+      txOptions.workflow = { mode: workflow.mode, workflow_id: workflow.workflow_id };
+    } else delete txOptions.workflow;
+    if (prior && forgeController.resumedPauseOrigin(input.cwd, prior)?.paused.idempotency_key !== paused.idempotency_key) {
+      return refuse('unit-identity-mismatch');
+    }
     if (finished) {
       if (finished.action !== 'complete' || finished.result?.status !== 'succeeded' || finished.unit.key !== selected.key || finished.milestone !== input.milestone || finished.host_runtime !== input.host_runtime
+          || !prior || prior.phase !== 'committed' || finished.lease_generation !== prior.lease_generation
+          || finished.host_runtime !== prior.host_runtime || finished.owner_digest !== prior.owner_digest
           || finished.owner_digest !== 'sha256:' + crypto.createHash('sha256').update(input.owner_token.normalize('NFC').trim()).digest('hex')) return refuse('unit-identity-mismatch');
       if (finished.phase !== 'committed') forgeController.resume(input.cwd, { idempotency_key: completeKey, owner_token: input.owner_token, generation: finished.lease_generation }, txOptions);
       forgeController.handoff(input.cwd, { unit: selected.key, next_host_runtime: input.host_runtime }, txOptions);
@@ -908,30 +925,56 @@ function resumeExecution(input, options = {}) {
       result.boundary = forgeController.lookupRecord(input.cwd, 'boundary', selected.key); return result;
     }
     if (!prior) forgeController.handoff(input.cwd, { unit: selected.key, next_host_runtime: input.host_runtime }, txOptions);
+    const decomposition = original.decomposition_verification;
+    let producer = null, suffix = null;
+    if (selected.type === 'estimate-milestone') {
+      const state = timeSelection.readSelectionState(input.cwd, input.milestone, input.code ? { code: input.code } : {});
+      suffix = state?.key_suffix;
+      producer = estimateProducerBasis(input, { key_suffix: suffix });
+    }
     const begun = forgeController.beginSerial(input.cwd, { milestone: input.milestone, unit: selected.key, ...(sliceScoped ? { slice } : {}), resume_from: paused.idempotency_key, state_patch: { active_slice: slice },
-      host_runtime: input.host_runtime, owner_token: input.owner_token, idempotency_key: key, ...(prior ? { generation: prior.lease_generation } : {}) }, txOptions);
+      host_runtime: input.host_runtime, owner_token: input.owner_token, session: input.session, idempotency_key: key,
+      ...(decomposition ? { decomposition_verification_from: decomposition } : {}),
+      ...(prior ? { generation: prior.lease_generation } : {}) }, txOptions);
     prior = forgeController.lookupRecord(input.cwd, 'transaction', key);
     const result = base('next', 'completed', 'execution-resume-ready', input); result.unit = selected;
     result.state = publicState(forgeState.read(input.cwd, input.milestone));
+    if (decomposition) result.decomposition_verification = decomposition;
     result.details = { resume_execution: true, pending_questions: prior.resumed_pause?.pending_questions || [], transaction: { idempotency_key: key, phase: begun.transaction.phase,
       begin_checksum: checksum(prior), generation: prior.lease_generation, owner_digest: prior.owner_digest,
-      host_runtime: prior.host_runtime, milestone: prior.milestone, unit: prior.unit.key } };
+      host_runtime: prior.host_runtime, milestone: prior.milestone, unit: prior.unit.key,
+      ...(prior.workflow_binding ? { workflow_binding_sha256: prior.event.workflow_binding_sha256 } : {}) } };
+    if (prior.resumed_pause?.publication_required) result.details.resumed_publication = { idempotency_key: key,
+      begin_checksum: result.details.transaction.begin_checksum, generation: prior.lease_generation };
+    if (producer) result.details.time_options = { status: 'estimate-required', key_suffix: suffix, begin_key: key, producer_basis: producer };
     const valid = validatePending(input, result, options);
     if (!valid.ok) return refuse(valid.reason);
     return result;
   } catch (cause) { return attachPlanRefusal(attachTimeRefusal(refuse(cause.code || 'execution-resume-failed'), cause, input, options), cause); }
 }
+function rejectedPauseResponse(input) {
+  try { normalizedResponse(input.response); }
+  catch (cause) { return base('next', 'blocked', cause.code || 'response-invalid', input); }
+  const boundary = input.boundary;
+  if (!boundary?.unit || !boundary.idempotency_key) return base('next', 'blocked', 'needs-input-boundary', input);
+  try {
+    durableBoundary(input, boundary);
+    const origin = forgeController.readPauseOrigin(input.cwd, boundary.idempotency_key);
+    if (!origin || origin.paused.milestone !== input.milestone || origin.paused.unit.key !== unit(boundary.unit)?.key) {
+      return base('next', 'blocked', 'execution-resume-boundary-invalid', input);
+    }
+    if (origin.kind !== 'question') return base('next', 'blocked', 'execution-resume-intent-required', input);
+    return null;
+  } catch (cause) { return base('next', 'blocked', cause.code || 'execution-resume-boundary-invalid', input); }
+}
 function resumeResponse(input, options) {
-  if (['execute-task', 'complete-slice'].includes(unit(input.boundary?.unit)?.type)) return base('next', 'blocked', 'execution-resume-intent-required', input);
-  let response;
-  try { response = normalizedResponse(input.response); } catch (cause) { return base('next', 'blocked', cause.code || 'response-invalid', input); }
+  const rejected = rejectedPauseResponse(input);
+  if (rejected) return rejected;
+  const response = normalizedResponse(input.response);
   const boundary = input.boundary;
   if (!boundary || !boundary.unit || !boundary.idempotency_key) return base('next', 'blocked', 'needs-input-boundary', input);
   let handoff;
   try {
-    durableBoundary(input, boundary);
-    const paused = forgeController.lookupRecord(input.cwd, 'transaction', boundary.idempotency_key);
-    if (paused?.result?.output?.partial_attempt) return base('next', 'blocked', 'execution-resume-intent-required', input);
     handoff = forgeController.handoff(input.cwd, { unit: boundary.unit, next_host_runtime: input.host_runtime }, { prefsReader: input.prefsReader });
     const beginKey = `forge-orchestrate-resume:${boundary.idempotency_key}`;
     const completeKey = `${beginKey}:complete`;
@@ -954,8 +997,8 @@ function resumeResponse(input, options) {
       result.details = { previous_host_runtime: handoff.previous_host_runtime, next_host_runtime: handoff.next_host_runtime };
       return result;
     }
-    let beginRecord = readTransaction(beginKey);
-    const begun = forgeController.beginSerial(input.cwd, { milestone: boundary.milestone || input.milestone, unit: boundary.unit, host_runtime: input.host_runtime, owner_token: input.owner_token, idempotency_key: beginKey }, txOptions);
+    const begun = forgeController.beginSerial(input.cwd, { milestone: boundary.milestone || input.milestone, unit: boundary.unit, host_runtime: input.host_runtime,
+      owner_token: input.owner_token, idempotency_key: beginKey, question_resume_from: boundary.idempotency_key }, txOptions);
     const completed = forgeController.complete(input.cwd, { milestone: boundary.milestone || input.milestone, unit: boundary.unit, host_runtime: input.host_runtime, owner_token: begun.owner_token || input.owner_token, generation: begun.generation || (begun.transaction && begun.transaction.lease_generation), idempotency_key: completeKey, result: { status: 'succeeded', output: response } }, txOptions);
     const result = base('next', 'completed', 'handoff-ready', input);
     result.unit = unit(boundary.unit);

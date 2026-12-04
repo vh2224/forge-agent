@@ -1218,3 +1218,17 @@ A local reboot can end the original Sidecar coordinator without retaining its te
 For an explicitly enrolled Codex Windows Sidecar execution, seal the exact request, binding and coordinator identity before launch with the OS-protected boot key. Administrative retirement requires an authenticated later boot of the same machine and physical roots, an exact live decision, current writer quiescence and a complete remeasurement under the owner fence. Archive the original lock with its durable intent. Resolve pending readback only after fresh validation of the same evidence. A retired dispatch cannot write or publish, and the original `started` receipt, reservation, lease, claim and files stay intact. Ordinary controller admission remains responsible for any new attempt.
 
 The isolated SVN fixture uses the real origin signature and archive transitions with a controlled Windows observation and private key. It checks absence and tampering of the anchor, same boot and reused PID, current writer coverage, retained output, root and reservation drift, interrupted archive readback, and controller admission without dispatch. The reported historical window has no pre-boot anchor. Its reboot and retained timestamps leave the original coordinate binding unproved.
+
+## 2026-12-04 — Require execution declarations at new plan admission (#581)
+
+A verification-only plan with empty `writes` and `expected_output` could be admitted and would then refuse execution. Apply the executor's nonempty declaration requirements at fresh plan admission. Keep the structural and historical checks for existing generations and replays. Use host checks or the verification of a task with real deliverables for work that produces no file.
+
+The local baseline fixture admitted the plan and reproduced both executor refusals. Regression cases check fresh admission, valid declarations, historical structure and the direct plan creators.
+
+## 2026-12-04 — Reopen paused dispatches through the controller (#582)
+
+An operator continuation could be persisted as a successful result for a unit that had only reached its dispatch boundary. The milestone selector could then stop while the completer's artifacts were absent.
+
+Resolve the pause against the committed BEGIN, lease generation, result and published order. A dispatch continuation requires an explicit execution intent. The controller opens the same unit on a fresh lease and preserves its workflow step. For a newly resumed ordinary artifact unit, the Native or Sidecar publisher binds its attempt and successful publication to that BEGIN and lease. Completion verifies the bound publication and rereads the required owner artifacts. The execution and partial continuation paths continue to use their delivery and live inspection checks. Genuine questions retain the answer path.
+
+The isolated milestone fixtures cover refused text with unchanged event bytes, a new lease for the same step, stable replay, stale publication refusal, and CLI completion with evidence from the matching publisher. The local Native fixture uses the supervised invocation boundary. The Sidecar fixture uses canonical artifact publication and readback.
