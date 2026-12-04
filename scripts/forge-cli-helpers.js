@@ -153,10 +153,16 @@ function activateRun(cwd, opts) {
   if (!opts.id || !opts.kind || !opts.session_id) {
     throw new Error('activateRun: id, kind, session_id required');
   }
+  // Bind the run to the host session only when that session is actually observed
+  // (same predicate as `forge-runs --add --observed-owner`). An unobserved session
+  // keeps the previous unbound shape, which needs explicit adoption to be resumed.
+  const observed = ['claude', 'codex'].map(host => runs.observeHostSession(host, opts.session_id))
+    .find(owner => owner && owner.sessionId === opts.session_id);
   const record = runs.add(cwd, {
     id: opts.id,
     kind: opts.kind,
     session_id: opts.session_id,
+    ...(observed ? { host_runtime: observed.hostRuntime, owner_session_source: observed.source } : {}),
     active: true,
     isolation_mode: opts.isolation_mode || 'shared',
     milestone_dir: opts.kind === 'milestone' ? `.gsd/milestones/${opts.id}/` : null,

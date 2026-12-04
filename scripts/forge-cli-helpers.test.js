@@ -68,6 +68,27 @@ try {
   assert.strictEqual(record.id, 'M003');
   assert(personal.readPersonalSnapshot(f.options).works.some(w => w.id === 'M003'));
   assert(fs.existsSync(m3.source));
+  // An unobserved session keeps the unbound shape (adoption stays explicit) ...
+  const savedThread = process.env.CODEX_THREAD_ID, savedCodexSession = process.env.CODEX_SESSION_ID;
+  try {
+    delete process.env.CODEX_THREAD_ID; delete process.env.CODEX_SESSION_ID;
+    assert.strictEqual(record.host_runtime, undefined, 'unobserved session is not bound');
+    assert.strictEqual(runs.unboundResumeRecord(runs.get(f.project, 'M003')), true);
+    // ... while an observed host session is recorded, so later owners can inspect and transfer it.
+    f.work('M005', 'milestone');
+    fs.unlinkSync(path.join(f.project, '.gsd', 'forge', 'runs', 'M005.json'));
+    process.env.CODEX_THREAD_ID = 'synthetic-observed-thread';
+    const bound = helpers.activateRun(f.project, { ...f.options, id: 'M005', kind: 'milestone', session_id: 'synthetic-observed-thread' });
+    assert.strictEqual(bound.host_runtime, 'codex');
+    assert.strictEqual(bound.owner_session_source, 'CODEX_THREAD_ID');
+    assert.strictEqual(runs.knownResumeBinding(runs.get(f.project, 'M005')), true, 'activateRun records a known binding');
+    const mismatch = (f.work('M006', 'milestone'), fs.unlinkSync(path.join(f.project, '.gsd', 'forge', 'runs', 'M006.json')),
+      helpers.activateRun(f.project, { ...f.options, id: 'M006', kind: 'milestone', session_id: 'another-session' }));
+    assert.strictEqual(mismatch.host_runtime, undefined, 'a session other than the observed one is never bound');
+  } finally {
+    if (savedThread === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = savedThread;
+    if (savedCodexSession === undefined) delete process.env.CODEX_SESSION_ID; else process.env.CODEX_SESSION_ID = savedCodexSession;
+  }
   const known = fixture();
   try {
     known.work('M004', 'milestone');
