@@ -68,6 +68,45 @@ try {
   assert.strictEqual(record.id, 'M003');
   assert(personal.readPersonalSnapshot(f.options).works.some(w => w.id === 'M003'));
   assert(fs.existsSync(m3.source));
+  // An unobserved session keeps the unbound shape (adoption stays explicit) ...
+  const hostVariables = ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'FORGE_CLAUDE_OWNER_SESSION_ID', 'FORGE_CLAUDE_OWNER_SOURCE'];
+  const savedHostEnvironment = Object.fromEntries(hostVariables.map(key => [key, process.env[key]]));
+  try {
+    for (const key of hostVariables) delete process.env[key];
+    assert.strictEqual(record.host_runtime, undefined, 'unobserved session is not bound');
+    assert.strictEqual(runs.unboundResumeRecord(runs.get(f.project, 'M003')), true);
+    // ... while an observed host session is recorded, so later owners can inspect and transfer it.
+    f.work('M005', 'milestone');
+    fs.unlinkSync(path.join(f.project, '.gsd', 'forge', 'runs', 'M005.json'));
+    process.env.CODEX_THREAD_ID = 'synthetic-observed-thread';
+    const bound = helpers.activateRun(f.project, { ...f.options, id: 'M005', kind: 'milestone', session_id: 'synthetic-observed-thread' });
+    assert.strictEqual(bound.host_runtime, 'codex');
+    assert.strictEqual(bound.owner_session_source, 'CODEX_THREAD_ID');
+    assert.strictEqual(runs.knownResumeBinding(runs.get(f.project, 'M005')), true, 'activateRun records a known binding');
+    const mismatch = (f.work('M006', 'milestone'), fs.unlinkSync(path.join(f.project, '.gsd', 'forge', 'runs', 'M006.json')),
+      helpers.activateRun(f.project, { ...f.options, id: 'M006', kind: 'milestone', session_id: 'another-session' }));
+    assert.strictEqual(mismatch.host_runtime, undefined, 'a session other than the observed one is never bound');
+
+    process.env.FORGE_CLAUDE_OWNER_SESSION_ID = 'synthetic-claude-owner';
+    process.env.FORGE_CLAUDE_OWNER_SOURCE = 'claude-sessionstart-env-v1';
+    f.work('M007', 'milestone');
+    fs.unlinkSync(path.join(f.project, '.gsd', 'forge', 'runs', 'M007.json'));
+    const claude = helpers.activateRun(f.project, { ...f.options, id: 'M007', kind: 'milestone', session_id: 'synthetic-claude-owner' });
+    assert.strictEqual(claude.host_runtime, 'claude');
+    assert.strictEqual(claude.owner_session_source, 'claude-sessionstart-env-v1');
+    assert.strictEqual(runs.knownResumeBinding(claude), true);
+
+    process.env.CODEX_THREAD_ID = 'synthetic-claude-owner';
+    f.work('M008', 'milestone');
+    fs.unlinkSync(path.join(f.project, '.gsd', 'forge', 'runs', 'M008.json'));
+    const ambiguous = helpers.activateRun(f.project, { ...f.options, id: 'M008', kind: 'milestone', session_id: 'synthetic-claude-owner' });
+    assert.strictEqual(runs.unboundResumeRecord(ambiguous), true, 'two matching host observations cannot select one owner');
+  } finally {
+    for (const [key, value] of Object.entries(savedHostEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
   const known = fixture();
   try {
     known.work('M004', 'milestone');
