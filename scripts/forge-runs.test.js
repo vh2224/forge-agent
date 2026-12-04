@@ -487,6 +487,17 @@ test('bounded ownership census rejects count size type and swaps before payload 
   });
 });
 
+// Explicit adoption of an unbound run record (#586): the cases live in a fixture
+// so the CI suite inventory stays unchanged; they run in a child process because
+// they set host identity environment variables.
+test('unbound run record is adopted only with --adopt-unbound-binding and both attestations (#586)', () => {
+  const r = spawnSync(process.execPath, [path.join(__dirname, 'fixtures', 'forge-runs-unbound-adoption.cjs')], { encoding: 'utf8' });
+  assert(r.status === 0, `adoption cases failed (exit ${r.status}):
+${r.stdout}
+${r.stderr}`);
+  console.log('ok - unbound run adoption cases (#586)');
+});
+
 // ── Summary ───────────────────────────────────────────────────────────────────
 console.log(`\n=== Result: ${passed} passed, ${failed} failed ===`);
 

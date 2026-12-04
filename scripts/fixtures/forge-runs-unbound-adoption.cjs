@@ -7,7 +7,7 @@
 // preserving every other field; without the flag the refusal is unchanged.
 const assert = require('assert/strict'), fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
 const { spawnSync } = require('child_process');
-const runs = require('./forge-runs'), controller = require('./forge-unit-controller'), state = require('./forge-state');
+const runs = require('../forge-runs'), controller = require('../forge-unit-controller'), state = require('../forge-state');
 
 const base = fs.realpathSync.native(os.tmpdir());
 const lab = fs.realpathSync.native(fs.mkdtempSync(path.join(base, 'forge-unbound-adoption-')));
@@ -109,7 +109,7 @@ try {
   assert.equal(inspect(plain).status, 'same-owner-active', 'after adoption the ordinary owner inspection applies');
 
   // 7. CLI: the flag is accepted only by inspect/resume and reaches the same code.
-  const cli = path.join(__dirname, 'forge-runs.js'), cliCwd = unboundFixture('cli');
+  const cli = path.join(__dirname, '..', 'forge-runs.js'), cliCwd = unboundFixture('cli');
   const env = { ...process.env, CODEX_THREAD_ID: session };
   const run = args => spawnSync(process.execPath, [cli, ...args, '--cwd', cliCwd], { env, encoding: 'utf8', windowsHide: true, timeout: 20000 });
   const refused = run(['--inspect-owner-resume', id, '--observed-owner', '--host-runtime', 'codex']);
