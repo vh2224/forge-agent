@@ -341,6 +341,26 @@ function sameRoot(a, b) {
   return typeof a === 'string' && key(a) === key(b);
 }
 
+// Opt-in project preference for large SVN working copies:
+//   svn_snapshot: { ignored_content: 'hash' | 'metadata', timeout_ms: 60000..600000 }
+// 'metadata' fingerprints SVN-ignored files by size/mtime/inode instead of
+// content; timeout_ms widens the whole-tree strict budget. Absent keeps the
+// historical strict behavior; a present but invalid value refuses (fail closed).
+function svnSnapshotPreference(cwd) {
+  const { SVN_STRICT_TIMEOUT_MS, SVN_STRICT_MAX_TIMEOUT_MS } = vcs;
+  let value;
+  try { value = require('./forge-prefs').readPrefsCached(cwd).prefs?.svn_snapshot; }
+  catch { const error = new Error('svn-snapshot-policy-invalid'); error.code = 'svn-snapshot-policy-invalid'; throw error; }
+  if (value === undefined || value === null) return {};
+  const invalid = () => { const error = new Error('svn-snapshot-policy-invalid'); error.code = 'svn-snapshot-policy-invalid'; throw error; };
+  if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['ignored_content', 'timeout_ms'].includes(key))) invalid();
+  if (value.ignored_content !== undefined && !['hash', 'metadata'].includes(value.ignored_content)) invalid();
+  if (value.timeout_ms !== undefined && (!Number.isSafeInteger(value.timeout_ms)
+      || value.timeout_ms < SVN_STRICT_TIMEOUT_MS || value.timeout_ms > SVN_STRICT_MAX_TIMEOUT_MS)) invalid();
+  return { ...(value.ignored_content === 'metadata' ? { ignoredContent: 'metadata' } : {}),
+    ...(value.timeout_ms !== undefined ? { strictTimeoutMs: value.timeout_ms } : {}) };
+}
+
 /** Capture baseline and dirty hashes as one attempt boundary. A second baseline
  * read closes the commit/update race before an external worker is spawned. */
 function captureAttemptSnapshot(cwd, options = {}) {
@@ -365,7 +385,7 @@ function captureAttemptSnapshot(cwd, options = {}) {
   const scope = options.svnReviewScope;
   const reviewObservation = vcsName === 'svn' && scope && sameRoot(scope.code_dir, cwd) ? scope.observation : null;
   const svnState = vcsName === 'svn' ? vcs.captureDirty(cwd, { maxBuffer: OPTS.maxBuffer, vcs: 'svn', strict: true,
-    ...(reviewObservation ? { reviewObservation } : {}) }) : null;
+    ...(reviewObservation ? { reviewObservation } : svnSnapshotPreference(cwd)) }) : null;
   if (svnState && !svnState.ok) throw snapshotFailure(svnState, svnState.error || 'svn-snapshot-unavailable');
   return { attempt_id: options.attemptId || null, start_sha: before, pre_dirty: preDirty, code_dir: path.resolve(cwd), vcs: vcsName,
     ...(svnState ? { svn_state: svnState } : {}) };
@@ -374,8 +394,9 @@ function captureAttemptSnapshot(cwd, options = {}) {
 // Owner coordination needs the whole SVN tree. The strict snapshot already
 // inventories and hashes it within budget, including dirty and ignored paths.
 function captureSvnCoordinationSnapshot(cwd, { timeoutMs, ...strictLimits } = {}) {
+  const { ignoredContent } = svnSnapshotPreference(cwd);
   const result = vcs.captureDirty(cwd, { maxBuffer: OPTS.maxBuffer, vcs: 'svn', strict: true,
-    strictLimits, captureMode: true, coordinationTimeoutMs: timeoutMs });
+    strictLimits, captureMode: true, coordinationTimeoutMs: timeoutMs, ...(ignoredContent ? { ignoredContent } : {}) });
   if (!result.ok) throw snapshotFailure(result, result.error || 'svn-snapshot-unavailable');
   const baseline = parseSvnBaseline(result.baseline.observed_svnversion);
   if (!baseline.ok) throw new Error(baseline.error);

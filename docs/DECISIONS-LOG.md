@@ -1240,3 +1240,13 @@ A real working copy passed the explicit byte limit and exceeded the fixed 60-sec
 Accept a bounded `timeoutMs` in the Sidecar recovery snapshot limits and carry it through inspection and fenced remeasurement. The default whole-root and individual command budgets still apply when the corresponding deadline is not overridden. Require complete root coverage and the original writer and origin checks before either recovery or administrative retirement.
 
 The owner fixtures compare different time budgets and preserve original metadata when bound evidence changes. The VCS fixture exercises the distinction between the ordinary and extended deadlines with an injected clock and real SVN commands.
+
+## 2026-12-04 — Fingerprint SVN-ignored files by metadata on explicit opt-in
+
+A real SVN working copy held 15 GB, about 14 GB of it webpack caches under ignored `node_modules`. The whole-tree strict snapshot hashed every local file, so it exceeded `maxTotalBytes` and `maxFileBytes` before any Sidecar dispatch and could not finish in 60 seconds even with larger limits.
+
+Add the project preference `svn_snapshot`. With `ignored_content: metadata`, a file SVN reports as ignored, directly or through an ignored ancestor, is recorded by size, nanosecond mtime, inode and device instead of content, and its bytes do not count against the byte limits. Versioned and unversioned files keep content hashes. The coverage records `ignored_content`, the comparison reuses it, and validation refuses a metadata entry outside a recorded ignored path. `timeout_ms` widens the whole-tree budget up to 600 seconds. The scoped review-fix observation refuses both relaxations.
+
+Tradeoff: a write to an ignored file that preserves its size, mtime and inode is not detected. Ignored files are outside the claim and the VCS, so this matches what SVN itself tracks for them. Absent preference keeps the historical behavior; an invalid value refuses the snapshot.
+
+Measured on the reporting working copy: 183,486 entries, 149,848 metadata-only files, 198 MB hashed, 67 seconds, valid snapshot.
