@@ -19,6 +19,7 @@ const DELIVERY_PROOF_MODES = Object.freeze(['current-source-strict', 'historical
 const MAX_JSON = 1024 * 1024;
 // Full dirty metadata is distinct from positive declared-source evidence.
 const MAX_CAPTURE_WORKSPACE_ROWS = 65536, MAX_CAPTURE_SOURCES = 256;
+const ENDPOINT_REMOVALS = Symbol('endpoint-removals');
 function fail(code) { throw Object.assign(new Error(code), { code }); }
 function hash(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex'); }
 function instant(value) {
@@ -119,6 +120,22 @@ function revisionBlobHash(cwd, revision, relative) {
     return { ok: true, hash: object };
   } catch { return { ok: false }; }
 }
+function revisionSourceMode(options, root, revision, relative) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision || '')) fail('delivery-revision-unreadable');
+  const cache = options.deliveryCache.sourceModes ||= new Map(), key = root + '\0' + revision + '\0' + relative;
+  if (!cache.has(key)) {
+    if (cache.size >= MAX_CAPTURE_SOURCES) fail('delivery-revision-limit');
+    let entry;
+    try {
+      entry = require('./forge-git-process').git(root, ['ls-tree', '--full-tree', '-z', revision + '^{commit}', '--', ':(literal)' + relative],
+        { maxBuffer: 4096, env: { GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1' } });
+    } catch { fail('delivery-revision-unreadable'); }
+    const match = /^(\d+) (?:blob|tree|commit) [a-f0-9]+\t([^\0]+)\0$/.exec(entry);
+    if (entry && (!match || match[2] !== relative)) fail('delivery-revision-unreadable');
+    cache.set(key, match?.[1] ?? null);
+  }
+  return cache.get(key);
+}
 // The physical code root is retained evidence, never the artifact owner by default:
 // an explicit caller root wins; schema-v2 deliveries use their revalidated execution
 // contract; schema-v1 deliveries need one agreed envelope root that is a real checkout.
@@ -152,44 +169,61 @@ function sameRoot(left, right) {
   } catch { return false; }
 }
 // Multiroot envelopes bind one contract root; scope paths are mapped into it.
+function rootDeclarations(contract, rootId, scope) {
+  if (!contract) return scope;
+  const mapped = new Set();
+  for (const value of scope) {
+    let resolved;
+    try { resolved = require('./forge-code-roots').resolvePath(contract, value, { legacy: contract.code_roots.length === 1 }); }
+    catch { fail('delivery-code-root-mismatch'); }
+    if (resolved.root_id === rootId) mapped.add(resolved.path);
+  }
+  return [...mapped];
+}
 function captureScope(options, envelope, scope) {
   const contract = options.executionContract;
   if (!contract) return expandedCaptureScope(options, envelope, options.codeDir || options.cwd, scope);
   const row = contract.code_roots.find(r => r.id === envelope?.root_id);
   if (!row) fail('delivery-code-root-mismatch');
-  const mapped = [];
-  for (const value of scope) {
-    let resolved;
-    try { resolved = require('./forge-code-roots').resolvePath(contract, value, { legacy: contract.code_roots.length === 1 }); }
-    catch { fail('delivery-code-root-mismatch'); }
-    if (resolved.root_id === row.id) mapped.push(resolved.path);
-  }
-  return expandedCaptureScope(options, envelope, row.path, mapped);
+  return expandedCaptureScope(options, envelope, row.path, rootDeclarations(contract, row.id, scope));
 }
 function expandedCaptureScope(options, envelope, codeRoot, declared) {
   const sourceScope = require('./forge-delivery-source-scope');
-  const expanded = sourceScope.expand(codeRoot, envelope, declared, { current: options.proofMode === 'current-source-strict' });
+  const committedRemovals = [...(options[ENDPOINT_REMOVALS] || [])];
+  const expanded = sourceScope.expand(codeRoot, envelope, declared, { current: options.proofMode === 'current-source-strict', committedRemovals });
   if (expanded.globs.length && options.proofMode === 'current-source-strict') {
     options.deliveryCache.globScopes ||= new Map();
-    const key = codeRoot + '\0' + JSON.stringify([envelope.revision, envelope.workspace, declared]);
+    const key = codeRoot + '\0' + JSON.stringify([envelope.revision, envelope.workspace, envelope.source_inventory, declared, committedRemovals]);
     if (options.deliveryCache.globScopes.size >= 64 && !options.deliveryCache.globScopes.has(key)) fail('delivery-source-inventory-limit');
-    options.deliveryCache.globScopes.set(key, { codeRoot, envelope, declared });
+    options.deliveryCache.globScopes.set(key, { codeRoot, envelope, declared, committedRemovals });
   }
   return { codeRoot, scope: expanded.paths, globs: expanded.globs };
 }
 function revalidateGlobScopes(options) {
   for (const row of options.deliveryCache.globScopes?.values() || []) {
-    require('./forge-delivery-source-scope').expand(row.codeRoot, row.envelope, row.declared, { current: true });
+    require('./forge-delivery-source-scope').expand(row.codeRoot, row.envelope, row.declared, { current: true, committedRemovals: row.committedRemovals });
   }
 }
-function capturedSourceHash(options, envelope, relative, root) {
+function capturedSourceHash(options, envelope, relative, root, required) {
   const cache = options.deliveryCache, codeRoot = root || options.codeDir || options.cwd;
   const entries = envelope.workspace.filter(r => r.path === relative);
   if (entries.length > 1) fail('delivery-workspace-conflicting-path');
   if (entries.length) {
+    if (entries[0].hash === null) {
+      cache.removals ||= new WeakMap();
+      if (!cache.removals.has(envelope)) cache.removals.set(envelope, require('./forge-delivery-source-scope').capturedRemovals(envelope));
+      if (required(relative) || !cache.removals.get(envelope).has(relative)
+          || (options[ENDPOINT_REMOVALS] && !options[ENDPOINT_REMOVALS].has(relative))
+          || !/^100(?:644|755)$/.test(revisionSourceMode(options, codeRoot, envelope.revision, relative))) {
+        fail('delivery-current-source-binding-missing');
+      }
+      return null;
+    }
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entries[0].hash)) fail('delivery-current-source-binding-missing');
     return entries[0].hash;
   }
+  if (options[ENDPOINT_REMOVALS]?.has(relative) && !required(relative)
+      && revisionSourceMode(options, codeRoot, envelope.revision, relative) === null) return null;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(envelope.revision)) fail('delivery-current-source-binding-missing');
   const key = codeRoot + '\0' + envelope.revision + '\0' + relative;
   if (!cache.blobs.has(key)) {
@@ -203,14 +237,27 @@ function capturedSourceHash(options, envelope, relative, root) {
 // A declared current source is an opaque product file (a generated snapshot can pass 2 MiB). Task and endpoint
 // proofs bound each one by the same 8 MiB; deliverySource still bounds the whole cache by 8 MiB and 1024 files.
 const CURRENT_SOURCE_LIMIT = 8 * MAX_JSON;
-function validateCurrentSources(options, envelope, fullScope) {
+function requiredSources(options, envelope, required) {
+  const globs = require('./forge-delivery-source-scope');
+  const matchers = rootDeclarations(options.executionContract, envelope.root_id, required).map(value => globs.isGlob(value)
+    ? require('./forge-parallelism').globToRegex(value) : value);
+  return relative => matchers.some(matcher => typeof matcher === 'string' ? matcher === relative : matcher.test(relative));
+}
+function validateCurrentSources(options, envelope, fullScope, required = []) {
   const cache = options.deliveryCache, { codeRoot, scope } = captureScope(options, envelope, fullScope), sourceLimit = CURRENT_SOURCE_LIMIT;
   if (!envelope || !Array.isArray(envelope.workspace) || !scope.length) fail('delivery-current-source-binding-missing');
   if (!sameRoot(envelope.code_dir, codeRoot)) fail('delivery-code-root-mismatch');
-  for (const relative of scope) {
+  const requiresPresence = requiredSources(options, envelope, required);
+  return scope.map(relative => {
     const source = deliverySource(options, codeRoot, relative, sourceLimit, false, true);
+    const removal = envelope.workspace.some(r => r.path === relative && r.hash === null) || options[ENDPOINT_REMOVALS]?.has(relative);
+    if (source.status !== 'valid' && !removal) fail(options[ENDPOINT_REMOVALS] ? 'delivery-current-source-binding-missing' : 'delivery-current-source-changed');
+    const expected = capturedSourceHash(options, envelope, relative, codeRoot, requiresPresence);
+    if (expected === null) {
+      if (source.status !== 'absent') fail('delivery-current-source-changed');
+      return { path: relative, hash: null };
+    }
     if (source.status !== 'valid') fail('delivery-current-source-changed');
-    const expected = capturedSourceHash(options, envelope, relative, codeRoot);
     const key = codeRoot + '\0' + relative;
     if (!cache.hashes.has(key)) {
       if (cache.hashes.size >= 256) fail('delivery-revision-limit');
@@ -221,11 +268,12 @@ function validateCurrentSources(options, envelope, fullScope) {
       cache.hashes.set(key, read.hash);
     }
     if (cache.hashes.get(key) !== expected) fail('delivery-current-source-changed');
-  }
+    return { path: relative, hash: expected };
+  });
 }
 // Historical source bindings describe the captured workspace. They do not compare
 // it to today's files, and cannot stand in for integrated verification/review.
-function historicalCapture(options, reference, read, fullScope, expected) {
+function historicalCapture(options, reference, read, fullScope, expected, required = []) {
   const envelope = read.value;
   const { codeRoot, scope, globs } = captureScope(options, envelope, fullScope);
   if (!Array.isArray(envelope?.workspace) || envelope.workspace.length > MAX_CAPTURE_WORKSPACE_ROWS
@@ -237,12 +285,14 @@ function historicalCapture(options, reference, read, fullScope, expected) {
   const workspace = envelope.workspace.map(row => {
     if (!row || paths.has(row.path)) fail('delivery-workspace-conflicting-path');
     safeFile(codeRoot, row.path); paths.add(row.path);
-    // Out-of-scope dirty metadata can include deleted paths. Only scoped files
-    // are positive source evidence and require a concrete captured blob hash.
+    // Out-of-scope dirty metadata can include deleted paths. A scoped path binds
+    // a concrete captured blob hash, or null when the capture records its removal.
     return { path: row.path, hash: /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(row.hash) ? row.hash : null };
   }).filter(row => scope.includes(row.path));
-  const bindings = scope.map(relative => ({ path: relative, hash: capturedSourceHash(options, envelope, relative, codeRoot) }));
+  const requiresPresence = requiredSources(options, envelope, required);
+  const bindings = scope.map(relative => ({ path: relative, hash: capturedSourceHash(options, envelope, relative, codeRoot, requiresPresence) }));
   return { unit: require('./forge-delivery').unitKey(expected), reference, sha256: read.sha256,
+    codeRoot, unitType: expected.type,
     revision: /^(?:[a-f0-9]{40}|[a-f0-9]{64}|[a-z][a-z0-9.-]{0,99})$/.test(envelope.revision) ? envelope.revision : null,
     workspace, workspace_scope: 'declared-source-paths-only', captured_at: envelope.captured_at,
     plan_fingerprint: envelope.plan_fingerprint, source_bindings: bindings, ...(globs.length ? { scope_globs: globs } : {}), current_source_conformity: 'not-evaluated' };
@@ -479,11 +529,41 @@ function frozenClock(terminal, contract, options, result, sources, liveReason) {
       publicSource(terminal.source)] };
 }
 
-// Declared source paths of one plan: its writes plus every criterion path.
-function declaredScope(planText, planReference, expected, structured) {
+function sourceDeclarations(planText, planReference, expected, structured) {
   const fields = structured ? require('./forge-must-haves').parseExecutionFields(planText) : {};
   const inventory = require('./forge-delivery').inventoryPlan(planText, planReference, expected);
-  return [...new Set([...(fields.writes || []), ...inventory.criteria.flatMap(c => [c.artifact_path, c.link_from, c.link_to].filter(Boolean))])];
+  const criteria = inventory.criteria.flatMap(c => [c.artifact_path, c.link_from, c.link_to].filter(Boolean));
+  const outputs = fields.expected_output || [];
+  return { scope: [...new Set([...(fields.writes || []), ...criteria])], required: [...new Set([...criteria, ...outputs])], outputs };
+}
+function endpointRemovals(captures, codeRoot) {
+  const byTask = new Map();
+  for (const capture of captures) {
+    if (capture.unitType !== 'task' || !sameRoot(capture.codeRoot, codeRoot)) continue;
+    if (!byTask.has(capture.unit)) byTask.set(capture.unit, []);
+    byTask.get(capture.unit).push(capture);
+  }
+  const latest = new Map(), observed = new Set();
+  for (const group of byTask.values()) {
+    const at = Math.max(...group.map(c => instant(c.captured_at)));
+    const revisions = new Set(group.map(c => c.revision));
+    const nullCounts = new Map();
+    for (const capture of group) {
+      for (const binding of capture.source_bindings) {
+        nullCounts.set(binding.path, (nullCounts.get(binding.path) || 0) + (binding.hash === null ? 1 : 0));
+        if (binding.hash === null) observed.add(binding.path);
+      }
+    }
+    for (const [relative, count] of nullCounts) {
+      const previous = latest.get(relative);
+      if (previous && previous.at > at) continue;
+      const removed = revisions.size === 1 && count === group.length;
+      latest.set(relative, { at, removed: removed && !(previous?.at === at && !previous.removed) });
+    }
+  }
+  const removed = new Set([...latest].filter(([, row]) => row.removed).map(([relative]) => relative));
+  if (observed.size > MAX_CAPTURE_SOURCES) fail('delivery-source-inventory-limit');
+  return { removed, observed };
 }
 // Rebuild immutable canonical history in both modes. Only strict mode also
 // establishes current source conformity; neither mode grants endpoint authority.
@@ -532,11 +612,11 @@ function validateDelivery(options, reference, expected, seen = new Set()) {
         && child.unit.id === task.id && child.unit.slice === expected.id && child.unit.milestone === expected.milestone)))) fail('delivery-child-inventory-mismatch');
     if (!rebuilt.plan.structured && !tasks.length) fail('delivery-child-inventory-missing');
   }
-  const scope = declaredScope(planText, input.plan, expected, rebuilt.plan.structured);
+  const { scope, required } = sourceDeclarations(planText, input.plan, expected, rebuilt.plan.structured);
   for (const [sourceReference, read] of envelopes) {
     if (options.executionContract && !captureScope(options, read.value, scope).scope.length) continue;
-    if (options.proofMode === 'current-source-strict') validateCurrentSources(options, read.value, scope);
-    const capture = historicalCapture(options, sourceReference, read, scope, expected);
+    if (options.proofMode === 'current-source-strict') validateCurrentSources(options, read.value, scope, required);
+    const capture = historicalCapture(options, sourceReference, read, scope, expected, required);
     options.proof.captures.push({ ...capture, current_source_conformity: options.proofMode === 'current-source-strict' ? 'matched' : 'not-evaluated' });
   }
   options.proof.units.push({ unit: delivery.unitKey(expected), reference, delivery_sha256: stored.sha256,
@@ -639,7 +719,7 @@ function readDeliveries(options) {
           current_source_conformity: proofKind === 'current-source-strict' ? 'matched' : 'not-evaluated',
           current_integrated_acceptance: 'not-evaluated', coverage: { status: 'complete',
             units: options.proof.units.length, captures: options.proof.captures.length, criteria: projection.criteria.length },
-          history: options.proof.units, captures: options.proof.captures });
+          history: options.proof.units, captures: options.proof.captures.map(({ codeRoot, unitType, ...capture }) => capture) });
       } catch (e) { unproven.push({ slice, reason: sourceReason(e) === 'clock-source-unreadable' ? 'delivery-completion-invalid' : sourceReason(e) }); }
     }
     revalidateGlobScopes(options);
@@ -690,7 +770,7 @@ function readTaskDelivery(options, proofMode) {
     if (!Array.isArray(stored?.lineage) || !stored.lineage.includes(key) || !Number.isInteger(stored.depth)
         || projection.diagnostics.length || !projection.criteria.some(c => delivery.unitKey(c.unit) === key)) fail('delivery-criteria-unproven');
     const plan = deliverySource(options, options.cwd, input.plan, MAX_JSON);
-    const scope = declaredScope(plan.buffer.toString('utf8'), input.plan, expected, projection.plan.structured);
+    const { scope } = sourceDeclarations(plan.buffer.toString('utf8'), input.plan, expected, projection.plan.structured);
     if (!scope.length) fail('delivery-source-inventory-missing');
     const captures = options.proof.captures.filter(c => c.unit === key);
     if (!captures.length) fail('delivery-source-capture-missing');
@@ -843,10 +923,12 @@ function readEndpointProof(options = {}) {
       for (const next of childInput.expected_children || []) visit(next, depth + 1);
     };
     for (const child of children) visit(child, 1);
-    const union = new Set(), commands = new Map(measured.code_roots.map(r => [r.id, []]));
+    const union = new Set(), required = new Set(), commands = new Map(measured.code_roots.map(r => [r.id, []]));
     for (const [planReference, row] of [...plans].sort(([a], [b]) => a.localeCompare(b))) {
       const fields = must.parseExecutionFields(row.text);
-      for (const value of [...declaredScope(row.text, planReference, row.unit, true), ...(fields.expected_output || [])]) union.add(value);
+      const declarations = sourceDeclarations(row.text, planReference, row.unit, true);
+      for (const value of [...declarations.scope, ...declarations.outputs]) union.add(value);
+      for (const value of declarations.required) required.add(value);
       const declared = verify.parsePlanVerify(row.text), rootId = String(fields.roots_schema) === '2' ? fields.primary_root_id : measured.primary_root_id;
       if (!commands.has(rootId)) refuse('endpoint-verification-foreign', { detail: 'plan-root-unknown' });
       const found = declared && declared.trim() ? verify.discoverCommands({ cwd: owner, taskPlanVerify: declared }) : null;
@@ -881,14 +963,17 @@ function readEndpointProof(options = {}) {
       // Post-capture drift: the checkout moved or a scoped file differs from the capture.
       let head; try { head = endpointGit(root.path, ['rev-parse', '--verify', 'HEAD']); } catch { refuse('endpoint-revision-unreadable', { root_id: root.id }, 'unknown'); }
       if (head !== e.revision) refuse('endpoint-source-drift', { root_id: root.id, detail: 'revision-moved' });
+      const { removed, observed } = endpointRemovals(options.proof.captures, root.path);
+      const rootOptions = { ...scopeOptions, [ENDPOINT_REMOVALS]: removed };
+      // A later positive binding supersedes the removal. Keep that concrete
+      // path in the endpoint scope even if it drops out of a glob after recommit.
+      const declarations = [...new Set([...union, ...[...observed].map(relative => roots.qualified({ root_id: root.id, path: relative }))])];
       let scope;
-      try { scope = captureScope(scopeOptions, e, [...union]).scope; } catch { refuse('endpoint-scope-missing', { root_id: root.id, detail: 'scope-root-unresolved' }); }
+      try { scope = captureScope(rootOptions, e, declarations).scope; } catch { refuse('endpoint-scope-missing', { root_id: root.id, detail: 'scope-root-unresolved' }); }
       if (scope.length > 256) refuse('endpoint-scope-limit', { root_id: root.id });
-      for (const relative of scope) {
-        if (deliverySource(scopeOptions, root.path, relative, 8 * MAX_JSON, false, true).status !== 'valid') refuse('endpoint-scope-missing', { root_id: root.id, path: relative });
-      }
+      let bindings = [];
       if (scope.length) {
-        try { validateCurrentSources(scopeOptions, e, [...union]); }
+        try { bindings = validateCurrentSources(rootOptions, e, declarations, [...required]); }
         catch (error) {
           const code = error.code || '';
           if (['delivery-current-source-changed', 'delivery-revision-unreadable'].includes(code)) refuse('endpoint-source-drift', { root_id: root.id, detail: code });
@@ -900,7 +985,7 @@ function readEndpointProof(options = {}) {
       }
       let branch = null; try { branch = endpointGit(root.path, ['symbolic-ref', '--quiet', '--short', 'HEAD']) || null; } catch { branch = null; }
       rootRows.push({ root_id: root.id, root_identity_sha256: root.identity_sha256, revision: e.revision, branch, envelope_sha256: read.sha256,
-        checks: checks.length, scope: scope.map(relative => ({ path: relative, hash: capturedSourceHash(scopeOptions, e, relative, root.path) })) });
+        checks: checks.length, scope: bindings });
     }
     revalidateGlobScopes(options);
     revalidateGlobScopes(scopeOptions);
