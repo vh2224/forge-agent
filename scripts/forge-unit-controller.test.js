@@ -2109,6 +2109,19 @@ function testLegacyInvokedReentryDischarged() {
       assert.strictEqual(f.runs.settleInterruptedOwner(f.cwd, f.seed.milestone, later).status, 'interrupted-and-transferred');
       assert.strictEqual(controller.hasPendingInvokedReentry(f.cwd, f.seed.milestone), false,
         'the recipient-owned legacy reentry is recognized through the later verified witness');
+      // The verified witness binds the exact legacy BEGIN bytes: a drifted record is
+      // no discharge (verifyOwnerInterruption refuses it before legacyReentry runs).
+      const settledBytes = fs.readFileSync(file);
+      const drifted = JSON.parse(settledBytes); delete drifted.storage_checksum; drifted.updated_at = new Date(0).toISOString();
+      fs.writeFileSync(file, `${JSON.stringify({ ...drifted, storage_checksum: f.digest(drifted) }, null, 2)}
+`);
+      try {
+        let pendingAfterDrift;
+        try { pendingAfterDrift = controller.hasPendingInvokedReentry(f.cwd, f.seed.milestone); }
+        catch (error) { pendingAfterDrift = error.code; }
+        assert.notStrictEqual(pendingAfterDrift, false, 'a witness that no longer names the exact BEGIN keeps the fence');
+      } finally { fs.writeFileSync(file, settledBytes); }
+      assert.strictEqual(controller.hasPendingInvokedReentry(f.cwd, f.seed.milestone), false);
       const resumed = f.next({ owner_token: 'codex-fixture375-later', session: 'fixture375-later' });
       assert.strictEqual(resumed.outcome, 'completed', JSON.stringify(resumed));
       assert.strictEqual(resumed.unit.key, legacy.unit.key);

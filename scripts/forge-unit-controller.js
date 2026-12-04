@@ -2546,6 +2546,8 @@ function pendingInvokedReentry(cwd, milestone, inspectingOperation) {
   // names exactly that begin and generation with the recipient as previous owner.
   // Current code always pins a reentry, so an unpinned begin after the boundary
   // can only come from that history; any other begin keeps the fence.
+  // The interruption that created the obligation can never witness itself: its
+  // targets[0] names the interrupted BEGIN (prior generation), never the reentry.
   const legacyReentry = (row, prior, target, boundary) => row.action === 'begin' && !row.batch && !row.linked_entry
     && !row.resumed_pause && !row.decomposition_entry && !Object.hasOwn(row, 'interruption_reentry')
     && !Object.hasOwn(row.event || {}, 'interruption_reentry_sha256')
