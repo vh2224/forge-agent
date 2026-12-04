@@ -564,7 +564,11 @@ function cleanupStale(cwd, thresholdMs) {
   const removed = [];
   for (const r of listAll(cwd)) {
     if ((now - (r.last_heartbeat || 0)) > threshold) {
-      remove(cwd, r.id);
+      try { remove(cwd, r.id); }
+      catch (error) {
+        if (error.code === 'owner-interruption-reentry-pending') continue;
+        throw error;
+      }
       removed.push(r.id);
     }
   }
@@ -907,7 +911,7 @@ function settleInterruptedOwner(cwd, id, options = {}) {
       const interruption = controller.settleInterruptedLineage(cwd, handle, options);
       controller.verifyOwnerInterruption(cwd, { ...interruption, previous_record_sha256: snapshot.sha256 });
       assertCurrent();
-      if (!boundaryGuard.noLeases(undefined, { otherMilestonesOf: id })) throw resumeError('owner-resume-lease-present');
+      if (!boundaryGuard.noLeases()) throw resumeError('owner-resume-lease-present');
       const held = ownerInterruptionAuthorities.get(handle), basis = controller.verifyOwnerInterruption(cwd, { ...interruption, previous_record_sha256: snapshot.sha256 });
       const questions = controller.ownerInterruptionQuestions(basis);
       const { evidence, patch } = interruptedOwnerPatch(record, actor, snapshot.sha256, interruption, questions, held.transferClock);
@@ -934,6 +938,9 @@ function resumeOwner(cwd, id, options = {}) {
       if (adopting && (options.deliveryRepair || options.attemptRecovery)) throw resumeError('owner-resume-unbound-recovery-conflict');
       // An unbound record never counts as the same owner: its host was never observed.
       const same = !adopting && current.session_id === observed.sessionId && current.host_runtime === observed.hostRuntime;
+      if (!same && require('./forge-unit-controller').hasPendingInvokedReentry(cwd, id)) {
+        throw resumeError('owner-interruption-reentry-pending');
+      }
       if (same && current.active === true && !options.deliveryRepair && !options.attemptRecovery) return { status: 'unchanged', record: get(cwd,id) };
       if (!same && options.confirmOwnerStopped !== true) throw resumeError('owner-resume-owner-stop-attestation-required');
       if (options.confirmWorkspaceQuiescent !== true) throw resumeError('owner-resume-workspace-quiescent-attestation-required');

@@ -197,39 +197,43 @@ nova permite seu fechamento normal.
 
 ### Begin único invocado pelo owner encerrado
 
-Quando o owner encerrou com **um só** begin aberto que ele **chegou a despachar**
-(por exemplo, um `Agent` nativo direto, sem receipt nem resposta salva), não existe
-sucessor para carregar a reentrada vinculada do #375, e a entrada vinculada não é
-admitida pelo bridge nativo. A mesma operação aceita então a linhagem sem sucessores
-com o original observado como `invoked-unverified` (`receipt_path:null`,
-`saved_response:'none-observed'`), mantendo `processProbe`, `reconcileRoots`, a
-atestação de owner parado/workspace quiescente e as perguntas como acima.
+Quando o owner encerrou depois de despachar um único begin de `execute-task`,
+a interrupção aceita a linhagem sem sucessores com o original observado como
+`invoked-unverified`, `receipt_path:null` e `saved_response:'none-observed'`.
+O host precisa verificar processo parado e raízes reconciliadas pelos callbacks
+`processProbe` e `reconcileRoots`. Perguntas ou decisões pendentes bloqueiam
+esse caminho até a resolução.
 
-O challenge da atestação ganha o campo `reentry` (`unit`, `begin_key`,
-`mode:'ordinary-begin-same-unit'`, `artifacts_accepted:false`), e o callback vivo
-precisa devolver também `reentry_authorized:true` e uma `reentry_reference` não
-vazia: é a autorização explícita do operador para refazer a mesma unidade, no lugar
-da autorização viva que a entrada vinculada exigiria. Sem ela a operação recusa com
-`owner-interruption-reentry-authorization-required`, sem efeito. A referência fica no
-manifesto (`safety[0].reentry_authorization_reference`) e no resultado do terminal,
-e o witness só confere se as duas coincidirem.
+O challenge de atestação inclui `reentry` com `unit`, `slice`, `begin_key` e
+`observation_reference`, além de `mode:'ordinary-begin-same-unit'` e
+`artifacts_accepted:false`. O callback vivo deve devolver `reentry_authorized:true`
+e uma `reentry_reference` com a autorização explícita do operador. A referência
+fica no manifesto e no resultado do terminal. A retomada de uma interrupção
+parcialmente registrada confere a mesma observação e autorização.
 
 O terminal é `expired-safe` (resultado `cancelled`, `reason_code:
 owner-stopped-unverified-begin`, `worker_result:'unverified'`,
-`provider_called:'unknown'`, `artifacts_accepted:false`), sem `terminal_failure`, e
-`provenance_gaps` registra `receiptless-legacy-native`. Nada do que a tentativa
-antiga escreveu é aceito: a unidade volta à seleção ordinária com begin normal
-(geração e owner novos) e só fecha com entrega genuína nova da unidade.
+`provider_called:'unknown'`, `artifacts_accepted:false`). A seleção precisa
+retornar a mesma task no mesmo slice antes de registrar a interrupção e novamente
+antes do primeiro begin ordinário. Se o inventário atualizado fizer a seleção
+avançar, o controlador recusa em `owner-interruption-reentry-selection-mismatch`
+até a reconciliação. O novo begin recebe outra geração e exige nova entrega
+verificada para concluir a task.
 
-### Lease de outra milestone
+Enquanto a autorização aguarda o primeiro begin, a transferência ordinária
+para uma sessão diferente e a remoção do registro recusam em
+`owner-interruption-reentry-pending`. A limpeza por idade preserva esse
+registro e pode remover outros runs elegíveis.
 
-A interrupção retira só a linhagem do próprio run. Uma lease cujo registro aponta,
-por `request_id`, para um begin `committed` de **outra** milestone com a mesma
-unidade, geração e dono não bloqueia mais a operação nem o census final de leases
-dela, e não é lida, liberada ou alterada. Lease corrompida, com link, sem begin
-atribuível, com dono/geração divergentes ou da mesma milestone continua recusando
-com `owner-resume-lease-present` (ou a recusa de linhagem correspondente). O
-`resumeOwner` ordinário mantém o census estrito.
+### Censo de leases na transferência
+
+A interrupção retira só a linhagem do próprio run. Outra lease mantém bloqueada
+a interrupção e a transferência final, inclusive se o registro da lease
+identificar exatamente um begin comprometido de outra milestone. Se ela já
+estiver presente na primeira checagem, a operação recusa antes da atestação e
+da publicação. Se aparecer depois de encerrar a linhagem, o novo owner só pode
+ser gravado depois que o censo voltar a confirmar a condição exigida. O
+`resumeOwner` ordinário mantém as mesmas condições preexistentes de censo.
 
 ### Begin único nunca invocado (#550)
 
