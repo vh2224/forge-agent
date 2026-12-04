@@ -3,8 +3,8 @@
 // file-lock records written by Claude Code hooks during a protected window).
 // Synthetic fixture only; real questions, roots and reconciliation APIs.
 const assert = require('assert/strict'), fs = require('fs'), path = require('path');
-const activity = require('./forge-protected-owner-activity'), questions = require('./forge-pending-questions');
-const roots = require('./forge-code-roots'), support = require('./forge-issues-434-436.test');
+const activity = require('../forge-protected-owner-activity'), questions = require('../forge-pending-questions');
+const roots = require('../forge-code-roots'), support = require('../forge-issues-434-436.test');
 const put = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, value); };
 const HEX = 'a8df6d91da311c293447be0b4934fb2f7700775c0f55c22bd2e5ceaec033fd6e';
 const HOST = ['.gsd/forge/compact-signal.json', '.gsd/forge/compact-signal-fixture-session.json',
@@ -44,7 +44,6 @@ async function negatives() { return support.fixture(async f => {
     assert(!activity.hostCoordinationArtifact(file), file);
   support.unchanged(f, h);
 }); }
-const cases = [{ name: 'host-coordination-artifacts-approved', fn: accepted }, { name: 'host-coordination-artifacts-negatives', fn: negatives }];
-async function main() { for (const row of require('./forge-ci-units').selectCases(cases)) { await row.fn(); console.log('PASS ' + row.name); } }
-module.exports = { cases, main };
-if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });
+// Called by forge-protected-owner-activity.test.js (no new *.test.js: the CI inventory is fixed).
+async function run() { await accepted(); console.log('PASS issue591 approved owner delta accepts host coordination files'); await negatives(); console.log('PASS issue591 host coordination files stay refused without approval and neighbours stay refused'); }
+module.exports = { run };

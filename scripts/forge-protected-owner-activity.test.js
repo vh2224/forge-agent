@@ -329,5 +329,6 @@ async function main(){
     console.log('PASS root append: same opaque approval reaches outside-context successor and actual zero-provider publication');
   });
   await historicalCarrierNegatives();
+  await require('./fixtures/forge-owner-reconciliation-host-artifacts.cjs').run();
 }
 module.exports={main,assertFixtureNativeCoordination,assertGenuineNativeActivityPhase};if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});
