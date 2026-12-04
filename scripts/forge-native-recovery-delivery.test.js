@@ -223,6 +223,7 @@ function scenarios(){return [
   ()=>ordinaryPublication(),
   ()=>nativeTaskMarker(),
   ()=>observedPhases(),
+  ()=>svnCensusSibling(),
 ];}
 async function main(){for(const scenario of scenarios())await scenario();}
 const COHORTS=3;
@@ -576,6 +577,45 @@ async function initialMixedDocumentary(documentaryOnly=false){
     assert.deepEqual(fs.readFileSync(originalFile),originalBytes);assert.deepEqual(fs.readFileSync(request.resultFile+'.manifest.json'),manifestBytes);
     console.log('PASS initial '+(documentaryOnly?'documentary-only':'mixed')+': real done return, sealed policy, pinned external sources, live independent review, required bindings, drift rejection, restarted review and idempotent partial-publication replay without provider');
   }finally{f.cleanup();}
+}
+// A real strict SVN census (183k rows, ~60 MB in the reported working copy) exceeds the
+// bounded manifest. The manifest binds the census by hash; the bytes live in a sibling.
+async function svnCensusSibling() {
+  const f=await fixture(),reset=require('./forge-surgical-reset'),capture=reset.captureAttemptSnapshot;
+  const entries=Array.from({length:30000},(_,i)=>({path:'src/'+String(i).padStart(6,'0')+'/'+'x'.repeat(200)+'.cs',kind:'file',status:'normal',sha256:'a'.repeat(64)}));
+  const svnState={vcs:'svn',ok:true,entries,coverage:{count:entries.length},baseline:{fixture:true}};
+  const censusBytes=Buffer.from(JSON.stringify(svnState)),censusSHA=sha256(censusBytes);
+  assert(censusBytes.length>8*1024*1024,'fixture census exceeds the manifest bound like the reported working copy');
+  try {
+    reset.captureAttemptSnapshot=(...args)=>({...capture(...args),svn_state:structuredClone(svnState)});
+    const handoff=await side.recoverUnitSidecar(f.request,f.recovery,f.runtime),request=handoff.result.request;
+    const nativeInvocation=require('./forge-native-invocation').buildNativeInvocation({hostRuntime:'codex',resolvedDispatch:request.route,
+      activeCapabilities:capabilities,prompt:'SVN census fixture',forkTurns:'none',taskName:'fixture',agentType:'forge-executor'});
+    const options={request,nativeInvocation,assertBoundary:f.assertBoundary,assertAuthority:f.assertBoundary,persistDeliveryReceipt:()=>{}};
+    const session=delivery.prepare(options);session.start();
+    const manifestFile=request.resultFile+'.manifest.json',manifestBytes=fs.readFileSync(manifestFile),manifest=JSON.parse(manifestBytes);
+    const censusFile=request.resultFile+'.svn-state.'+censusSHA+'.json';
+    assert(manifestBytes.length<1024*1024,'manifest stays small: '+manifestBytes.length);
+    for(const snapshot of manifest.prepared.snapshots){
+      assert(!Object.hasOwn(snapshot,'svn_state'));assert.deepEqual(snapshot.svn_state_ref,{sha256:censusSHA,bytes:censusBytes.length});
+      assert.deepEqual(delivery.readSnapshotSvnState(request.resultFile,snapshot),svnState);
+    }
+    assert.deepEqual(fs.readFileSync(censusFile),censusBytes,'census bytes are exactly the bound bytes');
+    assert.deepEqual(session.manifest(),manifest,'the in-memory manifest is the published manifest');
+    // Resume binds the saved census: unchanged resumes, tampered or missing refuses.
+    const savedManifest=JSON.parse(manifestBytes);
+    assert.doesNotThrow(()=>delivery.prepare({...options,savedManifest}));
+    const tampered=Buffer.from(censusBytes);tampered[10]^=1;fs.writeFileSync(censusFile,tampered);
+    assert.throws(()=>delivery.prepare({...options,savedManifest}),{code:'native-svn-state-changed'});
+    fs.unlinkSync(censusFile);assert.throws(()=>delivery.prepare({...options,savedManifest}),{code:'native-svn-state-missing'});
+    fs.writeFileSync(censusFile,censusBytes);
+    const forged=structuredClone(savedManifest);forged.prepared.snapshots[0].svn_state_ref.extra=1;
+    assert.throws(()=>delivery.readSnapshotSvnState(request.resultFile,forged.prepared.snapshots[0]),{code:'native-svn-state-ref-invalid'});
+    // Manifests written before this change keep their embedded census readable.
+    const legacy={...manifest.prepared.snapshots[0],svn_state:svnState};delete legacy.svn_state_ref;
+    assert.deepEqual(delivery.readSnapshotSvnState(request.resultFile,legacy),svnState);
+    console.log('PASS native SVN census sibling: manifest binds a >8 MiB census by hash, resume verifies it, tampered/missing/forged refs refuse, legacy embedded census readable');
+  }finally{reset.captureAttemptSnapshot=capture;f.cleanup();}
 }
 async function protectedLeaseRenewal() {
   const f=await fixture(),lease=require('./forge-unit-lease');
@@ -985,4 +1025,4 @@ async function observedPhases(){
 module.exports={fixture,main,protectedLeaseRenewal,documentaryContinuation,initialMixedDocumentary,guardedHandoff,freezeTime,fileMap,restoreDir};
 async function continuations(){await durableReplay(true);await guardedHandoff();await ordinaryPublication();}
 async function correctedContinuations(){await standaloneReservation({corrected:true});await durableReplay(true,true);}
-if(require.main===module)(process.argv.includes('--cohort')?runCohort(Number(process.argv[process.argv.indexOf('--cohort')+1])):process.argv.includes('--standalone')?standaloneReservation():process.argv.includes('--standalone-negative')?standaloneNegativeEvidence():process.argv.includes('--continuations')?continuations():process.argv.includes('--corrected')?correctedContinuations():process.argv.includes('--observed-phases')?observedPhases():isolatedMain()).catch(error=>{console.error(error);process.exitCode=1;});
+if(require.main===module)(process.argv.includes('--cohort')?runCohort(Number(process.argv[process.argv.indexOf('--cohort')+1])):process.argv.includes('--standalone')?standaloneReservation():process.argv.includes('--standalone-negative')?standaloneNegativeEvidence():process.argv.includes('--continuations')?continuations():process.argv.includes('--corrected')?correctedContinuations():process.argv.includes('--observed-phases')?observedPhases():process.argv.includes('--svn-census')?svnCensusSibling():isolatedMain()).catch(error=>{console.error(error);process.exitCode=1;});

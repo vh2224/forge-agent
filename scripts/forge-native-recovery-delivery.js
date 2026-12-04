@@ -555,6 +555,44 @@ function writeAttemptSpool(request,handle,role,file,bytes,options){
   const admission=api('forge-native-host-bridge').assertNativeAdmission(handle,request);
   return admission.writeImmutable(role,file,Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes));
 }
+// A strict SVN census inventories and hashes every path (183k rows, ~60 MB in a
+// real working copy), which no bounded manifest can carry. The manifest keeps
+// {sha256, bytes} of the exact census bytes; the census lives in an immutable,
+// content-addressed sibling of the result file. Legacy embedded snapshots stay valid.
+const SVN_STATE_MAX_BYTES=268435456;
+function svnStateFile(resultFile,sha256){return resultFile+'.svn-state.'+sha256+'.json';}
+function externalizeSvnStates(snapshots,resultFile){
+  const pending=[];
+  const out=snapshots.map(snapshot=>{
+    if(!Object.hasOwn(snapshot,'svn_state'))return snapshot;
+    const bytes=Buffer.from(JSON.stringify(snapshot.svn_state));
+    if(bytes.length>SVN_STATE_MAX_BYTES)fail('native-svn-state-bound');
+    const sha256=hash(bytes),{svn_state,...rest}=snapshot;
+    pending.push({file:svnStateFile(resultFile,sha256),bytes});
+    return {...rest,svn_state_ref:{sha256,bytes:bytes.length}};
+  });
+  return {snapshots:out,pending};
+}
+function svnStateRef(snapshot){
+  const ref=snapshot?.svn_state_ref;
+  if(!ref||typeof ref!=='object'||Array.isArray(ref)||Object.keys(ref).sort().join(',')!=='bytes,sha256'
+    ||!/^[a-f0-9]{64}$/.test(ref.sha256||'')||!Number.isSafeInteger(ref.bytes)||ref.bytes<0||ref.bytes>SVN_STATE_MAX_BYTES
+    ||Object.hasOwn(snapshot,'svn_state'))fail('native-svn-state-ref-invalid');
+  return ref;
+}
+// Returns the exact census bound by a manifest snapshot, embedded or external.
+function readSnapshotSvnState(resultFile,snapshot){
+  if(!Object.hasOwn(snapshot||{},'svn_state_ref'))return snapshot?.svn_state;
+  const ref=svnStateRef(snapshot),file=svnStateFile(resultFile,ref.sha256);
+  let stat;try{stat=fs.lstatSync(file);}catch(error){if(error.code==='ENOENT')fail('native-svn-state-missing');throw error;}
+  if(!stat.isFile()||stat.isSymbolicLink()||stat.size!==ref.bytes)fail('native-svn-state-changed');
+  const bytes=fs.readFileSync(file);
+  if(bytes.length!==ref.bytes||hash(bytes)!==ref.sha256)fail('native-svn-state-changed');
+  return JSON.parse(bytes);
+}
+function assertSvnStateRefs(snapshots,resultFile){
+  for(const snapshot of snapshots||[])if(Object.hasOwn(snapshot,'svn_state_ref'))readSnapshotSvnState(resultFile,snapshot);
+}
 function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linkedEntryOptions,savedManifest,persistDeliveryReceipt,leaseRenewal,documentaryContinuation,coveragePolicy,supplementalCoverage,verificationContinuation,artifactAdvisoryReview,onPhase,onCheck,nativeHostAdmission}={}){
   if(typeof assertBoundary!=='function'||typeof assertAuthority!=='function')fail('live-controller-boundary-required');
   if(nativeHostAdmission!==undefined)api('forge-native-host-bridge').assertNativeAdmission(nativeHostAdmission,request);
@@ -581,10 +619,13 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   const checked=roots.validatePlan(plan,r.execution_contract);
   const standalone=r.scope==='standalone-task';
   const taskPreparation=standalone?execution.prepare({...r,nativeInvocation},r.contextRoot || r.cwd,r.cwd):null;
+  let svnStatePending=[];
   const prepared=savedManifest?.prepared || {execution_contract:r.execution_contract,claims:checked.writes,
     snapshots:taskPreparation?.snapshots || r.execution_contract.code_roots.map(root=>({...api('forge-surgical-reset').captureAttemptSnapshot(root.path),root_id:root.id})),
     protected_owner:execution.protectedSnapshot(r.contextRoot),
     protected_roots:r.execution_contract.code_roots.map(root=>({root_id:root.id,path:root.path,snapshot:execution.protectedSnapshot(root.path)}))};
+  if(savedManifest)assertSvnStateRefs(prepared.snapshots,r.resultFile);
+  else{const external=externalizeSvnStates(prepared.snapshots,r.resultFile);prepared.snapshots=external.snapshots;svnStatePending=external.pending;}
   const planHash=hash(plan),contextHash=hash(context);
   const inputs = savedManifest?.inputs || (taskPreparation ? Object.keys(taskPreparation.inputs).map(file=>['Task input',file]) : inputSections(r)).map(([label,file]) => ({label,file,sha256:hash(readInput(file))}));
   const {identity:verificationIdentity,seal}=verificationPolicy(r,plan);
@@ -658,7 +699,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   if(policy&&!supplement)manifest.coverage_policy=policy;
   if(savedManifest && roots.digest(manifest)!==roots.digest(savedManifest))fail('milestone-manifest-changed');
   const manifestFile=r.resultFile+'.manifest.json', receiptFile=r.resultFile+'.receipt.json';
-  for(const file of [manifestFile,receiptFile])for(const root of [r.contextRoot,...r.execution_contract.code_roots.map(row=>row.path)])
+  for(const file of [manifestFile,receiptFile,...svnStatePending.map(row=>row.file)])for(const root of [r.contextRoot,...r.execution_contract.code_roots.map(row=>row.path)])
     api('forge-xllm').validateResultFileTarget(file,root);
   const attemptByRecord=new WeakMap();
   const mintAttempt=(record,pointer,bytes)=>{
@@ -795,6 +836,12 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
     manifest(){return structuredClone(manifest);},
     start(){
       open();guard();
+      // The census precedes the manifest: a published manifest never names a missing census.
+      for(const row of svnStatePending){
+        try {writeAttemptSpool(request,nativeHostAdmission,'native-snapshot',row.file,row.bytes,{flag:'wx'});}catch(error){
+          if(error.code!=='EEXIST'||!fs.readFileSync(row.file).equals(row.bytes))throw error;
+        }
+      }
       const bytes=JSON.stringify(manifest);
       try {writeAttemptSpool(request,nativeHostAdmission,'native-manifest',manifestFile,bytes,{flag:'wx'});}catch(error){
         if(error.code!=='EEXIST'||fs.readFileSync(manifestFile,'utf8')!==bytes)throw error;
@@ -1098,4 +1145,4 @@ async function replay({request,recovery,runtime,nativeOptions}) {
   const verified=successor(()=>session.verify(effectiveResult)),published=successor(()=>session.publish(effectiveResult));
   return {action:'replay',provider_called:false,result:{verified,published}};
 }
-module.exports={prepare,replay,getPublicationWitness,assertOriginalPublicationWitness,getPublicationAttemptWitness,assertOriginalPublicationAttemptWitness,requireExplicitVerify,criterionBindings,resultContract,packagePrompt,readInput,INPUT_MAX_BYTES,createLeaseRenewalReconciliation,reconcileLeaseRenewalSurface,createDocumentaryContinuation,createVerificationContinuation,isGlobalEvidenceLine,isObservedTestLine};
+module.exports={prepare,replay,readSnapshotSvnState,SVN_STATE_MAX_BYTES,getPublicationWitness,assertOriginalPublicationWitness,getPublicationAttemptWitness,assertOriginalPublicationAttemptWitness,requireExplicitVerify,criterionBindings,resultContract,packagePrompt,readInput,INPUT_MAX_BYTES,createLeaseRenewalReconciliation,reconcileLeaseRenewalSurface,createDocumentaryContinuation,createVerificationContinuation,isGlobalEvidenceLine,isObservedTestLine};

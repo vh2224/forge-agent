@@ -1240,3 +1240,11 @@ A real working copy passed the explicit byte limit and exceeded the fixed 60-sec
 Accept a bounded `timeoutMs` in the Sidecar recovery snapshot limits and carry it through inspection and fenced remeasurement. The default whole-root and individual command budgets still apply when the corresponding deadline is not overridden. Require complete root coverage and the original writer and origin checks before either recovery or administrative retirement.
 
 The owner fixtures compare different time budgets and preserve original metadata when bound evidence changes. The VCS fixture exercises the distinction between the ordinary and extended deadlines with an injected clock and real SVN commands.
+
+## 2026-12-04 — Bind the strict SVN census outside the Native manifest
+
+A real SVN working copy produced a strict census of 183,497 hashed entries, about 61 MiB of JSON. The Native delivery manifest embedded it, and the owner bridge refused the write with `native-host-spool-bound` against the 8 MiB manifest bound. The refusal named neither the role nor the size.
+
+Keep the manifest bounded. `prepared.snapshots[].svn_state` becomes `svn_state_ref: {sha256, bytes}`, which binds the exact census bytes. The bytes live in the immutable, content-addressed sibling `<resultFile>.svn-state.<sha256>.json`. They are written before the manifest, so a published manifest never names a missing census. The bridge admits that file only under the dedicated `native-snapshot` role and reserved name. The role has a 256 MiB per-file bound and a separate 512 MiB aggregate, so it never consumes the worker or evidence spool. A resumed attempt rereads every referenced census and refuses `native-svn-state-missing`, `native-svn-state-changed` or `native-svn-state-ref-invalid`. Manifests with an embedded census remain readable through `readSnapshotSvnState`. Spool refusals now carry closed `spool_diagnostic` data: role, bytes and bound.
+
+No reader consumes the census content today. It is evidence bound by the manifest hash, and reset uses its own repository state. The fixtures cover a census above 8 MiB, an exact sibling, an unchanged resume, tampered, missing and forged references, legacy embedded reads, role and name pairing, separate aggregates, idempotent rewrite and the diagnostic.
