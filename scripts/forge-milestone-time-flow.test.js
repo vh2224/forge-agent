@@ -256,6 +256,77 @@ function restart(f, snapshotFile, command, extra = {}) {
 function main() {
   test('historical-producer-no-contract-golden-and-current-readonly-committed-replay', baseline);
   if (process.argv.includes('--capture-baseline')) return;
+  test('paused estimate retains canonical producer basis and accepts only its real continued completion', () => {
+    const f = fixture('claude', false), selection = require('./forge-milestone-time-selection');
+    const mr = `.gsd/milestones/${M}/${M}`;
+    write(f.cwd, mr + '-SCOPE.md', '# Estimate fixture\n');
+    const codeFile = write(f.cwd, 'src/fixture.js', 'module.exports = 1;\n');
+    const code = { root: path.join(f.cwd, 'src'), files: ['fixture.js'], revision: 'fixture-1' };
+    f.input.code = code;
+    const base = Date.now() - 5000;
+    f.options = { now: () => base + f.at, prefsReader };
+    assert.equal(selection.enroll(f.cwd, M, { source: 'owner', now: base }).status, 'enrolled');
+    f.at = 1;
+    const first = invoke(f, 'next');
+    assert.equal(first.outcome, 'dispatch_required', JSON.stringify(first));
+    assert.equal(first.unit.key, 'estimate-milestone/' + M);
+    const firstProducer = first.controller_result.details.time_options;
+    const firstBegin = beginRecord(f, first);
+    f.at = 2;
+    const paused = invoke(f, 'pause', first.snapshot);
+    assert.equal(paused.lifecycle, 'paused', JSON.stringify(paused));
+    const eventFile = controller.eventsFile(f.cwd, M), originalEvents = fs.readFileSync(eventFile);
+    const beginKey = controller.resumedBeginKey(paused.boundary.idempotency_key);
+    f.at = 3;
+    for (const [extra, reason] of [
+      [{ response: 'run it' }, 'execution-resume-intent-required'],
+      [{ resume_intent: 'execute', response: 'run it' }, 'execution-resume-intent-invalid'],
+      [{ resume_intent: 'complete' }, 'execution-resume-intent-invalid'],
+    ]) {
+      assert.equal(invoke(f, 'resume', paused.snapshot, extra).reason_code, reason);
+      assert.deepStrictEqual(fs.readFileSync(eventFile), originalEvents);
+      assert.equal(controller.lookupRecord(f.cwd, 'transaction', beginKey), null);
+    }
+    fs.writeFileSync(codeFile, 'module.exports = 2;\n');
+    const changed = invoke(f, 'resume', paused.snapshot, { resume_intent: 'execute' });
+    assert.equal(changed.reason_code, 'time-option-pending', JSON.stringify(changed));
+    assert.equal(controller.lookupRecord(f.cwd, 'transaction', beginKey), null);
+    fs.writeFileSync(codeFile, 'module.exports = 1;\n');
+    const resumed = invoke(f, 'resume', paused.snapshot, { resume_intent: 'execute' });
+    assert.equal(resumed.outcome, 'dispatch_required', JSON.stringify(resumed));
+    const resumedProducer = resumed.controller_result.details.time_options;
+    assert.equal(resumedProducer.begin_key, beginKey);
+    assert.deepStrictEqual(resumedProducer.producer_basis, firstProducer.producer_basis);
+    assert.equal(resumedProducer.key_suffix, firstProducer.key_suffix);
+    assert.equal(resumed.snapshot.step_count, first.snapshot.step_count);
+    assert.equal(controller.lookupRecord(f.cwd, 'transaction', firstBegin.idempotency_key + ':complete'), null);
+
+    const channels = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-estimate-resume-channels-'));
+    roots.push(channels);
+    const request = { cwd: code.root, contextRoot: f.cwd, milestoneId: M, unitType: 'estimate-milestone',
+      resultFile: path.join(channels, 'result.json'), dispatchId: 'continued-estimate', workflowId: f.input.workflow_id,
+      resumedPublication: resumed.controller_result.details.resumed_publication,
+      route: { host_runtime: f.host, resolved_worker_engine: f.host, worker_mode: 'native' } };
+    const publisher = spawnSync(process.execPath, ['-e', `
+      const fs = require('fs'), sidecar = require(process.argv[1]);
+      const { request, path, content } = JSON.parse(fs.readFileSync(0, 'utf8'));
+      sidecar.beginArtifactAttempt(request);
+      sidecar.acceptArtifactResult(request, { status: 'done', summary: 'Fixture estimate', questions: [],
+        artifacts: [{ path, content: JSON.stringify(content) }] }, { providerCalled: true })
+        .catch(error => { console.error(error); process.exitCode = 1; });
+    `, path.join(__dirname, 'forge-unit-sidecar.js')], { input: JSON.stringify({ request, path: mr + '-OPTIONS.json',
+      content: require('./fixtures/milestone-options/proposals.json').base }), encoding: 'utf8', timeout: 20000 });
+    assert.equal(publisher.status, 0, publisher.stderr);
+    f.at = 4;
+    const completed = invoke(f, 'complete', resumed.snapshot, { result: { status: 'done' } });
+    assert.equal(completed.outcome, 'completed', JSON.stringify(completed));
+    assert.equal(selection.readSelectionState(f.cwd, M, { code }).status, 'materialization-required');
+    const materialized = selection.prepareBoundary(f.cwd, M, { code, now: base + 5 });
+    assert.equal(materialized.status, 'materialized', JSON.stringify(materialized));
+    const options = time.listOptions({ cwd: f.cwd, milestone: M }).records;
+    assert.equal(options.length, 1);
+    assert.equal(options[0].record.producer_basis.frozen_at, firstBegin.created_at);
+  });
   test('current-no-contract-native-plan-enrolled-and-completed-through-canonical-result', () => {
     for (const host of ['claude', 'codex']) {
       const f = fixture(host, false); f.at = 1;
@@ -374,15 +445,22 @@ function main() {
       questions.answer({ cwd: f.cwd, identity: opened.identity_sha256, answers: [{ id: 'functional-id', answer: 'yes', source: 'user-text' }] });
       assert.equal(restart(f, file, 'resume-budget').outcome, 'dispatch_required');
     });
-    test(host + ': cap-transition-pause-fail-expired-safe-persist-result-and-boundary-continuation', () => {
+    test(host + ': cap-transition-pause-fail-expired-safe-persist-result-and-question-continuation', () => {
       for (const action of ['pause', 'fail', 'expired-safe', 'persist-result']) {
         const f = fixture(host); f.at = 1; const selected = invoke(f, 'next'); f.at = 150;
         assert(transition(f, selected, action).ok, action);
         if (action === 'pause') {
           const boundary = controller.lookupRecord(f.cwd, 'boundary', selected.unit.key);
-          const resumed = orchestrate.next({ ...f.input, host_runtime: host, boundary, response: 'yes' }, f.options);
-          assert.equal(resumed.outcome, 'completed', JSON.stringify(resumed));
-          const begin = controller.lookupRecord(f.cwd, 'transaction', 'forge-orchestrate-resume:' + boundary.idempotency_key);
+          const refused = orchestrate.next({ ...f.input, host_runtime: host, boundary, response: 'yes' }, f.options);
+          assert.equal(refused.reason_code, 'execution-resume-boundary-invalid', 'a raw pause transition does not record a question');
+          const question = fixture(host);
+          question.at = 1;
+          const paused = invoke(question, 'pause');
+          assert.equal(paused.outcome, 'needs_input');
+          question.at = 150;
+          const resumed = invoke(question, 'resume', paused.snapshot, { response: 'yes' });
+          assert.equal(resumed.outcome, 'resumed', JSON.stringify(resumed));
+          const begin = controller.lookupRecord(question.cwd, 'transaction', 'forge-orchestrate-resume:' + paused.boundary.idempotency_key);
           assert.equal(begin.time_admission.decision, 'boundary-continuation');
         }
       }

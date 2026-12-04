@@ -92,7 +92,15 @@ function main(){const helper=require('./forge-loop-failure.test'),controller=req
    const selected=invoke(f,'next',f.input,null,undefined,base+1);assert.equal(selected.unit.type,'execute-task');const paused=invoke(f,'pause',f.input,selected.snapshot,undefined,base+2000);
    const refused=invoke(f,'resume',{...f.input,resume_intent:'execute'},paused.snapshot,undefined,base+2001);assert.equal(refused.reason_code,'milestone-budget-exhausted',JSON.stringify(refused));assert.equal(refused.snapshot.lifecycle,'paused');assert.equal(controller.lookupRecord(f.cwd,'transaction','forge-orchestrate-resume-execution:'+paused.boundary.idempotency_key),null,'authorization resume cannot use the answer-as-result budget exception');
   }
-  const f=helper.fixture('codex','auto',false);roots.push(f);const paused=invoke(f,'pause',f.input,f.selected.snapshot);assert.equal(paused.unit.type,'plan-slice');const answered=invoke(f,'resume',{...f.input,response:{choice:'review accepted'}},paused.snapshot);assert.equal(answered.outcome,'resumed');assert.equal(answered.lifecycle,'idle','legitimate answer-as-result remains compatible outside unfinished execute-task');
-  console.log('PASS fresh-process execute resume retains same unit until genuine captured delivery; idempotence, invalid results and answer-as-result compatibility');
+  const f = helper.fixture('codex', 'auto', false);
+  roots.push(f);
+  const paused = invoke(f, 'pause', f.input, f.selected.snapshot);
+  assert.equal(paused.unit.type, 'plan-slice');
+  const rejected = invoke(f, 'resume', { ...f.input, response: { choice: 'review accepted' } }, paused.snapshot);
+  assert.equal(rejected.reason_code, 'execution-resume-intent-required', 'a planner whose dispatch was paused still needs to run');
+  const resumed = invoke(f, 'resume', { ...f.input, resume_intent: 'execute' }, paused.snapshot);
+  assert.equal(resumed.outcome, 'dispatch_required', JSON.stringify(resumed));
+  assert.equal(resumed.unit.key, paused.unit.key);
+  console.log('PASS fresh-process pause/resume retains same execution unit until genuine captured delivery; a dispatch-paused planner also requires execution');
  }finally{for(const f of roots)helper.cleanup(f);}}
 if(process.argv[2]==='--child')child();else try{main();}catch(error){console.error(error.stack);process.exitCode=1;}

@@ -1027,23 +1027,262 @@ function partialQuestions(cwd, paused, options) {
   if (questions.some(row => row.status === 'pending')) throw new ControllerError('pending-questions', 'partial pause retains unanswered decisions');
   return questions;
 }
+function dispatchPauseKey(begin) {
+  return 'forge-orchestrate-pause:' + sha({ milestone: begin.milestone, unit: begin.unit.key,
+    begin_key: begin.idempotency_key, generation: begin.lease_generation });
+}
+function resumedBeginKey(pauseKey) { return 'forge-orchestrate-resume-execution:' + pauseKey; }
+
+// Resolve the exact committed begin and its published event before assigning
+// pause intent. The pause key alone grants no authority.
+function readPauseOrigin(cwd, key, knownBeginKey) {
+  const paused = lookupRecord(cwd, 'transaction', key);
+  if (paused?.action !== 'pause' || paused.phase !== 'committed' || !paused.boundary?.handoff_ready
+      || paused.result?.status !== 'cancelled' || paused.result.output?.decomposition_attempt) return null;
+  const partial = paused.result.output?.partial_attempt;
+  const question = !partial && key.endsWith(':needs-input');
+  const beginKey = knownBeginKey ?? partial?.begin_key ?? (question ? key.slice(0, -':needs-input'.length) : null);
+  const candidates = beginKey ? [lookupRecord(cwd, 'transaction', beginKey)] : discoverRecords(cwd, 'transaction');
+  const begins = candidates.filter(begin => begin?.action === 'begin' && begin.phase === 'committed' && !begin.batch
+    && begin.milestone === paused.milestone && begin.unit.key === paused.unit.key && begin.host_runtime === paused.host_runtime
+    && begin.owner_digest === paused.owner_digest && begin.lease_generation === paused.lease_generation
+    && begin.after.state.active_slice === paused.after.state.active_slice
+    && (partial ? partial.begin_key === begin.idempotency_key && partial.begin_checksum === sha(begin)
+      : key === (question ? begin.idempotency_key + ':needs-input' : dispatchPauseKey(begin))));
+  if (begins.length !== 1 || sha(lookupRecord(cwd, 'result', key)) !== paused.boundary.result_checksum) return null;
+  const [begin] = begins;
+  const events = readEvents(eventsFile(cwd, paused.milestone));
+  const indexOf = record => {
+    const matching = events.filter(event => event.idempotency_key === record.idempotency_key);
+    if (matching.length !== 1) return -1;
+    const [{ sequence, ...event }] = matching;
+    return sha(event) === sha(record.event) && Number.isSafeInteger(sequence) ? sequence : -1;
+  };
+  const before = indexOf(begin);
+  if (before < 1 || indexOf(paused) <= before) return null;
+  const executionOnly = ['execute-task', 'complete-slice', 'complete-milestone', 'estimate-milestone'];
+  return { begin, paused, kind: partial ? 'partial' : question && !executionOnly.includes(begin.unit.type) ? 'question' : 'dispatch' };
+}
+
+function resumedPauseOrigin(cwd, begin) {
+  const link = begin.resumed_pause;
+  if (!link || begin.idempotency_key !== resumedBeginKey(link.key)) return null;
+  const origin = readPauseOrigin(cwd, link.key, link.begin_key);
+  if (!origin || origin.kind === 'question' || sha(origin.paused) !== link.checksum
+      || origin.begin.unit.key !== begin.unit.key || origin.begin.milestone !== begin.milestone
+      || origin.begin.after.state.active_slice !== begin.after.state.active_slice
+      || origin.begin.lease_generation === begin.lease_generation
+      || link.begin_checksum && sha(origin.begin) !== link.begin_checksum) return null;
+  return origin;
+}
+
+function originalEstimateKey(cwd, begin) {
+  const seen = new Set();
+  while (begin?.resumed_pause) {
+    if (seen.has(begin.idempotency_key)) return null;
+    seen.add(begin.idempotency_key);
+    begin = resumedPauseOrigin(cwd, begin)?.begin;
+  }
+  return begin?.idempotency_key;
+}
+
+// Ordinary re-dispatch uses the existing native/sidecar owner publication, which
+// the CLI can observe without imported process claims or an arbitrary file path.
+function observeResumedPublication(cwd, milestone, unit, slice) {
+  const sidecar = require('./forge-unit-sidecar');
+  const owner = physicalOwner(cwd);
+  const locations = sidecar.locations({ scope: 'milestone', unitType: unit.type, milestoneId: milestone,
+    contextRoot: owner, ...(/slice|plan-check/.test(unit.type) ? { sliceId: slice } : {}) });
+  const observed = locations.required.map(reference => {
+    const file = sidecar.target(owner, reference);
+    let fileStat;
+    try { fileStat = fs.lstatSync(file); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return { path: reference, sha256: null, content: null };
+    }
+    if (!fileStat.isFile() || fileStat.isSymbolicLink() || fileStat.nlink !== 1) missingResumedPublication();
+    const limit = locations.rules[reference]?.kind === 'delivery' ? require('./forge-delivery').MAX_FILE_BYTES : sidecar.MAX_ARTIFACT_BYTES;
+    const read = require('./forge-autonomy-sources').readBoundedStableFile(file, limit);
+    if (read.error || read.stat.nlink !== 1 || ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].some(key => read.stat[key] !== fileStat[key])) {
+      missingResumedPublication();
+    }
+    const content = read.buffer.toString('utf8');
+    if (!Buffer.from(content, 'utf8').equals(read.buffer)) throw new ControllerError('execution-resume-delivery-required', 'owner publication source is not UTF-8');
+    return { path: reference, sha256: crypto.createHash('sha256').update(read.buffer).digest('hex'), content };
+  });
+  return { sidecar, locations, observed };
+}
+
+function missingResumedPublication() {
+  throw new ControllerError('execution-resume-delivery-required', 'fresh begin-bound owner publication required');
+}
+function publisherRecordFile(cwd, beginKey, kind = 'published') {
+  const root = require('./forge-owner-transport-window').controlRoot(cwd);
+  const stat = fs.lstatSync(root);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) missingResumedPublication();
+  return path.join(fs.realpathSync.native(root), `resumed-publication-${sha(beginKey)}-${kind}.json`);
+}
+function readPublisherRecord(file) {
+  let stat;
+  try { stat = fs.lstatSync(file); }
+  catch (cause) { if (cause.code === 'ENOENT') return null; throw cause; }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) missingResumedPublication();
+  const source = require('./forge-autonomy-sources').readBoundedStableFile(file, 256 * 1024);
+  if (source.error || source.stat.nlink !== 1) missingResumedPublication();
+  let value;
+  try { value = JSON.parse(source.buffer); } catch { missingResumedPublication(); }
+  const { storage_checksum, ...record } = value || {};
+  if (storage_checksum !== sha(record)) missingResumedPublication();
+  return record;
+}
+function publisherBinding(cwd, begin, dispatchId, source, fingerprint) {
+  return { owner: physicalOwner(cwd), milestone: begin.milestone, unit: begin.unit.key,
+    slice: begin.after.state.active_slice, host_runtime: begin.host_runtime, workflow_id: begin.workflow_binding?.workflow_id ?? null,
+    begin_key: begin.idempotency_key, begin_checksum: sha(begin), lease_generation: begin.lease_generation,
+    owner_digest: begin.owner_digest, dispatch_id: dispatchId, source, fingerprint };
+}
+function activePublicationBegin(cwd, unit) {
+  const lease = forgeLease.readLease(forgeLease.leaseFile(cwd, unit)).record;
+  if (!lease?.request_id?.startsWith('forge-orchestrate-resume-execution:')) return null;
+  const begin = lookupRecord(cwd, 'transaction', lease.request_id);
+  return begin?.resumed_pause?.publication_required ? { begin, lease } : null;
+}
+function withActiveResumedPublisher(cwd, input, operation) {
+  const unit = unitFromRequest({ unit: input.unit });
+  if (input.selected_begin === undefined && !activePublicationBegin(cwd, unit.key)) return null;
+  return require('./forge-owner-transport-window').withMutation(cwd, () => {
+    const current = activePublicationBegin(cwd, unit.key);
+    if (!current) missingResumedPublication();
+    const { begin, lease } = current;
+    const selected = { idempotency_key: begin.idempotency_key, begin_checksum: sha(begin), generation: begin.lease_generation };
+    if (begin.action !== 'begin' || begin.phase !== 'committed' || begin.unit.key !== unit.key || begin.milestone !== input.milestone
+        || Object.keys(input.selected_begin ?? {}).length !== 3 || sha(input.selected_begin) !== sha(selected)
+        || begin.host_runtime !== input.host_runtime || begin.lease_generation !== lease.generation
+        || (input.slice != null && begin.after.state.active_slice !== input.slice)
+        || (begin.workflow_binding && input.workflow_id !== begin.workflow_binding.workflow_id)
+        || ownerDigest(lease.owner_token) !== begin.owner_digest || forgeLease.observe(cwd, unit.key).reason !== 'lease-active'
+        || !['artifact-receipt', 'supervised-native'].includes(input.source) || !input.dispatch_id
+        || !/^[a-f0-9]{64}$/.test(input.fingerprint)) missingResumedPublication();
+    return operation(begin, publisherBinding(cwd, begin, input.dispatch_id, input.source, input.fingerprint));
+  });
+}
+function validateResumedPublisher(cwd, input) {
+  return withActiveResumedPublisher(cwd, input, (begin, binding) => {
+    const started = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key, 'started'));
+    if (started && sha(started.binding) !== sha(binding)) missingResumedPublication();
+    return binding;
+  });
+}
+function registerResumedPublisher(cwd, input, receipt) {
+  return withActiveResumedPublisher(cwd, input, (begin, binding) => {
+    const file = publisherRecordFile(cwd, begin.idempotency_key, 'started');
+    const published = publisherRecordFile(cwd, begin.idempotency_key);
+    if (readPublisherRecord(file) || readPublisherRecord(published)) missingResumedPublication();
+    if (receipt && input.source !== 'artifact-receipt') missingResumedPublication();
+    const before = input.source === 'supervised-native'
+      ? observeResumedPublication(cwd, begin.milestone, begin.unit, begin.after.state.active_slice)
+        .observed.map(({ path, sha256 }) => ({ path, sha256 })) : null;
+    const started = { binding, before };
+    writeAtomic(file, started, false);
+    if (receipt) {
+      const created = fs.lstatSync(file);
+      try { receipt.write(binding); }
+      catch (error) {
+        // Provider entry follows a successful started receipt. Retract only this
+        // registration while the owner fence still covers both observations.
+        let absent = false;
+        try { fs.lstatSync(receipt.file); } catch (cause) { absent = cause.code === 'ENOENT'; }
+        if (absent) {
+          try {
+            const current = fs.lstatSync(file);
+            if (['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every(key => created[key] === current[key])
+                && sha(readPublisherRecord(file)) === sha(started) && !readPublisherRecord(published)) fs.unlinkSync(file);
+          } catch { /* Keep uncertain evidence and the original write error. */ }
+        }
+        throw error;
+      }
+    }
+    return binding;
+  });
+}
+function readResumedPublisher(cwd, input) {
+  return withActiveResumedPublisher(cwd, input, (_begin, binding) => {
+    assertResumedPublisher(cwd, binding);
+    return binding;
+  });
+}
+function assertResumedPublisher(cwd, binding) {
+  const begin = lookupRecord(cwd, 'transaction', binding?.begin_key);
+  if (!begin?.resumed_pause?.publication_required || begin.action !== 'begin' || begin.phase !== 'committed'
+      || sha(binding) !== sha(publisherBinding(cwd, begin, binding.dispatch_id, binding.source, binding.fingerprint))) missingResumedPublication();
+  const lease = forgeLease.readLease(forgeLease.leaseFile(cwd, begin.unit.key)).record;
+  if (!lease || lease.request_id !== begin.idempotency_key || lease.generation !== begin.lease_generation
+      || ownerDigest(lease.owner_token) !== begin.owner_digest || forgeLease.observe(cwd, begin.unit.key).reason !== 'lease-active') missingResumedPublication();
+  const start = readPublisherRecord(publisherRecordFile(cwd, binding.begin_key, 'started'));
+  const done = readPublisherRecord(publisherRecordFile(cwd, binding.begin_key));
+  if (!start || sha(start.binding) !== sha(binding) || done && sha(done.binding) !== sha(binding)) missingResumedPublication();
+  return { begin, start, done };
+}
+function readResumedArtifactHashes(cwd, begin) {
+  const { sidecar, locations, observed } = observeResumedPublication(cwd, begin.milestone, begin.unit, begin.after.state.active_slice);
+  const shape = { status: 'done', summary: 'Owner publication', questions: [], artifacts: observed.map(({path, content}) => ({path, content})) };
+  if (!sidecar.validateArtifacts(shape, locations.allowed, locations.required, Infinity, locations.rules)) missingResumedPublication();
+  return { locations, artifacts: observed.map(({ path, sha256 }) => ({ path, sha256 })) };
+}
+function sealResumedPublisher(cwd, binding, terminalChecksum, authoredArtifacts) {
+  return require('./forge-owner-transport-window').withMutation(cwd, () => {
+    const { begin, start, done } = assertResumedPublisher(cwd, binding);
+    const { locations, artifacts } = readResumedArtifactHashes(cwd, begin);
+    if (!/^[a-f0-9]{64}$/.test(terminalChecksum)) missingResumedPublication();
+    if (binding.source === 'artifact-receipt') {
+      if (!Array.isArray(authoredArtifacts) || artifacts.some(row => {
+        const authored = authoredArtifacts.find(item => item.path === row.path);
+        return !authored || sha(authored.content) !== row.sha256;
+      })) missingResumedPublication();
+    } else if (!Array.isArray(start.before) || !artifacts.some(row => {
+      const before = start.before.find(item => item.path === row.path);
+      return before && before.sha256 !== row.sha256 && (!locations.delivery || row.path === locations.delivery.output);
+    })) missingResumedPublication();
+    const proof = { binding, terminal_sha256: terminalChecksum, artifacts };
+    if (done && sha(done) !== sha(proof)) missingResumedPublication();
+    if (!done) writeAtomic(publisherRecordFile(cwd, begin.idempotency_key), proof, false);
+  });
+}
+function proveResumedPublication(cwd, begin) {
+  const origin = resumedPauseOrigin(cwd, begin);
+  if (origin?.kind !== 'dispatch' || origin.begin.resumed_pause && !origin.begin.resumed_pause.publication_required) missingResumedPublication();
+  const proof = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key));
+  if (!proof?.binding || sha(proof.binding) !== sha(publisherBinding(cwd, begin, proof.binding.dispatch_id,
+    proof.binding.source, proof.binding.fingerprint)) || !/^[a-f0-9]{64}$/.test(proof.terminal_sha256)) missingResumedPublication();
+  const start = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key, 'started'));
+  const { artifacts } = readResumedArtifactHashes(cwd, begin);
+  if (!start || sha(start.binding) !== sha(proof.binding) || sha(artifacts) !== sha(proof.artifacts)) missingResumedPublication();
+  return { begin_key: begin.idempotency_key, begin_checksum: sha(begin), dispatch_id: proof.binding.dispatch_id,
+    witness_sha256: sha(proof), artifacts };
+}
+
 function resumedPause(cwd, input, unit, options) {
   if (input.resume_from === undefined) return null;
-  const paused = lookupRecord(cwd, 'transaction', input.resume_from);
-  if (!paused || paused.phase !== 'committed' || paused.action !== 'pause' || !paused.boundary?.handoff_ready
-    || paused.unit.key !== unit.key || paused.milestone !== input.milestone
-    || input.slice && input.slice !== paused.after.state.active_slice) throw new ControllerError('unit-identity-mismatch', 'resume requires the exact durable paused unit');
-  if (paused.result?.output?.partial_attempt) {
-    const begin = lookupRecord(cwd, 'transaction', paused.result.output.partial_attempt.begin_key);
-    const live = begin && inspectSettledAttempt(cwd, begin, options, ['partial', 'blocked'], false);
+  const origin = readPauseOrigin(cwd, input.resume_from), paused = origin?.paused;
+  if (!origin || origin.kind === 'question' || paused.unit.key !== unit.key || paused.milestone !== input.milestone
+    || input.idempotency_key !== resumedBeginKey(paused.idempotency_key)
+    || sha(lookupRecord(cwd, 'boundary', unit.key)) !== sha(paused.boundary)
+    || input.slice && input.slice !== origin.begin.after.state.active_slice) throw new ControllerError('unit-identity-mismatch', 'resume requires the exact durable paused unit');
+  if (origin.kind === 'partial') {
+    const live = inspectSettledAttempt(cwd, origin.begin, options, ['partial', 'blocked'], false);
     if (!live || sha(live) !== sha(paused.result.output.partial_attempt)) throw new ControllerError('attempt-evidence-changed', 'paused attempt changed before resume');
   }
+  const observesPublication = origin.kind === 'dispatch' && !['execute-task', 'complete-slice'].includes(unit.type)
+    && (!origin.begin.resumed_pause || origin.begin.resumed_pause.publication_required);
   return { key: paused.idempotency_key, checksum: sha(paused),
-    pending_questions: paused.result?.output?.partial_attempt ? partialQuestions(cwd, paused, options) : [] };
+    begin_key: origin.begin.idempotency_key, begin_checksum: sha(origin.begin),
+    ...(observesPublication ? { publication_required: true } : {}),
+    pending_questions: origin.kind === 'partial' ? partialQuestions(cwd, paused, options) : [] };
 }
 function validatePausedEntry(cwd, begin, options) {
-  const paused = lookupRecord(cwd, 'transaction', begin.resumed_pause?.key);
-  if (!paused || sha(paused) !== begin.resumed_pause.checksum) throw new ControllerError('attempt-evidence-changed', 'paused entry changed');
+  const paused = resumedPauseOrigin(cwd, begin)?.paused;
+  if (!paused) throw new ControllerError('attempt-evidence-changed', 'paused entry changed');
   const questions = paused.result?.output?.partial_attempt ? partialQuestions(cwd, paused, options) : [];
   if (sha(questions) !== sha(begin.resumed_pause.pending_questions)) throw new ControllerError('pending-questions', 'actual answers changed');
   return questions;
@@ -1270,6 +1509,7 @@ function makeTransaction(cwd, input, action, unit, key, ownerToken, generation, 
   // Issue 343 U0d: owner-built plan evidence joins the normalized result (never caller input)
   // before the event and boundary checksums are composed, so result_checksum covers it.
   if (result && extra && extra.planValidation) result.plan_validation = clone(extra.planValidation);
+  if (result && extra?.resumedPublication) result.resumed_publication = extra.resumedPublication;
   const kind = boundaryKind(action);
   const event = {
     protocol_version: PROTOCOL_VERSION,
@@ -1392,6 +1632,17 @@ function runTransaction(cwd, transaction, ownerToken, generation, options) {
   const phases = new Set(PHASES);
   if (!phases.has(transaction.phase)) throw new ControllerError('invalid-request', `fase de transação desconhecida: ${transaction.phase}`);
   if (transaction.phase === 'committed') return { ok: true, reason: 'already-committed', transaction: publicTransaction(transaction, cwd) };
+  const publication = transaction.result?.resumed_publication;
+  if (publication) {
+    const begin = lookupRecord(cwd, 'transaction', publication.begin_key);
+    if (!begin?.resumed_pause?.publication_required || begin.phase !== 'committed' || begin.action !== 'begin'
+        || begin.unit.key !== transaction.unit.key || begin.milestone !== transaction.milestone
+        || begin.host_runtime !== transaction.host_runtime || begin.owner_digest !== transaction.owner_digest
+        || begin.lease_generation !== transaction.lease_generation
+        || sha(proveResumedPublication(cwd, begin)) !== sha(publication)) {
+      throw new ControllerError('execution-resume-delivery-required', 'owner publication changed after completion intent');
+    }
+  }
   // Issue 343 U0d: an uncommitted plan-slice intent (new or recovered by resume) proves its
   // saved evidence before anything is published or republished; committed history above never is.
   assertPlanIntent(cwd, transaction);
@@ -1583,6 +1834,14 @@ function beginInside(cwd, request, options, extra = {}) {
   const hostRuntime = forgeRuntime.normalizeHostRuntime(input.host_runtime === undefined ? input.hostRuntime : input.host_runtime);
   const key = transactionKey(input, 'begin', unit);
   const existing = lookupRecord(cwd, 'transaction', key);
+  if (input.question_resume_from !== undefined) {
+    const origin = serialBoundary && readPauseOrigin(cwd, input.question_resume_from);
+    if (origin?.kind !== 'question' || origin.paused.milestone !== input.milestone || origin.paused.unit.key !== unit.key
+        || key !== 'forge-orchestrate-resume:' + origin.paused.idempotency_key
+        || sha(lookupRecord(cwd, 'boundary', unit.key)) !== sha(origin.paused.boundary)) {
+      throw new ControllerError('unit-identity-mismatch', 'resume requires the exact durable question');
+    }
+  }
   const suppliedPatch = input.state_patch || input.statePatch || {};
   const hasPatchedSlice = own(suppliedPatch, 'active_slice');
   if (unit.type === 'execute-task' && hasPatchedSlice
@@ -1659,7 +1918,10 @@ function beginInside(cwd, request, options, extra = {}) {
   if (!admission.allowed) throw new ControllerError(admission.reason_code, 'Entrada recusada pelo contrato de tempo da milestone', admission.details);
   // After replay and beside budget admission: an explicit unit, an injected
   // inventory or a stale snapshot cannot bypass the owner's S02 state.
-  assertTimeOptionAdmission(cwd, input.milestone, unit, key, availabilitySlice, options);
+  const estimateBegin = unit.type === 'estimate-milestone' && resumed
+    ? lookupRecord(cwd, 'transaction', resumed.begin_key) : null;
+  assertTimeOptionAdmission(cwd, input.milestone, unit, key, availabilitySlice, options,
+    estimateBegin ? { beginKey: originalEstimateKey(cwd, estimateBegin) } : undefined);
   // Issue 343 U0d, read-only and independent of the time contract: a new execute-task begin
   // needs its slice's enrolled generation current; a new plan-slice begin is classified for
   // enrollment. Both decide before any path probe, lease or record.
@@ -1733,7 +1995,7 @@ function transition(cwd, request, options) {
   if (assertAction(input.action) === 'begin') return begin(cwd, input, options);
   return withMutex(cwd, 'unit-controller-transactions', () => transitionInside(cwd, request, options));
 }
-function transitionInside(cwd, request, options) {
+function transitionInside(cwd, request, options, verifiedPartial = false) {
   const input = object(request, 'request');
   const action = assertAction(input.action);
   const unit = unitFromRequest(input);
@@ -1748,14 +2010,32 @@ function transitionInside(cwd, request, options) {
   if (existing) return runTransaction(cwd, existing, ownerToken, generation, options);
   const otherPending = pendingTransactions(cwd);
   if (otherPending.length) throw new ControllerError('transaction-pending', 'recovery obrigatório antes de nova transição');
-  assertLease(cwd, unit.key, ownerToken, generation);
+  const held = assertLease(cwd, unit.key, ownerToken, generation);
+  const success = action === 'complete' && completionSucceeds(input);
+  const resumedBegin = (success || action === 'pause') && held.request_id?.startsWith('forge-orchestrate-resume-execution:')
+    ? lookupRecord(cwd, 'transaction', held.request_id) : null;
+  let resumedPublication;
+  if (resumedBegin?.resumed_pause?.publication_required) {
+    if (resumedBegin.phase !== 'committed' || resumedBegin.action !== 'begin' || resumedBegin.unit.key !== unit.key
+        || resumedBegin.milestone !== input.milestone || resumedBegin.host_runtime !== hostRuntime
+        || resumedBegin.owner_digest !== ownerDigest(ownerToken) || resumedBegin.lease_generation !== generation) {
+      throw new ControllerError('unit-identity-mismatch', 'completion differs from the resumed begin');
+    }
+    if (success) resumedPublication = proveResumedPublication(cwd, resumedBegin);
+    else if (!verifiedPartial && readPublisherRecord(publisherRecordFile(cwd, resumedBegin.idempotency_key, 'started'))) {
+      if (!readPublisherRecord(publisherRecordFile(cwd, resumedBegin.idempotency_key))) {
+        throw new ControllerError('resumed-publisher-unsettled', 'the registered publisher requires measured reconciliation');
+      }
+      proveResumedPublication(cwd, resumedBegin);
+    }
+  }
   // Issue 343 U0d: a new successful plan-slice completion of an enrolled lineage admits the
   // owner plan first; a refusal leaves no intent and the lease held for a corrected plan.
-  const planValidationRecord = action === 'complete' && unit.type === 'plan-slice' && completionSucceeds(input)
+  const planValidationRecord = success && unit.type === 'plan-slice'
     ? admitPlanCompletion(cwd, opaque(input.milestone, 'milestone', true), unit, generation, ownerToken, hostRuntime, options) : null;
   if (planValidationRecord) fail(options, 'after-plan-validation');
   const transaction = makeTransaction(cwd, input, action, unit, key, ownerToken, generation, hostRuntime, nowOf(options),
-    planValidationRecord ? { planValidation: planValidationRecord } : undefined);
+    { planValidation: planValidationRecord, resumedPublication });
   if (options && options.batchTerminalState) transaction.after.prepared_state = clone(options.batchTerminalState);
   saveTransaction(cwd, transaction, nowOf(options), options);
   fail(options, 'after-intent');
@@ -3051,7 +3331,7 @@ function pausePartial(cwd, input, options = {}) {
     if (input.result?.status !== proof.status || existing && sha(existing.result.output.partial_attempt) !== sha(proof)) throw new ControllerError('attempt-evidence-changed', 'partial evidence changed');
     return transitionInside(cwd, { ...input, action: 'pause', unit: begin.unit, generation: begin.lease_generation,
       state_patch: { active_slice: begin.after.state.active_slice, active_task: begin.after.state.active_task },
-      result: { status: 'cancelled', output: { partial_attempt: proof } } }, options);
+      result: { status: 'cancelled', output: { partial_attempt: proof } } }, options, true);
   });
 }
 function verifyCompletedAttempt(cwd, begin, options) {
@@ -3404,6 +3684,15 @@ module.exports = {
 Object.defineProperties(module.exports, {
   ATTEMPT_SUCCESSOR_CODES: { value: ATTEMPT_SUCCESSOR_CODES, enumerable: false },
   admitAttemptSuccessor: { value: admitAttemptSuccessor, enumerable: false },
+  dispatchPauseKey: { value: dispatchPauseKey, enumerable: false },
+  resumedBeginKey: { value: resumedBeginKey, enumerable: false },
+  readPauseOrigin: { value: readPauseOrigin, enumerable: false },
+  resumedPauseOrigin: { value: resumedPauseOrigin, enumerable: false },
+  registerResumedPublisher: { value: registerResumedPublisher, enumerable: false },
+  validateResumedPublisher: { value: validateResumedPublisher, enumerable: false },
+  readResumedPublisher: { value: readResumedPublisher, enumerable: false },
+  assertResumedPublisher: { value: assertResumedPublisher, enumerable: false },
+  sealResumedPublisher: { value: sealResumedPublisher, enumerable: false },
 });
 
 // Time-selection producer proofs can require this module during CLI selection.

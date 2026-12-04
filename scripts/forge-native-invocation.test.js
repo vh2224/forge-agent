@@ -63,6 +63,99 @@ function dispatch(model, effort, engine, alias) {
   };
 }
 
+async function resumedNativePublication(staleDelivery = false) {
+  const loop = require('./forge-loop-controller'), state = require('./forge-state'), controller = require('./forge-unit-controller');
+  const delivery = require('./forge-delivery'), { spawnSync } = require('node:child_process');
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-native-resume-publication-'));
+  const journalRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'forge-native-resume-journal-')));
+  const milestone = 'M001', unit = 'complete-milestone/' + milestone, workflowId = 'native-publication-resume';
+  const dir = path.join(cwd, '.gsd', 'milestones', milestone);
+  const plan = '.gsd/milestones/M001/M001-ROADMAP.md';
+  const options = { hostRuntime: 'codex', resolvedDispatch: dispatch('gpt-6-luna', 'medium', 'codex'),
+    activeCapabilities: codexCapabilities, agentType: 'forge-completer', prompt: 'Local publication fixture',
+    milestoneTimeContext: { cwd, milestone, unit } };
+  const request = { cwd, milestone, owner_token: 'native-resume-owner',
+    prefsReader: () => ({ ok: true, prefs: { workflow: { skip_discuss: true, skip_research: true } } }) };
+  const identity = { cwd, contextRoot: cwd, scope: 'milestone', milestoneId: milestone, unitType: 'complete-milestone', workflowId };
+  const terminal = { status: 'done', finalText: '---GSD-WORKER-RESULT---\nstatus: done\nsummary: Local fixture\n---END-RESULT---' };
+  const publish = suffix => {
+    const input = { schema_version: 1, unit: { type: 'milestone', id: milestone },
+      plan, plan_fingerprint: delivery.sha256(fs.readFileSync(path.join(cwd, plan))),
+      bindings: [], expected_children: [], additional_criteria: [{ id: 'acceptance', text: 'Behavior ' + suffix, reference: 'fixture', type: 'functional' }] };
+    fs.writeFileSync(path.join(dir, milestone + '-DELIVERY-INPUT.json'), JSON.stringify(input));
+    fs.writeFileSync(path.join(dir, milestone + '-DELIVERY.json'), JSON.stringify(delivery.buildDelivery(input, { ownerRoot: cwd, codeDir: cwd })));
+    fs.writeFileSync(path.join(dir, milestone + '-SUMMARY.md'), '# Summary ' + suffix + '\n');
+  };
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(cwd, plan), '# Roadmap\n- [x] **S01: Delivered fixture** `depends:[]`\n');
+    state.write(cwd, { milestone, kind: 'milestone', phase: 'idle', active_slice: 'S01' });
+    publish('historical');
+    const next = loop.advance(loop.create({ mode: 'step', workflow_id: workflowId, host_runtime: 'codex' }), 'next', request);
+    const paused = loop.advance(next.snapshot, 'pause', request);
+    const resumed = loop.advance(paused.snapshot, 'resume', { ...request, resume_intent: 'execute' });
+    assert.strictEqual(resumed.outcome, 'dispatch_required', JSON.stringify(resumed));
+    assert.strictEqual(resumed.unit.key, unit);
+    options.resumedPublication = resumed.controller_result.details.resumed_publication;
+    if (staleDelivery) {
+      const stale = await invokeNative({ ...options, telemetryIdentity: { ...identity, dispatchId: 'stale-native' } }, () => {
+        fs.writeFileSync(path.join(dir, milestone + '-SUMMARY.md'), '# Unrelated summary\n');
+        return terminal;
+      });
+      assert.strictEqual(stale.reason_code, 'execution-resume-delivery-required', JSON.stringify(stale));
+      const notRetired = loop.advance(resumed.snapshot, 'pause', request);
+      assert.strictEqual(notRetired.reason_code, 'resumed-publisher-unsettled');
+      return;
+    }
+    for (const [dispatchId, invalidWorkflow] of [['without-workflow', undefined], ['wrong-workflow', 'foreign-workflow']]) {
+      const refused = await invokeNative({ ...options, telemetryIdentity: { ...identity, workflowId: invalidWorkflow, dispatchId } },
+        () => assert.fail('Unbound native attempt must not reach the supervisor callback'));
+      assert.strictEqual(refused.reason_code, 'execution-resume-delivery-required');
+      assert.strictEqual(refused.provider_called, false);
+    }
+    const hardlink = path.join(cwd, 'linked-summary');
+    fs.linkSync(path.join(dir, milestone + '-SUMMARY.md'), hardlink);
+    const linked = await invokeNative({ ...options, telemetryIdentity: { ...identity, dispatchId: 'linked-native' } },
+      () => assert.fail('A hardlinked artifact must not reach the host'));
+    assert.strictEqual(linked.reason_code, 'execution-resume-delivery-required', JSON.stringify(linked));
+    assert.strictEqual(linked.provider_called, false);
+    fs.unlinkSync(hardlink);
+    const journal = { root: journalRoot, file: path.join(journalRoot, 'native.json'), authorize: () => true };
+    const genuine = { ...options, telemetryIdentity: { ...identity, dispatchId: 'genuine-native' } };
+    let competing;
+    const interrupted = await invokeNative({ ...genuine, lifecycle: { journal } }, async () => {
+      competing = await invokeNative({ ...options, telemetryIdentity: { ...identity, dispatchId: 'competing-native' } },
+        () => assert.fail('A competing dispatch must not reach the host'));
+      throw Error('Fixture interruption');
+    });
+    assert.strictEqual(interrupted.ok, false);
+    assert.strictEqual(competing?.reason_code, 'execution-resume-delivery-required', JSON.stringify(competing));
+    assert.strictEqual(competing.provider_called, false);
+    const adapter = { capabilities: { resume: true }, resume() { publish('fresh'); return terminal; } };
+    const fresh = await invokeNative({ ...genuine, lifecycle: { journal, adapter } },
+      () => assert.fail('The existing Native terminal continuation must not launch again'));
+    assert.strictEqual(fresh.ok, true, JSON.stringify(fresh));
+    const child = spawnSync(process.execPath, [path.join(__dirname, 'forge-long-workflow-adapter.js'),
+      '--host', 'codex', '--mode', 'step', '--command', 'complete', '--snapshot', JSON.stringify(resumed.snapshot),
+      '--json', JSON.stringify({ cwd, milestone, owner_token: request.owner_token, result: { status: 'done' } })],
+    { cwd, encoding: 'utf8', timeout: 20000 });
+    assert.strictEqual(child.status, 0, child.stderr || child.error?.message);
+    assert.strictEqual(JSON.parse(child.stdout).result.outcome, 'completed', child.stdout);
+    const key = resumed.controller_result.details.transaction.idempotency_key;
+    const completion = controller.lookupRecord(cwd, 'transaction', key + ':complete');
+    assert.strictEqual(completion.result.resumed_publication.dispatch_id, 'genuine-native');
+    assert.strictEqual(completion.result.resumed_publication.artifacts.length, 3);
+    const delayed = await invokeNative({ ...options, telemetryIdentity: { ...identity, dispatchId: 'delayed-native' } },
+      () => assert.fail('A stale dispatch with no held lease must not reach the host'));
+    assert.strictEqual(delayed.reason_code, 'execution-resume-delivery-required', JSON.stringify(delayed));
+    assert.strictEqual(delayed.provider_called, false);
+    console.log('PASS resumed Native publication refuses stale delivery, then completes an exact fresh publication through the normal CLI');
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(journalRoot, { recursive: true, force: true });
+  }
+}
+
 function boundedAgentSourceObservations() {
   const f=agentFixture('forge-reviewer','medium'),saved={open:fs.openSync,read:fs.readSync,readFile:fs.readFileSync};
   const input={agentType:'forge-reviewer',agentPath:f.filename,sourceFingerprint:f.fingerprint},limit=1024*1024;
@@ -96,6 +189,8 @@ async function osDiagnosticFailureCases() {
 }
 
 async function main() {
+  await resumedNativePublication(true);
+  await resumedNativePublication();
   await osDiagnosticFailureCases();
   // These are forgery negatives, not a live-host positive. The actual positive
   // requires the original Bridge/Profile/Hook flow and cannot be minted here.

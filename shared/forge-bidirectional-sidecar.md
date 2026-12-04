@@ -639,6 +639,14 @@ snapshot; `action: continue` then permits `--command next`. Replaying the old
 snapshot's completion uses the same transaction key. Do not reset the snapshot
 to fabricate an idle workflow.
 
+For a resumed ordinary artifact dispatch, pass the decision's
+`controller_result.details.resumed_publication` object as `resumedPublication` in
+the Sidecar request. Carry the resumed snapshot's `workflow_id` as `workflowId`
+and a fresh `dispatchId`. The selected BEGIN key, checksum and lease generation
+must match at admission and launch. One publisher owns that BEGIN. Its exact
+ready receipt and current artifact readback supply the evidence for the usual
+controller complete command and snapshot.
+
 Fallback remains a parent decision under the canonical retry policy: recover
 the failed attempt, resolve the next explicitly permitted chain member and emit
 `worker-engine-fallback` before dispatch. This adapter never falls back. Missing

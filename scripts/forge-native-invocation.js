@@ -540,6 +540,7 @@ async function invokeNative(options, invoke) {
   let refused = null;
   let observedProvider;
   let supervised;
+  let resumedPublication;
   // The host identity rides on the lifecycle only when the host adapter reported one.
   const hostIdentity = () => supervised?.lifecycle?.host_identity
     ? { host_identity: { ...supervised.lifecycle.host_identity } } : {};
@@ -563,9 +564,25 @@ async function invokeNative(options, invoke) {
     await assertGuard('before-invoke');
     assertBoundary('before-invoke');
     const supervision = require('./forge-native-supervision');
+    const retained = options.request || options.telemetryIdentity;
+    const selectedBegin = options.resumedPublication === undefined ? retained?.resumedPublication : options.resumedPublication;
+    const identity = supervision.digest(JSON.stringify({ invocation: journalInvocation(invocation), identity: options.telemetryIdentity || null,
+      ...(selectedBegin === undefined ? {} : { resumed_publication: selectedBegin }) }));
+    const scope = options.milestoneTimeContext || (retained?.milestoneId && retained.scope !== 'standalone-task'
+      ? { cwd: retained.contextRoot || retained.cwd, milestone: retained.milestoneId,
+        unit: retained.unitType + '/' + (retained.taskId || retained.sliceId || retained.milestoneId) } : null);
+    const publicationRequest = scope?.cwd && scope.milestone && scope.unit ? {
+      unit: scope.unit, milestone: scope.milestone, workflow_id: retained?.workflowId,
+      host_runtime: invocation.host_runtime, dispatch_id: options.telemetryIdentity?.dispatchId || retained?.dispatchId,
+      fingerprint: identity, source: 'supervised-native', selected_begin: selectedBegin,
+    } : null;
+    if (selectedBegin !== undefined && !publicationRequest) {
+      throw Object.assign(new Error('Missing resumed publication scope'), { code: 'execution-resume-delivery-required' });
+    }
+    if (publicationRequest) require('./forge-unit-controller').validateResumedPublisher(scope.cwd, publicationRequest);
     // The observer is a Forge capability for the host adapter, never a tool argument.
     supervised = await supervision.supervise({ ...options.lifecycle,
-      identity: supervision.digest(JSON.stringify({ invocation: journalInvocation(invocation), identity: options.telemetryIdentity || null })),
+      identity,
       route: options.resolvedDispatch, terminal: options.terminalResult,
       dispatchId: options.telemetryIdentity?.dispatchId ?? null,
       ...(options.nativeHostAdmission === undefined ? {} : {
@@ -575,6 +592,14 @@ async function invokeNative(options, invoke) {
       try {
         require('./forge-milestone-time-admission').assertOwnerTransportEntry(options);
         assertNativeReviewLeg(options);
+        if (publicationRequest) {
+          try {
+            resumedPublication = require('./forge-unit-controller').registerResumedPublisher(scope.cwd, publicationRequest);
+          } catch (error) {
+            error.provider_called = false;
+            throw error;
+          }
+        }
       } catch (error) { refused = error; throw error; }
       invoked = true;
       return invoke(invocation.args, invocation, observer);
@@ -604,6 +629,17 @@ async function invokeNative(options, invoke) {
         || readback.model !== undefined && typeof readback.model !== 'string'
         || readback.source !== undefined && typeof readback.source !== 'string')) {
       throw Object.assign(new Error('native-readback-invalid'), { code: 'native-readback-invalid' });
+    }
+    if (publicationRequest) {
+      const returned = typeof result === 'string' ? result : result?.finalText || result?.output || result?.text;
+      const terminal = require('./forge-worker-result').classifyReturn(returned);
+      if (terminal.shape === 'complete' && terminal.status === 'done') {
+        const controller = require('./forge-unit-controller');
+        // A supervised journal continuation may deliver the terminal result
+        // through its retained handle, without calling a fresh native tool.
+        const binding = resumedPublication || controller.readResumedPublisher(scope.cwd, publicationRequest);
+        if (binding) controller.sealResumedPublisher(binding.owner, binding, supervision.digest(returned));
+      }
     }
     const observed = readback && typeof readback === 'object' ? text(readback.model) : '';
     const source = readback && typeof readback === 'object' ? text(readback.source) : '';

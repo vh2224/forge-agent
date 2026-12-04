@@ -2113,13 +2113,23 @@ preserve the original request, receipt, questions and returned snapshot in the
 continuation. A status string, an inactive run or lease expiry proves no stopped
 writer. Missing evidence is a named refusal; preserve the begin/claim and report
 that limit rather than editing STATE or lease files to imitate a pause.
-Resume unfinished `execute-task` and `complete-slice` with
-`resume_intent:'execute'` from that boundary, never with an answer-as-result or
-a fresh `next`. If the old loop snapshot is missing, use the canonical durable
+Resume a paused dispatch or a settled partial attempt with
+`resume_intent:'execute'` from its durable boundary. The controller returns the
+same unit for dispatch and preserves its reserved step. Use a response only at
+a boundary created for a question. If the old loop snapshot is missing, use the canonical durable
 locator and live callbacks described in `docs/lifecycle-resume.md`; JSON CLI flags
 cannot supply these callbacks or assume ownership. Known same-owner inactive runs
 with a retained claim use the proved partial-boundary branch of `resumeOwner`;
 legacy unknown ownership and unreconciled writers still refuse.
+
+When the resumed decision supplies `controller_result.details.resumed_publication`,
+pass that exact object as `resumedPublication` in the normal Sidecar request or
+the supervised Native options. Pass the snapshot's `workflow_id` as `workflowId`
+and a fresh `dispatchId` in the Sidecar request or Native `telemetryIdentity`.
+For Native, keep the existing `scope`, `contextRoot`, `milestoneId`, unit identity
+and `milestoneTimeContext` bound to the resumed unit. One publisher owns the
+selected BEGIN. Resume the exact attempt or reconcile it through the controller
+before opening another. Complete through the normal controller after publication.
 
 Parse the `---GSD-WORKER-RESULT---` block:
 - `status: done` → proceed to post-unit housekeeping, then **immediately continue loop** (do NOT pause or ask user)

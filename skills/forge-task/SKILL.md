@@ -964,9 +964,10 @@ WORKSPACE_REPOS: {workspace_repos}
 Return one `done` artifact at `.gsd/tasks/{TASK_ID}/{TASK_ID}-PLAN.md`.
 Open its content with a `---`-fenced YAML
 frontmatter block carrying `tier:` (task complexity: light|standard|heavy|max), `effort:`
-(ordered scale low|medium|high|xhigh|max), `writes:` (a nonempty array of the file paths or globs
+(ordered scale low|medium|high|xhigh|max), `writes:` (an array of the file paths or globs
 this task will create, modify or delete, including documentation files for a docs task),
-and `expected_output:` (a nonempty list of produced paths covered by `writes`). The write list
+and `expected_output:` (a nonempty list of produced paths covered by `writes`). Declare at
+least one actual product path in `writes`. The write list
 lets a multi-repo workspace attribute this task to one repo. When this task's work maps to a
 domain that is an existing key in the resolved `routing:` block of prefs, emit `domain:`.
 When the injected repo list has multiple names, add `repo:` using only one listed name; omit it
