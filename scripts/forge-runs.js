@@ -732,9 +732,11 @@ function knownResumeBinding(record) {
 // version). It is never adopted implicitly: only an explicit adoption request with
 // both caller attestations binds it to the observed owner, preserving every claim.
 function unboundResumeRecord(record) {
-  return !!record && !knownResumeBinding(record) && !Object.hasOwn(record, 'host_runtime')
+  return record?.kind === 'milestone' && !Object.hasOwn(record, 'host_runtime')
     && !Object.hasOwn(record, 'owner_session_source') && typeof record.active === 'boolean'
-    && typeof record.session_id === 'string' && record.session_id.trim() !== '';
+    && typeof record.session_id === 'string' && record.session_id.trim() !== ''
+    && (!Object.hasOwn(record, 'owner_resume_history')
+      || Array.isArray(record.owner_resume_history) && record.owner_resume_history.length === 0);
 }
 function inspectOwnerResume(cwd, id, options = {}) {
   const observed = observedResumeOwner(options), current = resumeRecord(cwd, id), record = current.record;
@@ -929,6 +931,7 @@ function resumeOwner(cwd, id, options = {}) {
       if (snapshot.sha256 !== options.expectedRecordSha256) throw resumeError('owner-resume-snapshot-changed');
       const adopting = !knownResumeBinding(current);
       if (adopting && (options.adoptUnboundBinding !== true || !unboundResumeRecord(current))) throw resumeError('owner-resume-binding-unknown');
+      if (adopting && (options.deliveryRepair || options.attemptRecovery)) throw resumeError('owner-resume-unbound-recovery-conflict');
       // An unbound record never counts as the same owner: its host was never observed.
       const same = !adopting && current.session_id === observed.sessionId && current.host_runtime === observed.hostRuntime;
       if (same && current.active === true && !options.deliveryRepair && !options.attemptRecovery) return { status: 'unchanged', record: get(cwd,id) };
@@ -938,7 +941,6 @@ function resumeOwner(cwd, id, options = {}) {
         options.deliveryRepair ? { deliveryRepair: options.deliveryRepair } : options.attemptRecovery ? { attemptRecovery: options.attemptRecovery } : same && typeof options.inspectAttempt === 'function' ? options : null);
       const history = current.owner_resume_history === undefined ? [] : current.owner_resume_history;
       if (!Array.isArray(history)) throw resumeError('owner-resume-history-unknown');
-      if(options.deliveryRepair) require('./forge-completion-delivery-recovery').publishPreparedResumeBaseline(cwd,current,options.deliveryRepair,boundary.delivery_repair);
       const evidence = { at: new Date().toISOString(), previous_record_sha256: snapshot.sha256,
         previous_session_sha256: resumeDigest(current.session_id), previous_host_runtime: adopting ? null : current.host_runtime,
         current_session_sha256: resumeDigest(observed.sessionId), current_host_runtime: observed.hostRuntime,
@@ -947,7 +949,8 @@ function resumeOwner(cwd, id, options = {}) {
         mechanism: 'trusted-caller-attestation-v1', os_process_death_proven: false };
       const patch = { session_id: observed.sessionId, host_runtime: observed.hostRuntime,
         owner_session_source: observed.source, active: true, last_heartbeat: Date.now(), owner_resume_history: [...history, evidence] };
-      if (Buffer.byteLength(JSON.stringify({ ...current, ...patch }, null, 2)) > 65536) throw resumeError('owner-resume-history-limit');
+      if (interruptedOwnerSize(current, patch) > 65536) throw resumeError('owner-resume-history-limit');
+      if(options.deliveryRepair) require('./forge-completion-delivery-recovery').publishPreparedResumeBaseline(cwd,current,options.deliveryRepair,boundary.delivery_repair);
       const result = updateWith(cwd, id, record => {
         // Recheck after acquiring the run lock, preserving all claims, receipts,
         // pending questions and unrelated metadata. No JSON supplies authority.
@@ -995,8 +998,9 @@ Flags:
   --inspect-owner-resume <id> --observed-owner --host-runtime claude|codex
   --resume-owner <id> --observed-owner --host-runtime claude|codex --expected-record-sha256 <sha>
        --confirm-workspace-quiescent [--confirm-owner-stopped]
-       [--adopt-unbound-binding]   (inspect/resume a record registered without any host
-                                    binding; adoption requires both attestations)
+       [--adopt-unbound-binding]   (inspect/resume an unbound milestone at a safe
+                                    boundary; adoption requires both attestations
+                                    and leaves unsettled attempts and leases intact)
        trusted caller attestations after actual process/receipt/root reconciliation; not OS proof
   --update <id> --json <patch-json>                       update fields
   --remove <id>            delete record

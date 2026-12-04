@@ -156,8 +156,9 @@ function activateRun(cwd, opts) {
   // Bind the run to the host session only when that session is actually observed
   // (same predicate as `forge-runs --add --observed-owner`). An unobserved session
   // keeps the previous unbound shape, which needs explicit adoption to be resumed.
-  const observed = ['claude', 'codex'].map(host => runs.observeHostSession(host, opts.session_id))
-    .find(owner => owner && owner.sessionId === opts.session_id);
+  const matches = ['claude', 'codex'].map(host => runs.observeHostSession(host, opts.session_id))
+    .filter(owner => owner && owner.sessionId === opts.session_id);
+  const observed = matches.length === 1 ? matches[0] : null;
   const record = runs.add(cwd, {
     id: opts.id,
     kind: opts.kind,
