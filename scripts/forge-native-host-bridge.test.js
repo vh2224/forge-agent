@@ -630,14 +630,18 @@ async function assertManifestSpoolBounds(actualOwnerMetadata=null){
    assert.deepEqual(d.safeError(refused).spool_diagnostic,{role:'native-manifest',bytes:limit.manifest+1,bound:limit.manifest});
    assert.equal(d.safeError(Object.assign(new Error('x'),{code:'x',spool_diagnostic:{role:'C:\secret',bytes:1,bound:2}})).spool_diagnostic,undefined);}
   // Strict SVN census sibling: dedicated role and name, its own bound, outside the worker/evidence aggregate.
-  {const census=path.join(root,'native-result.svn-state.'+'a'.repeat(64)+'.json');
+  {const big=Buffer.alloc(limit.aggregate+1024*1024,0x20),sha256=hash(big);
+   const census=path.join(root,'native-result.svn-state.'+sha256+'.json');
    assert.equal(limit.snapshot,256*1024*1024);assert.equal(d.spoolBound('native-snapshot'),limit.snapshot);
    assert.throws(()=>d.reserve(row,'native-snapshot',1,target),e=>e.code==='native-host-spool-target','census role requires the census name');
    assert.throws(()=>d.reserve(row,'native-manifest',1,census),e=>e.code==='native-host-spool-target','census name is reserved to the census role');
    assert.throws(()=>d.reserve(row,'native-snapshot',1,census,[path.join(root,'stage')]),e=>e.code==='native-host-spool-target');
    assert.throws(()=>d.reserve(row,'native-snapshot',limit.snapshot+1,census),e=>e.code==='native-host-spool-bound'&&e.spool_diagnostic.role==='native-snapshot');
-   const big=Buffer.alloc(limit.aggregate+1024*1024,0x20);d.writeImmutable(row,'native-snapshot',census,big);assert.equal(row.reservations.size,0);
-   assert.deepEqual(d.writeImmutable(row,'native-snapshot',census,big).sha256,hash(big),'an identical census is idempotent');
+   d.writeImmutable(row,'native-snapshot',census,big);assert.equal(row.reservations.size,0);
+   assert.deepEqual(d.writeImmutable(row,'native-snapshot',census,big).sha256,sha256,'an identical census is idempotent');
+   assert.deepEqual(copy.exports.measureNativeSvnCensusSpool(census,limit.snapshotAggregate),
+     {file:census,kind:'file',sha256,bytes:big.length});
+   assert.throws(()=>d.writeImmutable(row,'native-manifest',census,big),e=>e.code==='native-host-spool-target');
    assert.doesNotThrow(()=>d.writeImmutable(row,'native-manifest',target,manifest),'the census does not consume the ordinary spool aggregate');
    {const fd=fs.openSync(path.join(root,'native-result.svn-state.'+'b'.repeat(64)+'.json'),'w');try{fs.ftruncateSync(fd,limit.snapshotAggregate-big.length-10);}finally{fs.closeSync(fd);}}
    assert.throws(()=>d.reserve(row,'native-snapshot',1024,path.join(root,'native-result.svn-state.'+'c'.repeat(64)+'.json')),e=>e.code==='native-host-spool-aggregate');

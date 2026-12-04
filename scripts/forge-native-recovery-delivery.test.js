@@ -335,6 +335,7 @@ async function standaloneNegativeEvidence(){
 }
 async function documentaryContinuation(){
   const f=await fixture();
+  const reset=require('./forge-surgical-reset'),originalCapture=reset.captureAttemptSnapshot;
   try {
     const handoff=await side.recoverUnitSidecar(f.request,f.recovery,f.runtime), live=handoff.result;
     const partial=f.result();partial.status='partial';
@@ -353,6 +354,21 @@ async function documentaryContinuation(){
       const row=JSON.parse(fs.readFileSync(file));return row.phase==='executed'&&row.dispatch_id===live.request.dispatchId;
     });
     assert(originalReceiptFile,'executed immutable receipt');
+    // A separate archived fixture preserves the legacy embedded representation.
+    // The original delivery files are never rewritten.
+    const census={vcs:'svn',ok:true,entries:[{path:'',kind:'dir',hash:null}],coverage:{count:1}};
+    const archived=structuredClone(manifest);
+    archived.prepared.snapshots[0].svn_state=census;
+    const archivedManifestFile=path.join(f.dir,'legacy-documentary.manifest.json');
+    const archivedReceiptFile=path.join(f.dir,'legacy-documentary.receipt.json');
+    const archivedBytes=Buffer.from(JSON.stringify(archived));
+    write(archivedManifestFile,archivedBytes);
+    const archivedReceipt=JSON.parse(fs.readFileSync(originalReceiptFile));
+    write(archivedReceiptFile,JSON.stringify({...archivedReceipt,manifest_sha256:sha256(archivedBytes)}));
+    reset.captureAttemptSnapshot=(directory,...args)=>{
+      const snapshot=originalCapture(directory,...args);
+      return directory===f.contract.code_roots[0].path?{...snapshot,svn_state:census}:snapshot;
+    };
     const documents=f.contract.code_roots.map(root=>{
       const file=path.join(f.dir,'preserved-'+root.id);write(file,'after\n');
       return {path:root.id+'::same.txt',file,sha256:crypto.createHash('sha256').update('after\n').digest('hex')};
@@ -373,10 +389,10 @@ async function documentaryContinuation(){
         criterion_id:c.id,text:c.text,root_id:root.id,eligibility:'documentary',status:'met',
         rationale:'Fixture explicitly delegates normative content review.',evidence:'Reviewer read the exact preserved fixture bytes.',
         documents:documents.filter(doc=>doc.path.startsWith(root.id+'::')).map(({path,sha256})=>({path,sha256}))}))) };
-    const options={originalManifestFile,originalResultFile,originalReceiptFile,request,documents,
+    const options={originalManifestFile:archivedManifestFile,originalResultFile,originalReceiptFile:archivedReceiptFile,request,documents,
       attestReview:()=>review,attestStoppedWriter:()=>true,assertAuthority:f.assertBoundary};
     const create=changes=>delivery.createDocumentaryContinuation({...options,...changes});
-    const originalFiles=[originalManifestFile,originalResultFile,originalReceiptFile];
+    const originalFiles=[originalManifestFile,originalResultFile,originalReceiptFile,archivedManifestFile,archivedReceiptFile];
     const originalBytes=originalFiles.map(file=>fs.readFileSync(file));
     const beforeShapeChecks=fs.readdirSync(f.dir).sort();
     for(const field of ['rationale','evidence'])for(const value of [[],['text'],{},1,true,'',' \t\r\n',null,undefined]){
@@ -399,6 +415,7 @@ async function documentaryContinuation(){
     write(path.join(f.a,'unclaimed.txt'),'drift');
     assert.throws(()=>delivery.prepare(prep),/not-reconciled/);fs.unlinkSync(path.join(f.a,'unclaimed.txt'));
     const continuation=delivery.prepare(prep);continuation.start();
+    assert.deepEqual(delivery.readSnapshotSvnState(request.resultFile,continuation.manifest().prepared.snapshots[0]),census);
     assert.notDeepEqual(continuation.manifest().prepared.protected_owner,manifest.prepared.protected_owner);
     write(path.join(f.a,'unclaimed.txt'),'drift');
     assert.throws(()=>continuation.restoreDocumentary(),/not-reconciled/);fs.unlinkSync(path.join(f.a,'unclaimed.txt'));
@@ -459,7 +476,7 @@ async function documentaryContinuation(){
     assert.throws(()=>afterReady.replayReady(changed),/ready-binding/);
     assert.deepEqual(fs.readFileSync(originalManifestFile),manifestBytes);
     console.log('PASS documentary continuation: preserved partial, actual reset, released/reacquired claim and maintenance metadata, fresh manifest, live review, restore, canonical verification/publication and replay without provider');
-  } finally {f.cleanup();}
+  } finally {reset.captureAttemptSnapshot=originalCapture;f.cleanup();}
 }
 async function initialMixedDocumentary(documentaryOnly=false){
   const f=await fixture();
@@ -604,10 +621,13 @@ async function svnCensusSibling() {
     assert.deepEqual(session.manifest(),manifest,'the in-memory manifest is the published manifest');
     // Resume binds the saved census: unchanged resumes, tampered or missing refuses.
     const savedManifest=JSON.parse(manifestBytes);
-    assert.doesNotThrow(()=>delivery.prepare({...options,savedManifest}));
+    const resumed=delivery.prepare({...options,savedManifest});
+    assert.deepEqual(resumed.start(),session.start(),'an unchanged census can be reentered');
     const tampered=Buffer.from(censusBytes);tampered[10]^=1;fs.writeFileSync(censusFile,tampered);
     assert.throws(()=>delivery.prepare({...options,savedManifest}),{code:'native-svn-state-changed'});
     fs.unlinkSync(censusFile);assert.throws(()=>delivery.prepare({...options,savedManifest}),{code:'native-svn-state-missing'});
+    assert.throws(()=>resumed.start(),{code:'native-svn-state-missing'},'start revalidates census after preparation');
+    assert.throws(()=>resumed.replayReady({}),{code:'native-svn-state-missing'},'replay revalidates census before consuming a ready record');
     fs.writeFileSync(censusFile,censusBytes);
     const forged=structuredClone(savedManifest);forged.prepared.snapshots[0].svn_state_ref.extra=1;
     assert.throws(()=>delivery.readSnapshotSvnState(request.resultFile,forged.prepared.snapshots[0]),{code:'native-svn-state-ref-invalid'});
