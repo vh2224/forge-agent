@@ -705,6 +705,9 @@ module.exports = {
   retireLegacyPreparation: (options,host) => require('./forge-legacy-preparation-retirement').retire(options,host),
   settleFailedPreparation: (request, adapter) => require('./forge-owner-transport-window').settleFailedPreparation(request, adapter),
   inspectOwnerWindow: options => require('./forge-owner-window-recovery').inspect(options),
+  createSidecarRetirementAdapter: options => require('./forge-owner-window-recovery').createAdministrativeAdapter(options),
+  inspectSidecarRetirement: options => require('./forge-owner-window-recovery').inspectAdministrativeRetirement(options),
+  retireSidecarWindow: options => require('./forge-owner-window-recovery').retireAdministrativeSidecarWindow(options),
   recoverOwnerWindow: options => {
     const api = require('./forge-owner-window-recovery'), inspection = api.inspect(options);
     return api.recover({ ...options, expected: options.expected || inspection.observation_sha256 });

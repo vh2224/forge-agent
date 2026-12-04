@@ -231,13 +231,16 @@ function measureExecution({owner,request,receiptCopy,binding,metadata,bootWitnes
 function capture({owner,request,receiptCopy,bootWitness,svnSnapshotLimits}){
  if(receiptCopy!==undefined&&!request)fail('owner-window-request-required');
  owner=roots.realDirectory(owner);const seen=windows.observed(owner);if(!seen)return{owner,seen:null};
+ const metadata=require('./forge-lock').status(windows.controlRoot(owner),'owner-transport-window').metadata;
+ return captureObserved({owner,request,receiptCopy,bootWitness,svnSnapshotLimits,seen,metadata});
+}
+function captureObserved({owner,request,receiptCopy,bootWitness,svnSnapshotLimits,seen,metadata}){
  const binding=seen.binding;if(bootWitness!==undefined)require('./forge-native-boot-recovery').assertMeasurementWitness(bootWitness,{owner,binding});
  const native=binding.kind==='unit-execution'&&binding.coordination==='native-host-profile-v1'&&binding.host_runtime==='claude';
  if(!['artifact-preparation','unit-execution'].includes(binding.kind)||(!native&&binding.coordination!=='observed-host-session-v1')
    ||!['codex','claude'].includes(binding.host_runtime)||!/^[a-f0-9]{64}$/.test(binding.host_session_sha256||''))fail('owner-window-binding-unsupported');
  const sidecar=binding.kind==='unit-execution'&&!native;
  if(svnSnapshotLimits!==undefined&&(!sidecar||!request))fail('owner-window-svn-snapshot-policy-unsupported');
- const metadata=require('./forge-lock').status(windows.controlRoot(owner),'owner-transport-window').metadata;
  if(!metadata?.owner_token||!metadata.generation)fail('owner-window-unmeasured');
  const runFile=runs.runFile(owner,binding.task_id),runBytes=read(runFile),run=JSON.parse(runBytes);
  if(run.id!==binding.task_id||run.kind!==(binding.kind==='unit-execution'?'milestone':'task')||run.host_runtime!==binding.host_runtime||digest(run.session_id||'')!==binding.host_session_sha256)fail('owner-window-run-binding-mismatch');
@@ -346,4 +349,153 @@ async function recover({owner,request,receiptCopy,expected,adapter,svnSnapshotLi
  audit.outcome='recovered';let auditSaved=true;try{fs.writeFileSync(file,JSON.stringify(audit,null,2)+'\n',{mode:0o600});}catch{auditSaved=false;}
  return{status:'recovered',recovered:result.recovered,audit_file:file,audit_saved:auditSaved,binding_sha256:current.seen.sha256};
 }
-module.exports={inspect,recover,createHostAdapter,createObservedHostAdapter,capture,measureTask,measurePreparationCodeState,assertAdapter,observeStopped,actorWire,readEvidence:read,freezeChallenge:freeze};
+const administrativeAdapters=new WeakMap(),administrativePermits=new WeakMap();
+const RETIREMENT='sidecar-milestone-window-retirement-v1';
+const ref=value=>typeof value==='string'&&value.trim().length>0&&value.length<=2048;
+
+function createAdministrativeAdapter({withQuiescedWriters,observeCurrentWriters,reconcile,authorize}={}){
+ const actor=actorWire(observe('codex'));
+ if([withQuiescedWriters,observeCurrentWriters,reconcile,authorize].some(callback=>typeof callback!=='function'))fail('sidecar-retirement-live-host-required');
+ const adapter=Object.freeze({});
+ administrativeAdapters.set(adapter,{actor,withQuiescedWriters,observeCurrentWriters,reconcile,authorize});
+ return adapter;
+}
+
+function administrativeActor(adapter){
+ const host=administrativeAdapters.get(adapter);
+ if(!host)fail('sidecar-retirement-live-host-required');
+ if(digest(host.actor)!==digest(actorWire(observe('codex'))))fail('owner-window-host-session-changed');
+ return host;
+}
+
+function captureAdministrative(options){
+ const archived=windows.pendingSidecarArchive(options.owner,options.request?.dispatchId);
+ const input=options.readBindingOnly?{owner:options.owner}:options;
+ return archived?{...captureObserved({...input,...archived}),archived:true}:capture(input);
+}
+
+function administrativeSeed(owner,request,host){
+ const current=captureAdministrative({owner,request:{dispatchId:request?.dispatchId},readBindingOnly:true});
+ const q=require('./forge-attempt-recovery').canonicalRequest(request),binding=current.seen?.binding;
+ if(!binding||binding.kind!=='unit-execution'||binding.coordination!=='observed-host-session-v1'||binding.host_runtime!=='codex'
+   ||binding.host_session_sha256!==host.actor.session_sha256||q.scope!=='milestone'||q.phase!=='execute'
+   ||q.unitType!=='execute-task'||q.route?.worker_mode!=='sidecar'||q.route?.host_runtime!=='codex'||q.dispatchId!==binding.dispatch_id
+   ||q.runId!==binding.task_id||q.ownerBroker||q.memberHandle!==undefined||q.batch_id!==undefined)fail('sidecar-retirement-window-ineligible');
+ const stateFile=path.resolve(q.recoveryStateFile||q.resultFile+'.recovery.json');
+ const osScope=require('./forge-native-boot-recovery').sidecarBootScope(current.owner,q);
+ const target={owner:current.owner,dispatch_id:q.dispatchId,binding_sha256:current.seen.sha256,lock_generation:current.metadata.generation,
+  coordinator_pid:current.metadata.holder_pid,request_sha256:binding.request_sha256,lease_generation:binding.lease_generation};
+ if(!Number.isSafeInteger(target.coordinator_pid)||target.coordinator_pid<1||typeof target.lock_generation!=='string')fail('sidecar-retirement-lock-unmeasured');
+ return{current,q,osScope,target,stateFile};
+}
+
+function measureAdministrativeState(options,seed){
+ const current=captureAdministrative(options),scope=current.scope;
+ if(!scope||scope.binding_sha256!==seed.target.binding_sha256||scope.custody.generation!==seed.target.lock_generation
+   ||scope.custody.holder_pid!==seed.target.coordinator_pid||scope.measurement_profile!=='milestone-execution-coordination-v1'
+   ||scope.receipt.phase!=='started'||current.receipt.provider_called===true)fail('sidecar-retirement-attempt-ineligible');
+ if(Object.hasOwn(current.receipt,'saved_candidate')||Object.hasOwn(current.receipt,'returned_response'))fail('sidecar-retirement-output-retained');
+ const output=['','.returned.json','.manifest.json','.receipt.json.response-anchor.json'];
+ if(scope.retained_channels.some(channel=>channel.present&&output.some(suffix=>channel.file===path.resolve(current.request.resultFile+suffix))))fail('sidecar-retirement-output-retained');
+ const boundaryFile=file=>{
+  require('./forge-attempt-recovery').validateStateTarget(file,current.request,current.request.execution_contract);
+  const bytes=read(file,8*1024*1024,true);
+  if(bytes&&fs.lstatSync(file).nlink!==1)fail('owner-window-evidence-link');
+  return bytes;
+ };
+ const stateBytes=boundaryFile(seed.stateFile);
+ let reservationSha=null;
+ if(stateBytes){
+  let state;
+  try{state=require('./forge-attempt-recovery').validateState(JSON.parse(stateBytes));}catch{fail('sidecar-retirement-reservation-unmeasured');}
+  if(state.unit!==scope.unit||state.request_identity_sha256!==scope.recovery_identity_sha256
+    ||(state.reservations!==undefined&&!Array.isArray(state.reservations)))fail('sidecar-retirement-reservation-unmeasured');
+  if(state.reservations?.length)reservationSha=digest(state.reservations.at(-1));
+ }
+ const resetFile=path.resolve(current.request.resultFile+'.reset-state.json'),reset=boundaryFile(resetFile);
+ // The controller's original BEGIN/lease reservation is always measured by capture.
+ // When an attempt recovery reservation exists, bind its original file and bytes too.
+ const reservation={begin_sha256:scope.begin_sha256,lease_sha256:scope.lease_sha256,state_file:seed.stateFile,
+  state_sha256:stateBytes?digest(stateBytes):null,reservation_sha256:reservationSha};
+ const measurement={window_sha256:current.observation_sha256,reservation,reset_state:{file:resetFile,sha256:reset?digest(reset):null}};
+ return{current,measurement,scope_sha256:digest(measurement)};
+}
+
+async function administrativeObservation(options,seed,expectedOS){
+ const origin=require('./forge-native-boot-recovery').verifySidecarBootOrigin({owner:options.owner,request:seed.q,
+  binding:seed.current.seen.binding,metadata:seed.current.metadata});
+ const osRuntime=require('./forge-legacy-preparation-retirement');
+ const os=await osRuntime.observeLocalWindows(seed.osScope);
+ if(expectedOS)osRuntime._policy.sameEpoch(expectedOS,os);
+ administrativeActor(options.adapter);
+ if(origin.machine_sha256!==os.machine_sha256||origin.root_identity_sha256!==os.physical_roots_sha256
+   ||!Number.isSafeInteger(seed.current.metadata.renewed_at)||seed.current.metadata.renewed_at>=os.boot_ms-5000
+   ||os.processes.some(process=>process.pid===seed.target.coordinator_pid))fail('sidecar-retirement-epoch-unproven');
+ return{os,origin};
+}
+
+async function prepareAdministrativeRetirement(raw){
+ const options={owner:roots.realDirectory(raw.owner),request:structuredClone(raw.request),adapter:raw.adapter,svnSnapshotLimits:readSvnSnapshotLimits(raw.svnSnapshotLimits)};
+ const host=administrativeActor(options.adapter),seed=administrativeSeed(options.owner,options.request,host);
+ // Collect historical eligibility before scanning potentially very large SVN roots.
+ const observed=await administrativeObservation(options,seed);
+ const measured=measureAdministrativeState(options,seed);
+ const challenge=freeze({operation:RETIREMENT,actor:host.actor,target:seed.target,scope_sha256:measured.scope_sha256,
+  scope:measured.current.scope,measurement:measured.measurement,boot_ms:observed.os.boot_ms,origin:observed.origin});
+ return{options,seed,host,observed,challenge};
+}
+
+async function inspectAdministrativeRetirement(options){
+ const prepared=await prepareAdministrativeRetirement(options);
+ return{status:'held',eligible_for_live_checks:true,scope_sha256:prepared.challenge.scope_sha256,historical_join:'not-observed',
+  binding_sha256:prepared.challenge.target.binding_sha256};
+}
+
+async function retireAdministrativeSidecarWindow(options){
+ const prepared=await prepareAdministrativeRetirement(options),{challenge,host}=prepared;
+ if(options.expected!==challenge.scope_sha256)fail('sidecar-retirement-observation-changed');
+ const decision=await host.authorize(challenge);
+ administrativeActor(prepared.options.adapter);
+ if(!decision||!['user-text','tool-answer'].includes(decision.source)||decision.challenge_sha256!==digest(challenge)
+   ||decision.outcome!=='retire-coordination'||!ref(decision.reference))fail('sidecar-retirement-decision-required');
+ const permit=Object.freeze({});
+ administrativePermits.set(permit,{...prepared,decision:{source:decision.source,reference:decision.reference}});
+ try{return await windows.archiveAdministrativeSidecarWindow(prepared.options.owner,permit);}
+ finally{administrativePermits.delete(permit);}
+}
+
+// Only the owner transport calls this while holding its publication fence.
+async function withAdministrativePermit(owner,permit,guard,commit){
+ const entry=administrativePermits.get(permit);
+ if(!entry||entry.options.owner!==owner)fail('sidecar-retirement-permit-required');
+ require('./forge-artifact-reconciliation').lock.assertHeld(owner,guard);
+ administrativePermits.delete(permit);
+ const {options,seed,host,challenge,observed,decision}=entry;
+ let started=false,open=true,result;
+ try{await host.withQuiescedWriters(challenge,async()=>{
+  if(!open||started)fail('sidecar-retirement-writer-fence-required');started=true;
+  const reconciliation=await host.reconcile(challenge);
+  administrativeActor(options.adapter);
+  if(reconciliation?.scope_sha256!==challenge.scope_sha256||reconciliation.reconciled!==true||!ref(reconciliation.reference))fail('owner-window-reconciliation-required');
+  const fresh=await administrativeObservation(options,seed,observed.os);
+  if(digest(fresh.origin)!==digest(observed.origin))fail('sidecar-retirement-origin-changed');
+  const processes_sha256=digest(fresh.os.processes);
+  const writers=await host.observeCurrentWriters(challenge,freeze({processes:fresh.os.processes,processes_sha256,boot_ms:fresh.os.boot_ms}));
+  if(!open||writers?.processes_sha256!==processes_sha256)fail('sidecar-retirement-current-writers-unproven');
+  const census=require('./forge-legacy-preparation-retirement')._policy.checkWriters(challenge,fresh.os,writers);
+  administrativeActor(options.adapter);
+  require('./forge-artifact-reconciliation').lock.assertHeld(owner,guard);
+  const measured=measureAdministrativeState(options,seed);
+  if(measured.scope_sha256!==challenge.scope_sha256||digest(measured.current.metadata)!==digest(seed.current.metadata))fail('sidecar-retirement-observation-changed');
+  result=commit({binding:measured.current.seen,metadata:measured.current.metadata,archived:measured.current.archived===true,audit:{operation:RETIREMENT,schema_version:1,
+   target:challenge.target,scope_sha256:challenge.scope_sha256,measurement:challenge.measurement,decision,boot_ms:fresh.os.boot_ms,
+   machine_sha256:fresh.os.machine_sha256,physical_roots_sha256:fresh.os.physical_roots_sha256,origin:fresh.origin,census,processes_sha256,
+   reconciliation_reference:reconciliation.reference,historical_join:'not-observed',original_provider_called:'unknown',
+   artifacts_accepted:false,code_completed:false,recorded_at:new Date().toISOString()}});
+ });}finally{open=false;}
+ if(!result)fail('sidecar-retirement-writer-fence-required');
+ return result;
+}
+
+module.exports={inspect,recover,createHostAdapter,createObservedHostAdapter,capture,measureTask,measurePreparationCodeState,assertAdapter,observeStopped,actorWire,readEvidence:read,freezeChallenge:freeze,
+ createAdministrativeAdapter,inspectAdministrativeRetirement,retireAdministrativeSidecarWindow,withAdministrativePermit};

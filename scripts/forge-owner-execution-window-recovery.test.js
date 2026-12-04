@@ -91,7 +91,44 @@ async function run(host){
   process.env=saved;f.cleanup();
  }
 }
-async function runSvnSidecar() {
+// The actual anchor producer and verifier run in both fixture processes.
+// Only the Windows observation and private key stores are DATA substitutions.
+function installSidecarBootData(scripts, data) {
+ const Module=require('node:module'),crypto=require('node:crypto'),file=path.join(scripts,'forge-native-boot-recovery.js');
+ const previous=require.cache[file],fixture=new Module(file,module);
+ fixture.filename=file;
+ fixture.paths=Module._nodeModulePaths(scripts);
+ const sid='fixture-sidecar-user',sidHash=crypto.createHash('sha256').update(sid).digest('hex');
+ fixture.__fixture={
+  observe(scope, hostPID){
+   assert(Array.isArray(scope.code_states));
+   const requestedPids=[...new Set([process.pid,hostPID].filter(pid=>Number.isSafeInteger(pid)&&pid>0))];
+   return{boot_id:data.boot_id,uptime_ms:data.uptime_ms,machine_sha256:data.machine_sha256,
+    sid_sha256:sidHash,root_identity_sha256:data.physical_roots_sha256,
+    processes:requestedPids.map(pid=>({pid,started:'133485408000000000',sid}))};
+  },
+  key(){return Buffer.alloc(32,13);},
+ };
+ let source=fs.readFileSync(file,'utf8');
+ function substitute(start,end,body) {
+  const from=source.indexOf(start),to=source.indexOf(end,from);
+  assert(from>=0&&to>from);
+  source=source.slice(0,from)+body+'\n'+source.slice(to);
+ }
+ substitute('function observe(scope,hostPID=0){','function key(',
+  'function observe(scope,hostPID=0){return module.__fixture.observe(scope,hostPID);}');
+ substitute('function key(create,sid){','function mac(',
+  'function key(create,sid){return module.__fixture.key(create,sid);}');
+ fixture._compile(source,file);
+ fixture.loaded=true;
+ require.cache[file]=fixture;
+ return()=>{
+  if(previous)require.cache[file]=previous;
+  else delete require.cache[file];
+ };
+}
+
+async function runSvnSidecar(administrative=false) {
  const f=lab.fixture('svn'),saved={...process.env},limits=require('./forge-vcs').SVN_STRICT_POLICY;
  let producer,joined;
  try {
@@ -100,8 +137,17 @@ async function runSvnSidecar() {
   const q=require('./forge-issues-429-432.test').activityRequest(f,'codex');
   const requestFile=path.join(f.dir,'request.json'),producerFile=path.join(f.dir,'producer.cjs');
   put(requestFile,q);
-  put(producerFile,`const fs=require('fs'),path=require('path'),s=process.argv[2],q=JSON.parse(fs.readFileSync(process.argv[3]));require(path.join(s,'forge-protected-owner-activity')).withExecutionActivity(q,{},async()=>{require(path.join(s,'forge-unit-sidecar')).beginArtifactAttempt(q);process.exit(0);}).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});`);
-  const large=path.join(f.a,'unrelated.bin');put(large,'');fs.truncateSync(large,limits.maxFileBytes+1);
+  const boot={boot_id:7,uptime_ms:'600000',machine_sha256:'1'.repeat(64),physical_roots_sha256:'2'.repeat(64)};
+  const bootSetup=administrative?`(${installSidecarBootData.toString()})(s,${JSON.stringify(boot)});`:'';
+  if(administrative){
+   const attempt=require('./forge-attempt-recovery');
+   put(q.resultFile+'.recovery.json',{schema_version:2,budget:'tier-ceiling',started_at:Date.now(),
+    unit:'execute-task/T01',attempts:[],pending_questions:[],request_identity_sha256:roots.digest(attempt.requestIdentity(q)),
+    reservations:[{route_key:'retained-fixture-destination'}]});
+  }
+  put(producerFile,`const fs=require('fs'),path=require('path'),assert=require('node:assert/strict'),s=process.argv[2],q=JSON.parse(fs.readFileSync(process.argv[3]));${bootSetup}require(path.join(s,'forge-protected-owner-activity')).withExecutionActivity(q,${JSON.stringify({captureSidecarRetirementOrigin:administrative})},async()=>{require(path.join(s,'forge-unit-sidecar')).beginArtifactAttempt(q);process.exit(0);}).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});`);
+  const large=path.join(f.a,'unrelated.bin');put(large,administrative?'preserved fixture data\n':'');
+  if(!administrative)fs.truncateSync(large,limits.maxFileBytes+1);
   producer=cp.spawn(process.execPath,[producerFile,__dirname,requestFile],{stdio:['ignore','ignore','pipe'],env:{...process.env},windowsHide:true});
   let stderr='';producer.stderr.setEncoding('utf8');producer.stderr.on('data',chunk=>{stderr+=chunk;});
   const joinedProducer=await new Promise(resolve=>producer.once('close',(code,signal)=>resolve({code,signal})));
@@ -119,6 +165,7 @@ async function runSvnSidecar() {
    assert.deepEqual(execution.protectedSnapshot(f.owner),ownerBefore);
   };
   const options={owner:f.owner,request:q};
+  if(administrative){await testAdministrativeSidecar(f,q,held,files,original,ownerBefore,large,boot);return;}
   // The strict inventory must refuse before even reading the large dirty file.
   let blocked,largeFileRead=false;
   const readFile=fs.readFileSync;
@@ -190,14 +237,131 @@ async function runSvnSidecar() {
   console.log('PASS SVN sidecar inventory refusal, complete remeasurement and joined same-session coordination recovery');
  } finally {
   const held=windows.observed(f.owner);
-  if(held&&joined)windows.recover(f.owner,held,challenge=>({challenge_sha256:roots.digest(challenge),joined:true,possible_writers:0,reference:'private fixture cleanup after actual producer close'}));
+  if(held&&joined&&!administrative)windows.recover(f.owner,held,challenge=>({challenge_sha256:roots.digest(challenge),joined:true,possible_writers:0,reference:'private fixture cleanup after actual producer close'}));
   const control=windows.controlRoot(f.owner);
-  if(fs.existsSync(control)&&!windows.observed(f.owner)){
+  // For the intentionally interrupted administrative fixture, cleanup is
+  // separate from recovery and only removes our private lab after an actual join.
+  if(fs.existsSync(control)&&(!windows.observed(f.owner)||(administrative&&joined))){
    assert.equal(fs.realpathSync.native(path.dirname(control)),fs.realpathSync.native(require('os').tmpdir()));
    assert(!fs.lstatSync(control).isSymbolicLink());fs.rmSync(control,{recursive:true,force:true});
   }
   process.env=saved;f.cleanup();
  }
+}
+
+async function testAdministrativeSidecar(f,q,held,files,original,ownerBefore,dirty,boot){
+ const doctor=require('./forge-doctor'),osRuntime=require('./forge-legacy-preparation-retirement');
+ const originalOS=osRuntime.observeLocalWindows,locks=require('./forge-lock'),control=windows.controlRoot(f.owner);
+ const lockDir=locks.lockPath(control,'owner-transport-window'),metadata=locks.status(control,'owner-transport-window').metadata;
+ const bootMs=metadata.acquired_at+30000,postBoot={...boot,boot_id:8,uptime_ms:'1000'};
+ const restoreBoot=installSidecarBootData(__dirname,postBoot);
+ const bindingFile=path.join(lockDir,'binding.json'),bindingBytes=fs.readFileSync(bindingFile);
+ const originalBinding=JSON.parse(bindingBytes);
+ assert.match(originalBinding.sidecar_boot_anchor.mac,/^[a-f0-9]{64}$/);
+ const dirtyBytes=fs.readFileSync(dirty),stateFile=q.resultFile+'.recovery.json';
+ const unit='execute-task/T01';
+ const stateBytes=fs.readFileSync(stateFile),begin=controller.lookupRecord(f.owner,'transaction',metadata.request_id||held.binding.begin_key);
+ let reused=false,writerMode='complete',changes=null,writerChanges=null,authorization=true,clock=0,fenced=false,invokeFence=true;
+ osRuntime.observeLocalWindows=async scope=>{
+  assert(scope.code_states.some(root=>root.path===f.a));
+  return{kind:'actual-local-windows-os-observation',machine_sha256:postBoot.machine_sha256,
+   physical_roots_sha256:postBoot.physical_roots_sha256,boot_ms:bootMs,
+   monotonic_ns:String(++clock),processes:reused?[{pid:metadata.holder_pid,started_ms:bootMs+3000}]:[]};
+ };
+ const adapter=doctor.createSidecarRetirementAdapter({
+  async withQuiescedWriters(challenge,action){
+   if(!invokeFence)return;
+   assert.equal(fenced,false);
+   fenced=true;
+   try{return await action();}finally{fenced=false;}
+  },
+  observeCurrentWriters(challenge,observation){
+   assert(fenced,'writer observation must occur within the host fence');
+   writerChanges?.();
+   return{challenge_sha256:roots.digest(challenge),actor_sha256:roots.digest(challenge.actor),scope_sha256:challenge.scope_sha256,
+   processes_sha256:writerMode==='foreign-census'?'f'.repeat(64):observation.processes_sha256,
+   observation_kind:'live-current-host-writer-reconciliation',coverage_complete:true,relaunch_fenced:true,unknown:writerMode==='unknown'?['unknown relay']:[],
+   live_writers:writerMode==='active'?[{pid:42}]:[],joined_current_writers:[],reference:'fixture census',native_agents_observation_reference:'fixture dispatch inventory'};},
+  reconcile(challenge){assert(fenced);changes?.();return{scope_sha256:challenge.scope_sha256,reconciled:true,reference:'fixture exact owner and SVN roots'};},
+  authorize(challenge){return{source:'user-text',challenge_sha256:roots.digest(challenge),outcome:authorization?'retire-coordination':'deny',reference:'fixture authorization for the exact window'};},
+ });
+ const options={owner:f.owner,request:q,adapter};
+ const inspect=()=>doctor.inspectSidecarRetirement(options);
+ try{
+  const withoutAnchor={...originalBinding};delete withoutAnchor.sidecar_boot_anchor;
+  put(bindingFile,withoutAnchor);
+  await assert.rejects(inspect(),{code:'sidecar-retirement-preboot-anchor-required'});
+  put(bindingFile,{...originalBinding,sidecar_boot_anchor:{...originalBinding.sidecar_boot_anchor,mac:'0'.repeat(64)}});
+  await assert.rejects(inspect(),{code:'sidecar-retirement-origin-authentication'});
+  fs.writeFileSync(bindingFile,bindingBytes);
+  postBoot.boot_id=7;await assert.rejects(inspect(),{code:'sidecar-retirement-later-boot-required'});postBoot.boot_id=8;
+  postBoot.physical_roots_sha256='9'.repeat(64);
+  await assert.rejects(inspect(),{code:'sidecar-retirement-origin-machine-or-roots'});
+  postBoot.physical_roots_sha256=boot.physical_roots_sha256;
+  reused=true;await assert.rejects(inspect(),/sidecar.*(epoch|coordinator|pid)/);reused=false;
+  await assert.rejects(doctor.inspectSidecarRetirement({...options,svnSnapshotLimits:{maxFileBytes:4}}),{code:'svn-snapshot-limit'});
+  await assert.rejects(doctor.inspectSidecarRetirement({...options,adapter:{...adapter}}),{code:'sidecar-retirement-live-host-required'});
+  const inspection=await inspect();assert.equal(inspection.historical_join,'not-observed');assert.match(inspection.scope_sha256,/^[a-f0-9]{64}$/);
+  const apply=(expected=inspection.scope_sha256)=>doctor.retireSidecarWindow({...options,expected});
+  authorization=false;await assert.rejects(apply(),{code:'sidecar-retirement-decision-required'});authorization=true;
+  invokeFence=false;await assert.rejects(apply(),/sidecar.*fenc/);invokeFence=true;
+  writerMode='foreign-census';await assert.rejects(apply(),/sidecar.*writ/);
+  for(const mode of ['unknown','active']){
+   writerMode=mode;await assert.rejects(apply(),{code:'legacy-retirement-current-writer-unmeasured'});
+  }
+  writerMode='complete';
+  put(q.resultFile+'.returned.json','{}');await assert.rejects(apply(),{code:'sidecar-retirement-output-retained'});fs.unlinkSync(q.resultFile+'.returned.json');
+  put(files[0],{...JSON.parse(original[0]),saved_candidate:{result:{fixture:true}}});
+  try{await assert.rejects(apply(),{code:'sidecar-retirement-output-retained'});}finally{fs.writeFileSync(files[0],original[0]);}
+  changes=()=>fs.writeFileSync(dirty,'late dirty write');await assert.rejects(apply(),{code:'sidecar-retirement-observation-changed'});
+  fs.writeFileSync(dirty,dirtyBytes);
+  changes=()=>fs.appendFileSync(stateFile,' ');await assert.rejects(apply(),{code:'sidecar-retirement-observation-changed'});
+  fs.writeFileSync(stateFile,stateBytes);changes=null;
+  writerChanges=()=>fs.writeFileSync(dirty,'unreconciled write during the census');
+  try{await assert.rejects(apply(),{code:'sidecar-retirement-observation-changed'});}
+  finally{writerChanges=null;fs.writeFileSync(dirty,dirtyBytes);}
+  assert.equal(windows.observed(f.owner).sha256,held.sha256);
+  assert.deepEqual(files.map(file=>fs.readFileSync(file)),original);
+  const rename=fs.renameSync;
+  fs.renameSync=(from,to)=>{if(from===lockDir&&path.basename(to).startsWith('sidecar-retired-'))throw Object.assign(new Error('fixture interruption before rename'),{code:'EACCES'});return rename(from,to);};
+  try{await assert.rejects(apply(),{code:'EACCES'});}finally{fs.renameSync=rename;}
+  assert.equal(windows.observed(f.owner).sha256,held.sha256);
+  assert.throws(()=>windows.recover(f.owner,held,()=>assert.fail('ordinary join adapter must not be invoked')),{code:'sidecar-retirement-intent-held'});
+  const unlink=fs.unlinkSync;
+  fs.unlinkSync=file=>{if(path.basename(file)==='sidecar-retirement-pending.json')throw Object.assign(new Error('fixture readback interruption'),{code:'EACCES'});return unlink(file);};
+  try{await assert.rejects(apply(),{code:'EACCES'});}finally{fs.unlinkSync=unlink;}
+  assert.equal(windows.observed(f.owner),null);
+  assert.throws(()=>windows.withMutation(f.owner,()=>assert.fail('partial retirement cannot admit a new writer')),{code:'sidecar-retirement-readback-pending'});
+  const originalLease=lease.readLease(lease.leaseFile(f.owner,unit)).record;
+  const successor={milestone:'M001',unit,begin_key:begin.idempotency_key,lease_generation:originalLease.generation,
+   owner_token:originalLease.owner_token,host_runtime:'codex',run_id:'M001',claim:q.claim};
+  assert.throws(()=>controller.admitAttemptSuccessor(f.owner,successor),{code:'sidecar-retirement-readback-pending'});
+  await assert.rejects(apply('f'.repeat(64)),/sidecar-retirement-(readback-pending|observation-changed)/);
+  fs.appendFileSync(stateFile,' ');
+  try{await assert.rejects(apply(),/sidecar-retirement-(readback-pending|observation-changed)/);}
+  finally{fs.writeFileSync(stateFile,stateBytes);}
+  assert.throws(()=>windows.withMutation(f.owner,()=>assert.fail('drift cannot clear the pending fence')),{code:'sidecar-retirement-readback-pending'});
+  const retired=await apply();assert.equal(retired.status,'retired');
+  const audit=JSON.parse(fs.readFileSync(retired.audit_file));assert.equal(audit.historical_join,'not-observed');assert.equal(audit.original_provider_called,'unknown');
+  assert.equal(audit.measurement.reservation.begin_sha256,controller.recordChecksum(begin));
+  assert.equal(audit.measurement.reservation.state_sha256,roots.digest(stateBytes));
+  assert.deepEqual(files.map(file=>fs.readFileSync(file)),original);
+  assert.deepEqual(execution.protectedSnapshot(f.owner),ownerBefore);
+  assert(fs.readFileSync(stateFile).equals(stateBytes)&&fs.readFileSync(dirty).equals(dirtyBytes));
+  assert.throws(()=>windows.open(f.owner,held.binding),{code:'sidecar-boot-anchor-input-forbidden'});
+  assert.throws(()=>windows.open(f.owner,withoutAnchor),{code:'sidecar-retirement-dispatch-retired'});
+  const sidecar=require('./forge-unit-sidecar');
+  assert.throws(()=>sidecar.beginArtifactAttempt(q),{code:'sidecar-retirement-dispatch-retired'});
+  assert.throws(()=>sidecar.failArtifactAttempt(q,'fixture-late-failure'),{code:'sidecar-retirement-dispatch-retired'});
+  await assert.rejects(sidecar.acceptArtifactResult(q,{}),{code:'sidecar-retirement-dispatch-retired'});
+  assert(controller.incompleteUnits(f.owner,'M001').some(record=>record.idempotency_key===begin.idempotency_key));
+  assert.throws(()=>controller.admitAttemptSuccessor(f.owner,{...successor,lease_generation:'foreign-generation'}),
+  {code:'attempt-successor-generation-changed'},'retirement does not manufacture controller admission');
+  const admitted=controller.admitAttemptSuccessor(f.owner,successor);
+  assert.equal(admitted.admitted,true);assert.equal(admitted.provider_called,false);
+  assert.deepEqual(files.map(file=>fs.readFileSync(file)),original);
+  console.log('PASS administrative Sidecar isolated SVN, boot/census DATA, exact reservation, interruption fences and preserved controller gates');
+ }finally{osRuntime.observeLocalWindows=originalOS;restoreBoot();}
 }
 
 // Native coordination DATA is not Native enrollment/admission. All join facts
@@ -310,4 +474,4 @@ async function runBootData(){
  }finally{const w=copies.get('forge-owner-transport-window')?.exports;if(w&&w.observed(f.owner)){if(windowCap)w.close(windowCap,c=>({challenge_sha256:crypto.createHash('sha256').update(JSON.stringify(c)).digest('hex'),joined:true,possible_writers:0,reference:'private no-invocation DATA cleanup'}));}const control=windows.controlRoot(f.owner);if(fs.existsSync(control)){assert.equal(fs.realpathSync.native(path.dirname(control)),fs.realpathSync.native(require('os').tmpdir()));assert(!fs.lstatSync(control).isSymbolicLink());fs.rmSync(control,{recursive:true,force:true});}state.secret.fill(0);process.env=saved;f.cleanup();}
 }
 
-(async()=>{if(process.argv.includes('--boot-data-only'))await runBootData();else if(process.argv.includes('--native-orphan-only'))await runNative();else if(process.argv.includes('--svn-sidecar-only'))await runSvnSidecar();else{for(const host of ['codex','claude'])await run(host);await runSvnSidecar();await runNative();await runBootData();}})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{if(process.argv.includes('--boot-data-only'))await runBootData();else if(process.argv.includes('--native-orphan-only'))await runNative();else if(process.argv.includes('--svn-sidecar-only'))await runSvnSidecar();else if(process.argv.includes('--administrative-sidecar-only'))await runSvnSidecar(true);else{for(const host of ['codex','claude'])await run(host);await runSvnSidecar();await runSvnSidecar(true);await runNative();await runBootData();}})().catch(error=>{console.error(error);process.exitCode=1;});
