@@ -778,6 +778,16 @@ function expectedProtectedOwner(root, before) {
 
 // Issue 501: UI labels are DATA; recognize only the existing enum and one
 // exact optional recommendation suffix. Never rewrite the saved answer.
+// Host-session coordination files the Claude Code hooks write under .gsd while
+// a sidecar runs: the PreCompact signal and the Write/Edit file-lock records.
+// They carry no plan, claim, code or decision; they are accepted only as
+// operator-reviewed rows of an explicitly approved owner delta.
+const HOST_COORDINATION_ARTIFACTS = [
+  /^\.gsd\/forge\/compact-signal(?:-[A-Za-z0-9_.-]+)?\.json$/,
+  /^\.gsd\/forge\/file-locks\/(?:v2-[a-f0-9]{64}\.json)?$/,
+  /^\.gsd\/\.locks\/(?:filelock-[a-f0-9]{64}\/(?:metadata\.json|owner-[a-f0-9]{32}\/)?)?$/,
+];
+function hostCoordinationArtifact(file) { return HOST_COORDINATION_ARTIFACTS.some(pattern => pattern.test(file)); }
 function isOperatorApproval(answer) {
   return typeof answer === 'string'
     && /^(?:aprovar|aprovado|sim|autorizar)(?: \((?:recomendado|recommended)\))?$/.test(answer.trim().toLowerCase());
@@ -1222,7 +1232,7 @@ function createOwnerReconciliation(options = {}) {
     }
     else if (row.kind === 'operator-reviewed') {
       const note = /^\.gsd\/(?:HANDOFF[-A-Za-z0-9_.]*\.md|sessions\/[A-Za-z0-9_.-]+\.md)$/.test(change.path);
-      if (!operatorApproved || !note && !canonical(change.path) && change.path !== leasePath
+      if (!operatorApproved || !note && !canonical(change.path) && change.path !== leasePath && !hostCoordinationArtifact(change.path)
           && !/^\.gsd\/forge\/evidence[-~][A-Za-z0-9_.~-]+\.jsonl$/.test(change.path)
           && !historicalDecisionRecord(view, change.path, historicalPins)) fail('owner-reconciliation-operator-decision-required');
     } else if (row.kind === 'decision-record') {
@@ -1344,4 +1354,4 @@ async function withReconciliationHandoff(request, runtime, action) {
 module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, expectedProtectedOwner, reconciliationDecision,
   createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff,
   codeRootAppendDecision, withOwnerReconciliationRead,
-  resumeAttemptOwner, inspectAttemptResume, hookAppendProof };
+  resumeAttemptOwner, inspectAttemptResume, hookAppendProof, hostCoordinationArtifact };
