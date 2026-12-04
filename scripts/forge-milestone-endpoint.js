@@ -145,7 +145,8 @@ function validateEndpointRecord(r) {
         && (v.branch === null || typeof v.branch === 'string' && v.branch.length > 0 && v.branch.length <= 255) && hash(v.envelope_sha256)
         && Number.isSafeInteger(v.checks) && v.checks > 0 && Array.isArray(v.scope) && v.scope.length <= MAX_SCOPE
         && new Set(v.scope.map(s => s?.path)).size === v.scope.length
-        && v.scope.every(s => exact(s, F.scope) && typeof s.path === 'string' && s.path.length > 0 && s.path.length <= 1024 && REVISION.test(s.hash)))
+        && v.scope.every(s => exact(s, F.scope) && typeof s.path === 'string' && s.path.length > 0 && s.path.length <= 1024
+          && (s.hash === null || REVISION.test(s.hash))))
       && r.roots.some(v => v.scope.length > 0)
       && exact(r.questions, F.questions) && r.questions.pending === 0
       && exact(r.time_state, F.time_state) && (r.time_state.state === null || SNAPSHOT_TIME_STATES.includes(r.time_state.state))

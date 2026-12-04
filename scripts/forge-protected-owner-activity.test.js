@@ -268,6 +268,163 @@ async function classifiedHookBudgetCase(){await support.fixture(async f=>{
   console.log('PASS classified hook-append consumer admits193 exact retained rows with fresh scoped answer');
 });}
 
+async function assertHostCoordinationReconciliation() {
+  const global = '.gsd/forge/compact-signal.json';
+  const scoped = '.gsd/forge/compact-signal-fixture-actor-claude.json';
+  const source = 'fixture host coordination observation';
+  const decisionRequired = /owner-reconciliation-operator-decision-required/;
+  const invalidSignal = /owner-reconciliation-compact-signal-invalid/;
+  function approve(f, h, answer = 'aprovar') {
+    const opened = questions.openQuestions(activity.reconciliationDecision(h.request));
+    questions.answer({ cwd: f.owner, identity: opened.identity_sha256, answers: [{ id: 'owner-delta-approval', answer, source: 'tool-answer' }] });
+    return opened.identity_sha256;
+  }
+  function options(h, operatorDecision) {
+    return { request: h.request, hostRuntime: h.request.route.host_runtime, operatorDecision,
+      assertAuthority: () => true, attestStoppedWriter: () => true, readPendingQuestions: () => [], originalBytes: h.originalBytes,
+      attestChanges: challenge => ({ challenge_sha256: roots.digest(challenge), changes: challenge.changes.map(row => ({ ...row,
+        kind: row.path.includes('/questions') ? 'decision-record' : 'operator-reviewed', reference: source })) }) };
+  }
+  function postCompact(f) {
+    const session = process.env.FORGE_CLAUDE_OWNER_SESSION_ID;
+    const hooked = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'forge-hook.js'), 'post-compact'], {
+      cwd: f.owner, input: JSON.stringify({ hook_event_name: 'PostCompact', session_id: session, cwd: f.owner }),
+      encoding: 'utf8', windowsHide: true, timeout: 10000,
+    });
+    assert.equal(hooked.status, 0, hooked.error?.message || hooked.stderr);
+    const bytes = fs.readFileSync(path.join(f.owner, scoped));
+    assert(fs.readFileSync(path.join(f.owner, global)).equals(bytes));
+    return bytes;
+  }
+  await support.fixture(async f => {
+    const h = support.historical(f, { host: 'claude' });
+    const bytes = postCompact(f), decision = activity.reconciliationDecision(h.request);
+    for (const file of [global, scoped]) assert(decision.changes.some(row => row.path === file && row.after === sha(bytes)));
+    assert.throws(() => activity.createOwnerReconciliation(options(h)), decisionRequired);
+    assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h, 'nao'))), decisionRequired);
+    const approved = options(h, approve(f, h));
+    assert.throws(() => activity.createOwnerReconciliation({ ...approved, attestChanges(challenge) {
+      fs.appendFileSync(path.join(f.owner, scoped), ' ');
+      return approved.attestChanges(challenge);
+    } }), invalidSignal, 'post-approval byte change');
+    put(path.join(f.owner, scoped), bytes);
+    const cap = activity.createOwnerReconciliation(approved);
+    activity.assertOwnerReconciliationReady(cap, h.request);
+    fs.linkSync(path.join(f.owner, scoped), path.join(f.dir, 'outside-signal.json'));
+    assert.throws(() => activity.assertOwnerReconciliationReady(cap, h.request), invalidSignal, 'same bytes with an external hardlink');
+    fs.unlinkSync(path.join(f.dir, 'outside-signal.json'));
+    runs.update(f.owner, 'M001', { worker: 'different-worker' });
+    assert.throws(() => activity.assertOwnerReconciliationReady(cap, h.request), invalidSignal, 'producer worker changed');
+    support.unchanged(f, h);
+  });
+  await support.fixture(async f => {
+    const filelock = require('./forge-filelock');
+    const window = require('./forge-owner-transport-window');
+    const oldTarget = path.join(f.dir, 'previous-owner-draft.txt');
+    const newTarget = path.join(f.dir, 'new-owner-draft.txt');
+    const session = 'fixture-actor-claude';
+    assert(filelock.acquireFileLock(f.owner, oldTarget, 'M001', session).acquired);
+    const oldLock = filelock.lockPathFor(f.owner, oldTarget);
+    const oldLockBytes = fs.readFileSync(oldLock);
+    const h = support.historical(f, { host: 'claude' });
+    const originalResponse = fs.readFileSync(h.request.resultFile + '.returned.json');
+    const acquired = filelock.acquireFileLock(f.owner, newTarget, 'M001', session);
+    assert(acquired.acquired);
+    const newLock = filelock.lockPathFor(f.owner, newTarget);
+    const newGuard = path.join(f.owner, '.gsd', '.locks', path.basename(newLock, '.json').replace(/^v2-/, 'filelock-'));
+    assert(fs.existsSync(newGuard));
+    postCompact(f);
+    const formerApproval = approve(f, h);
+    assert.throws(() => activity.createOwnerReconciliation(options(h, formerApproval)), decisionRequired);
+    const released = window.withMutation(f.owner, () =>
+      filelock.releaseFileLockDetailed(f.owner, newTarget, 'M001', acquired.owner_token, acquired.generation));
+    assert.equal(released.ok, true);
+    assert(!fs.existsSync(newLock) && !fs.existsSync(newGuard));
+    assert(fs.readFileSync(oldLock).equals(oldLockBytes));
+    assert.throws(() => activity.createOwnerReconciliation(options(h, formerApproval)), decisionRequired);
+    const ownerReconciliation = activity.createOwnerReconciliation(options(h, approve(f, h)));
+    const verificationSuccessor = require('./forge-sidecar-verification-repair').create(support.repairOptions(h, { ownerReconciliation }));
+    const xllm = require('./forge-xllm'), execute = xllm.runExecute;
+    let providerCalls = 0;
+    xllm.runExecute = async () => { providerCalls++; throw Error('unexpected provider call'); };
+    try {
+      const result = await require('./forge-unit-sidecar').runUnitSidecar(h.request, { ownerReconciliation, verificationSuccessor });
+      assert.equal(result.status, 'done');
+      assert.equal(providerCalls, 0);
+      assert(fs.readFileSync(h.request.resultFile + '.returned.json').equals(originalResponse));
+      support.unchanged(f, h);
+      const delivery = require('./forge-milestone-time-clock').readCurrentTaskDelivery({
+        cwd: f.owner, milestone: 'M001', slice: 'S01', task: 'T01', begunAt: 0, completedAt: Date.now() + 1000,
+      });
+      assert.equal(delivery.status, 'proven', JSON.stringify(delivery));
+    } finally {
+      xllm.runExecute = execute;
+    }
+  });
+  const shape = { recovered_at: Date.now(), milestone: 'M001', worker: null, session_id: 'fixture-actor-claude' };
+  const badSignals = [
+    ['malformed JSON', '{no json', scoped, invalidSignal],
+    ['extra field', JSON.stringify({ ...shape, extra: true }), scoped, invalidSignal],
+    ['different session', JSON.stringify({ ...shape, session_id: 'other-claude-session' }), scoped, invalidSignal],
+    ['different run', JSON.stringify({ ...shape, milestone: 'M002' }), scoped, invalidSignal],
+    ['legacy fallback', JSON.stringify({ ...shape, milestone: null }), scoped, invalidSignal],
+    ['wrong scope', JSON.stringify(shape), '.gsd/forge/compact-signal-other.json', decisionRequired],
+    ['other host', JSON.stringify(shape), scoped, decisionRequired, 'codex'],
+  ];
+  for (const [label, bytes, target, refusal, host = 'claude'] of badSignals) await support.fixture(async f => {
+    const h = support.historical(f, { host });
+    put(path.join(f.owner, global), bytes);
+    put(path.join(f.owner, target), bytes);
+    assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h))), refusal, label);
+    support.unchanged(f, h);
+  });
+  await support.fixture(async f => {
+    const file = path.join(f.owner, global);
+    put(file, JSON.stringify(shape));
+    const h = support.historical(f, { host: 'claude' });
+    fs.unlinkSync(file);
+    assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h))), /owner-reconciliation-deletion-refused/);
+    support.unchanged(f, h);
+  });
+  await support.fixture(async f => {
+    const h = support.historical(f, { host: 'claude' });
+    const lock = require('./forge-filelock'), file = path.join(f.a, 'same.txt');
+    const held = lock.acquireFileLock(f.owner, file, 'M001', process.env.FORGE_CLAUDE_OWNER_SESSION_ID, { intent: 'write' });
+    assert.equal(held.acquired, true);
+    try {
+      const lockFile = lock.lockPathFor(f.owner, file), hash = path.basename(lockFile).slice(3, -5);
+      const relative = path.relative(f.owner, lockFile).split(path.sep).join('/');
+      const compatibility = '.gsd/.locks/filelock-' + hash + '/';
+      const rows = activity.reconciliationDecision(h.request).changes;
+      for (const expected of [relative, compatibility, compatibility + 'metadata.json']) assert(rows.some(row => row.path === expected), expected);
+      assert(rows.some(row => row.path.startsWith(compatibility + 'owner-')));
+      assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h))), decisionRequired, 'genuine active same-owner file lock bundle');
+      assert(fs.existsSync(lockFile));
+    } finally { assert.equal(held.release(), true); }
+    support.unchanged(f, h);
+  });
+  for (const [label, write] of [
+    ['foreign lock holder', f => {
+      const held = require('./forge-filelock').acquireFileLock(f.owner, path.join(f.b, 'same.txt'), 'M002', 'foreign-session', { intent: 'write' });
+      assert.equal(held.acquired, true);
+      return () => assert.equal(held.release(), true);
+    }],
+    ['operation mutex', f => {
+      const lockFile = require('./forge-filelock').lockPathFor(f.owner, path.join(f.a, 'same.txt'));
+      const held = require('./forge-lock').tryAcquireSync(f.owner, 'filelock-' + path.basename(lockFile).slice(3, -5) + '-v2');
+      assert(held);
+      return () => assert(held.release().ok);
+    }],
+    ['malformed lock data', f => put(path.join(f.owner, '.gsd/forge/file-locks/v2-' + 'a'.repeat(64) + '.json'), '{invalid')],
+    ['unrelated coordination path', f => put(path.join(f.owner, '.gsd/forge/compact-signal/nested.json'), JSON.stringify(shape))],
+  ]) await support.fixture(async f => {
+    const h = support.historical(f, { host: 'claude' }), release = write(f);
+    try { assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h))), decisionRequired, label); }
+    finally { if (release) release(); }
+    support.unchanged(f, h);
+  });
+  console.log('PASS issue591 exact Claude PostCompact pair; invalid and foreign signals, deletions, and file-lock artifacts stay refused');
+}
 async function main(){
   await approvalLabelCases();await hookAppendBudgetCases();await classifiedHookBudgetCase();
   await fixture(async x=>{
@@ -329,6 +486,6 @@ async function main(){
     console.log('PASS root append: same opaque approval reaches outside-context successor and actual zero-provider publication');
   });
   await historicalCarrierNegatives();
-  await require('./fixtures/forge-owner-reconciliation-host-artifacts.cjs').run();
+  await assertHostCoordinationReconciliation();
 }
-module.exports={main,assertFixtureNativeCoordination,assertGenuineNativeActivityPhase};if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});
+module.exports={main,assertFixtureNativeCoordination,assertGenuineNativeActivityPhase,assertHostCoordinationReconciliation};if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});

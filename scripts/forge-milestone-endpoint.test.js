@@ -79,6 +79,9 @@ function fixture(opts = {}) {
   const cwd = tempDir('forge-endpoint-'), git = gitIn(cwd), dir = `.gsd/milestones/${M}`, sdir = `${dir}/slices/S01`;
   git(['init', '--quiet']);
   write(cwd, '.gitignore', '.gsd/\n'); write(cwd, 'scripts/result.js', 'module.exports = 1;\n'); write(cwd, 'scripts/check.js', CHECK);
+  const removedPath = 'legacy/retired.js';
+  if (opts.removal) write(cwd, removedPath, 'module.exports = null;\n');
+  if (opts.restoreRemoval) write(cwd, 'legacy/standing.js', 'module.exports = false;\n');
   commit(git, 'r0 initial');
   const docs = opts.docs ? tempDir('forge-endpoint-docs2-') : null, docsGit = docs ? gitIn(docs) : null;
   if (docs) { docsGit(['init', '--quiet']); write(docs, 'notes.js', "module.exports = 'docs';\n"); write(docs, 'check.js', DOCS_CHECK); commit(docsGit, 'docs root r0'); }
@@ -102,14 +105,20 @@ function fixture(opts = {}) {
   const tasks = [{ id: 'T01', writes: ['scripts/result.js', 'scripts/check.js'], verify: ['node scripts/check.js'] },
     { id: 'T02', writes: ['scripts/result.js'], verify: ['node scripts/check.js', 'node scripts/check.js 2'], source: 'module.exports = 2;\n' }];
   if (opts.glob) tasks[0].writes = ['scripts/**'];
+  if (opts.removal) tasks[0].writes.push(opts.globRemoval ? 'legacy/*.js' : removedPath);
+  if (opts.restoreRemoval) tasks[1].writes.push(opts.globRemoval ? 'legacy/*.js' : removedPath);
   if (docs) tasks.push({ id: 'T03', root: 'docs', writes: ['check.js', 'notes.js'], verify: ['node check.js'], output: 'notes.js' });
   for (const task of tasks) {
+    if (opts.removal && task.id === 'T01') fs.unlinkSync(file(cwd, removedPath));
+    if (opts.stagedRemoval && task.id === 'T01') git(['add', '--', removedPath]);
+    if (opts.restoreRemoval && task.id === 'T02') write(cwd, removedPath, 'module.exports = true;\n');
     if (task.source) { write(cwd, 'scripts/result.js', task.source); commit(git, 'B legitimately changes the source verified by A'); }
     revisions.push(git(['rev-parse', 'HEAD']));
     const unit = { type: 'task', id: task.id, slice: 'S01', milestone: M }, base = `${sdir}/tasks/${task.id}/${task.id}`;
     const rootId = task.root || 'primary', q = value => qualify(rootId, value);
+    const expectedOutput = opts.requiredRemoval && task.id === 'T01' ? removedPath : task.output || 'scripts/result.js';
     const plan = `---\nid: ${task.id}\n${header(rootId)}writes:\n${task.writes.map(w => `  - ${q(w)}\n`).join('')}must_haves:\n  truths:\n    - observed shared source behavior\n`
-      + `  artifacts: []\n  key_links: []\nexpected_output:\n  - ${q(task.output || 'scripts/result.js')}\nverify:\n${task.verify.map(c => `  - ${c}\n`).join('')}---\n`;
+      + `  artifacts: []\n  key_links: []\nexpected_output:\n  - ${q(expectedOutput)}\nverify:\n${task.verify.map(c => `  - ${c}\n`).join('')}---\n`;
     write(cwd, base + '-PLAN.md', plan);
     // The docs task is planned from the docs checkout: same two roots, docs as the plan's primary root.
     const taskContract = rootId === 'docs' ? codeRoots.validateContract({ ...execution, primary_root_id: 'docs' }) : execution;
@@ -131,6 +140,22 @@ function fixture(opts = {}) {
     assert(projected.criteria.every(row => row.status === 'verificado'), JSON.stringify([projected.diagnostics, projected.criteria]));
     write(cwd, base + '-DELIVERY.json', projected); children.push({ unit, delivery: base + '-DELIVERY.json' });
     finish('execute-task/' + task.id);
+    if (opts.removal && task.id === 'T01') {
+      const taskProof = { cwd, milestone: M, slice: 'S01', task: task.id, begunAt: iso(t0), completedAt: completed['execute-task/T01'] };
+      assert(own.workspace.some(row => row.path === removedPath && row.hash === null), 'canonical capture records the tracked deletion');
+      assert.deepEqual(own.source_inventory.removed, [removedPath], 'deletion is observed independently of the null hash');
+      const code = opts.requiredRemoval ? 'delivery-current-source-binding-missing' : undefined;
+      for (const read of [clock.readCurrentTaskDelivery, clock.readHistoricalTaskDelivery]) {
+        const measured = read(taskProof);
+        assert.equal(measured.status, code ? 'unproven' : 'proven', JSON.stringify(measured));
+        assert.equal(measured.reason, code);
+      }
+      if (!code) restoring(cwd, [removedPath], () => {
+        write(cwd, removedPath, 'module.exports = true;\n');
+        assert.equal(clock.readCurrentTaskDelivery(taskProof).reason, 'delivery-current-source-changed');
+        assert.equal(clock.readHistoricalTaskDelivery(taskProof).status, 'proven');
+      });
+    }
   }
   const sliceBody = '# S01\n- [x] T01: First verified child\n- [x] T02: Later child legitimately changing the shared source\n' + (docs ? '- [x] T03: Docs root child\n' : '');
   // Over two roots the slice plan is structured as well and is verified by both roots like any other plan.
@@ -307,6 +332,28 @@ try {
   fs.unlinkSync(file(globFixture.cwd, 'scripts/new.js'));
   expectProof(globFixture, 'proven', null, 'endpoint glob recovers after exact source restoration');
   pass('endpoint-glob-current-universe');
+  for (const globRemoval of [false, true]) {
+    const removed = fixture({ removal: true, globRemoval, stagedRemoval: !globRemoval }), relative = 'legacy/retired.js', args = { cwd: removed.cwd, milestone: M };
+    assert.equal(endpoint.writeEndpointVerification(args).status, 'verified');
+    assert(!json(removed.cwd, ENVELOPE).workspace.some(row => row.path === relative), 'endpoint captured a clean committed deletion');
+    const binding = { path: relative, hash: null };
+    assert.deepEqual(expectProof(removed, 'proven', null, 'committed removal in integrated proof').proof.roots[0].scope.find(r => r.path === relative), binding);
+    restoring(removed.cwd, [relative], () => {
+      write(removed.cwd, relative, 'module.exports = true;\n');
+      expectProof(removed, 'unproven', 'endpoint-source-drift', 'removed source reappeared after fresh verification');
+    });
+    const recorded = endpoint.recordEndpoint(args);
+    assert.equal(recorded.status, 'recorded', JSON.stringify(recorded));
+    assert.deepEqual(endpoint.readEndpoint(args).record.roots[0].scope.find(r => r.path === relative), binding);
+  }
+  const requiredRemoval = fixture({ removal: true, globRemoval: true, requiredRemoval: true });
+  expectProof(requiredRemoval, 'unproven', 'endpoint-delivery-unproven', 'a deleted expected output cannot prove the historical delivery');
+  const restored = fixture({ removal: true, restoreRemoval: true, globRemoval: true });
+  fs.unlinkSync(file(restored.cwd, 'legacy/retired.js'));
+  commit(restored.git, 'remove the source again without a task delivery');
+  assert.equal(endpoint.writeEndpointVerification({ cwd: restored.cwd, milestone: M }).status, 'verified');
+  expectProof(restored, 'unproven', 'endpoint-scope-missing', 'a later positive task binding supersedes the earlier deletion');
+  pass('endpoint-declared-removal-through-capture-task-proof-and-record');
   const written = endpoint.writeEndpointVerification({ cwd, milestone: M });
   assert.equal(written.status, 'verified', JSON.stringify(written));
   assert.deepEqual(written.envelopes, [{ root_id: 'primary', reference: ENVELOPE, passed: true, checks: 2 }]);

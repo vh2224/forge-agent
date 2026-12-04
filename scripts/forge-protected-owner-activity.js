@@ -776,18 +776,39 @@ function expectedProtectedOwner(root, before) {
   return require('./forge-managed-attribution').projectExpected(root, projected);
 }
 
+const COMPACT_SIGNAL = '.gsd/forge/compact-signal.json';
+function assertCompactSignals(view, actor, scoped) {
+  const reject = () => fail('owner-reconciliation-compact-signal-invalid');
+  const io = Object.create(fs);
+  io.openSync = file => fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
+  const identity = ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'];
+  const stable = relative => {
+    try {
+      const file = path.join(view.owner, relative), before = fs.lstatSync(file);
+      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) reject();
+      const read = require('./forge-autonomy-sources').readBoundedStableFile(file, 4096, { io });
+      const after = fs.lstatSync(file);
+      if (read.error || read.stat.nlink !== 1 || !after.isFile() || after.isSymbolicLink() || after.nlink !== 1
+          || [before, after].some(stat => identity.some(key => stat[key] !== read.stat[key]))
+          || sha(read.buffer) !== view.current[relative]) reject();
+      return read.buffer;
+    } catch { reject(); }
+  };
+  const latest = require('./forge-runs').resolveBySessionOwner(view.owner, actor);
+  if (!latest || latest.id !== (view.r.runId || view.r.milestoneId)
+      || !(latest.worker === null || typeof latest.worker === 'string')) reject();
+  const bytes = stable(scoped);
+  if (!bytes.equals(stable(COMPACT_SIGNAL))) reject();
+  let signal;
+  try { signal = JSON.parse(bytes); } catch { reject(); }
+  const recoveredAt = signal?.recovered_at;
+  if (!Number.isSafeInteger(recoveredAt) || recoveredAt <= 0 || recoveredAt > Date.now()) reject();
+  // The PostCompact hook emits these exact bytes at both paths for a resolved owner.
+  const expected = JSON.stringify({ recovered_at: recoveredAt, milestone: latest.id, worker: latest.worker, session_id: actor.sessionId });
+  if (!bytes.equals(Buffer.from(expected))) reject();
+}
 // Issue 501: UI labels are DATA; recognize only the existing enum and one
 // exact optional recommendation suffix. Never rewrite the saved answer.
-// Host-session coordination files the Claude Code hooks write under .gsd while
-// a sidecar runs: the PreCompact signal and the Write/Edit file-lock records.
-// They carry no plan, claim, code or decision; they are accepted only as
-// operator-reviewed rows of an explicitly approved owner delta.
-const HOST_COORDINATION_ARTIFACTS = [
-  /^\.gsd\/forge\/compact-signal(?:-[A-Za-z0-9_.-]+)?\.json$/,
-  /^\.gsd\/forge\/file-locks\/(?:v2-[a-f0-9]{64}\.json)?$/,
-  /^\.gsd\/\.locks\/(?:filelock-[a-f0-9]{64}\/(?:metadata\.json|owner-[a-f0-9]{32}\/)?)?$/,
-];
-function hostCoordinationArtifact(file) { return HOST_COORDINATION_ARTIFACTS.some(pattern => pattern.test(file)); }
 function isOperatorApproval(answer) {
   return typeof answer === 'string'
     && /^(?:aprovar|aprovado|sim|autorizar)(?: \((?:recomendado|recommended)\))?$/.test(answer.trim().toLowerCase());
@@ -1143,7 +1164,7 @@ function createOwnerReconciliation(options = {}) {
     request_sha256: roots.digest(r), receipt_sha256: sha(view.receiptBytes), baseline_sha256: roots.digest(view.baseline),
     delta_sha256: view.deltaSha, changes: structuredClone(view.changes) });
   const historicalPins = new Map();
-  let stateHash = sha(view.stateBytes);
+  let stateHash = sha(view.stateBytes), checkCompactSignals;
   function live(acceptReset = false) {
     checkHistoricalDecisionRecords(view, historicalPins);
     if (rootAppend) rootAppend.check();
@@ -1162,6 +1183,7 @@ function createOwnerReconciliation(options = {}) {
       if (!acceptReset || roots.digest(immutableState) !== view.baseline.state_sha256) fail('owner-reconciliation-parent-changed');
       stateHash = sha(stateBytes);
     }
+    if (checkCompactSignals) checkCompactSignals();
   }
   live();
   let operatorApproved = false, preTransferApproved = false;
@@ -1196,6 +1218,8 @@ function createOwnerReconciliation(options = {}) {
   if (!classified || classified.then || classified.challenge_sha256 !== roots.digest(challenge)
       || !Array.isArray(classified.changes) || classified.changes.length !== view.changes.length) fail('owner-reconciliation-delta-attestation-required');
   const approved = new Map();
+  const scopedSignal = actor.hostRuntime === 'claude'
+    ? '.gsd/forge/compact-signal-' + require('./forge-hook').sanitizeRunId(actor.sessionId) + '.json' : null;
   const canonical = file => file === `.gsd/forge/runs/${r.runId || r.milestoneId}.json` || file === '.gsd/forge/auto-mode.json'
     || file === '.gsd/STATE.md' || file === `.gsd/milestones/${r.milestoneId}/${r.milestoneId}-STATE.md`
     || file === `.gsd/forge/time/${r.milestoneId}/journal.jsonl`;
@@ -1232,9 +1256,12 @@ function createOwnerReconciliation(options = {}) {
     }
     else if (row.kind === 'operator-reviewed') {
       const note = /^\.gsd\/(?:HANDOFF[-A-Za-z0-9_.]*\.md|sessions\/[A-Za-z0-9_.-]+\.md)$/.test(change.path);
-      if (!operatorApproved || !note && !canonical(change.path) && change.path !== leasePath && !hostCoordinationArtifact(change.path)
+      // A historical delta has no live file-lock acquisition/renewal/release ledger.
+      const compactSignal = scopedSignal && [scopedSignal, COMPACT_SIGNAL].includes(change.path);
+      if (!operatorApproved || !note && !canonical(change.path) && change.path !== leasePath && !compactSignal
           && !/^\.gsd\/forge\/evidence[-~][A-Za-z0-9_.~-]+\.jsonl$/.test(change.path)
           && !historicalDecisionRecord(view, change.path, historicalPins)) fail('owner-reconciliation-operator-decision-required');
+      if (compactSignal && !checkCompactSignals) checkCompactSignals = () => assertCompactSignals(view, actor, scopedSignal);
     } else if (row.kind === 'decision-record') {
       if (!operatorApproved || !historicalDecisionRecord(view, change.path, historicalPins)) fail('owner-reconciliation-operator-decision-required');
     } else {
@@ -1354,4 +1381,4 @@ async function withReconciliationHandoff(request, runtime, action) {
 module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, expectedProtectedOwner, reconciliationDecision,
   createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff,
   codeRootAppendDecision, withOwnerReconciliationRead,
-  resumeAttemptOwner, inspectAttemptResume, hookAppendProof, hostCoordinationArtifact };
+  resumeAttemptOwner, inspectAttemptResume, hookAppendProof };

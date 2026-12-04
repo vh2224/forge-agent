@@ -116,7 +116,7 @@
     },
     "scopeEntry": {
       "type": "object", "additionalProperties": false, "required": ["path", "hash"],
-      "properties": { "path": { "type": "string", "minLength": 1, "maxLength": 1024 }, "hash": { "$ref": "#/$defs/revision" } }
+      "properties": { "path": { "type": "string", "minLength": 1, "maxLength": 1024 }, "hash": { "oneOf": [{ "$ref": "#/$defs/revision" }, { "type": "null" }] } }
     },
     "gap": {
       "type": "object", "additionalProperties": false, "required": ["start", "end", "reason"],
