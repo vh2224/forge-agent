@@ -256,6 +256,17 @@ unidade (geração e owner novos, sem `linked_entry`), que segue o caminho de de
 comum, inclusive o bridge nativo. O witness no histórico do run continua obrigatório
 para que esse terminal feche o begin antigo.
 
+Se esse novo owner também parar antes de abrir o begin novo, o claim retido fica
+apoiado nessa fronteira administrativa, não numa conclusão. Uma sessão seguinte
+usa `resumeOwner` com as duas atestações de sempre: o claim retido é transferido
+intacto somente quando a fronteira da unidade do claim é esse `expired-safe`
+`owner-stopped-uninvoked-begin` de alvo único, com witness no histórico do run,
+resultado/evento íntegros, `artifacts_accepted:false` e `provider_called:false`,
+o mesmo milestone, e o claim é exatamente o fixado no manifesto da interrupção
+(`claim_sha256`), com as raízes físicas ainda válidas. Outro claim, claim
+regravado, interrupção invocada, witness ausente ou evidência alterada continuam
+recusando com `owner-resume-claim-held`.
+
 Locks de arquivo (`.gsd/forge/file-locks/`) deixados pelo hook da sessão anterior
 ficam "vivos" enquanto o run consta ativo, e um run com claim retido nunca é
 desativado pelo reaper. Por isso a operação admite, e só ela, locks v2 **desse run e

@@ -2259,6 +2259,43 @@ function heldClaimPlanScope(cwd, tx, proof, heldClaim, contract, records) {
   return()=>{if(!read(planReference).equals(planBytes)||!read(deliveryReference).equals(deliveryBytes))throw new ControllerError('record-conflict','held claim plan evidence changed');};
 }
 
+// A recipient of an uninvoked-begin interruption can stop before opening its new
+// begin. The unit then retains its claim on a verified administrative boundary,
+// not on a completion. Only that exact, witnessed, never-invoked interruption of
+// the claimed task can carry the retained claim to the next owner; nothing it did
+// is accepted and the claim bytes are preserved, never re-recorded.
+function verifyInterruptedClaimBoundary(cwd, terminalKey, heldClaim) {
+  const tx=lookupRecord(cwd,'transaction',terminalKey), boundary=tx?.boundary;
+  if (!tx || tx.phase!=='committed' || tx.action!=='expired-safe' || tx.result?.status!=='cancelled'
+      || tx.result?.reason_code!=='owner-stopped-uninvoked-begin' || tx.result?.output?.artifacts_accepted!==false
+      || tx.result?.output?.provider_called!==false || boundary?.kind!=='expired-safe' || boundary.handoff_ready!==true
+      || boundary.idempotency_key!==terminalKey || !boundary.committed_at || boundary.milestone!==tx.milestone
+      || !tx.owner_interruption || !witnessedOwnerInterruption(cwd,tx)) throw new ControllerError('boundary-not-transferable','uninvoked interruption boundary is not proven');
+  const basis=readRecordJson(interruptionFile(cwd,tx.owner_interruption.operation_id));
+  if (!uninvokedSingleInterruption(basis) || basis.targets[0].terminal_key!==terminalKey
+      || basis.targets[0].begin_key!==tx.owner_interruption.target_begin) throw new ControllerError('boundary-not-transferable','interruption is not a single uninvoked begin');
+  const result=lookupRecord(cwd,'result',terminalKey);
+  const events=readEvents(eventsFile(cwd,tx.milestone)).filter(row=>row.idempotency_key===terminalKey);
+  const event=events.length===1?{...events[0]}:null;if(event)delete event.sequence;
+  if (!result || sha(result)!==boundary.result_checksum || !event || sha(event)!==boundary.event_checksum
+      || sha(event)!==sha(tx.event)) throw new ControllerError('record-conflict','interruption evidence changed');
+  const claims=require('./forge-write-claim');
+  try { claims.validateHeldClaim(heldClaim); } catch { throw new ControllerError('boundary-not-transferable','held claim is invalid'); }
+  // The interruption manifest pinned the exact claim it settled; any rewrite
+  // (other paths, contract, generation or baselines) no longer matches.
+  if (!heldClaim.paths.length || heldClaim.unit!==tx.unit.key || tx.unit.type!=='execute-task' || !LOCAL_TASK_ID.test(tx.unit.id || '')
+      || typeof basis.claim_sha256!=='string' || basis.claim_sha256!==sha(heldClaim)) {
+    throw new ControllerError('boundary-not-transferable','held claim is not the exact claim of the interrupted task');
+  }
+  const codeRoots=require('./forge-code-roots');
+  try {
+    const contract=heldClaim.schema_version===2 ? codeRoots.validateContract(heldClaim.execution_contract,{owner:cwd,revalidate:true}) : null;
+    const primary=contract ? contract.code_roots.find(root=>root.id===contract.primary_root_id).path : heldClaim.code_dir;
+    if (typeof heldClaim.code_dir!=='string' || !primary
+        || codeRoots.key(fs.realpathSync.native(heldClaim.code_dir))!==codeRoots.key(fs.realpathSync.native(primary))) throw new Error('root');
+  } catch { throw new ControllerError('boundary-not-transferable','held claim roots are not current'); }
+  return { unit: tx.unit.key, milestone: tx.milestone, idempotency_key: terminalKey, committed_at: boundary.committed_at };
+}
 // Validate an immutable completed boundary even while its separately verified
 // delivery-only successor is open. This is not a current handoff/zero-lease
 // assertion and does not release or transfer any lease.
@@ -3848,7 +3885,7 @@ module.exports = {
   PROTOCOL_VERSION, BOUNDARY_KINDS, ACTIONS, PHASES, REASON_CODES, TIME_ADMISSION_CODES, ControllerError,
   selectNextUnit, discoverInventory, select, begin, beginSerial, transition, persistResult,
   complete, pause, fail: failUnit, expireSafe, resume, handoff,
-  withOwnerBoundary, verifyCommittedCompletionBoundary, validatePendingExecutionState, administrativelyReleasedBegin, pendingTransactions, incompleteUnits, pausePartial, pauseDecomposition, reconcilePartialSuccessors, inspectPausedAttempt, verifyCompletedAttempt, validatePausedEntry, projectLogicalHistory, logicalState, resolvePrefs,
+  withOwnerBoundary, verifyCommittedCompletionBoundary, verifyInterruptedClaimBoundary, validatePendingExecutionState, administrativelyReleasedBegin, pendingTransactions, incompleteUnits, pausePartial, pauseDecomposition, reconcilePartialSuccessors, inspectPausedAttempt, verifyCompletedAttempt, validatePausedEntry, projectLogicalHistory, logicalState, resolvePrefs,
   transactionDir, resultDir, boundaryDir, eventsFile, transactionFile,
   resultFile, boundaryFile, readEvents, readJson, writeAtomic,
   lookupRecord, recordCandidatePaths, preflightPaths,

@@ -822,7 +822,10 @@ function assertResumeQuiescence(cwd, record, nextHost, noLeases, partialOptions)
     try {
       const boundary=controller.readJson(controller.boundaryFile(cwd,record.write_claim.unit));
       if (!boundary || boundary.milestone!==record.id) throw Error('foreign');
-      controller.verifyCommittedCompletionBoundary(cwd,boundary.idempotency_key,record.write_claim);
+      if (boundary.kind==='expired-safe') {
+        if (controller.verifyInterruptedClaimBoundary(cwd,boundary.idempotency_key,record.write_claim).milestone!==record.id) throw Error('foreign');
+      }
+      else controller.verifyCommittedCompletionBoundary(cwd,boundary.idempotency_key,record.write_claim);
     } catch { throw resumeError('owner-resume-claim-held'); }
   }
   if (!noLeases()) throw resumeError('owner-resume-lease-present');
