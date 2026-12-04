@@ -370,6 +370,34 @@
         }
       }
     },
+    "svn_snapshot": {
+      "type": "object",
+      "description": "Orçamento do snapshot completo de uma raiz SVN, resolvido pelas preferências globais e locais da raiz de código. Todos os arquivos locais, inclusive ignorados, continuam com hash de conteúdo. O perfil escopado de review-fix e a recuperação da janela do owner usam seus próprios limites.",
+      "additionalProperties": false,
+      "properties": {
+        "timeout_ms": {
+          "type": "integer",
+          "default": 60000,
+          "minimum": 60000,
+          "maximum": 600000,
+          "description": "Prazo total em milissegundos. A comparação reaproveita o prazo registrado no snapshot. Cada comando SVN continua sujeito ao seu limite."
+        },
+        "max_file_bytes": {
+          "type": "integer",
+          "default": 536870912,
+          "minimum": 1,
+          "maximum": 68719476736,
+          "description": "Limite de bytes por arquivo medido. O valor padrão é 512 MiB."
+        },
+        "max_total_bytes": {
+          "type": "integer",
+          "default": 8589934592,
+          "minimum": 1,
+          "maximum": 68719476736,
+          "description": "Limite de bytes para a árvore medida. O valor padrão é 8 GiB. Uma medição que excede o limite é recusada antes do despacho."
+        }
+      }
+    },
     "multi_run": {
       "type": "object",
       "description": "Registro e saúde de runs simultâneas (.gsd/forge/runs/*.json) — staleness, refuse sem ID, refresh do dashboard e alias legado.",
