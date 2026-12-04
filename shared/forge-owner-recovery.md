@@ -55,15 +55,16 @@ the effective snapshot limits. An incomplete measurement has a null
 original request, receipt and working copy while investigating the measured
 stage and counts.
 
-For an explicit recovery operation, the live host may supply
+For an explicit Sidecar recovery operation, the live host may supply
 `svnSnapshotLimits` alongside `owner` and the original `request`, for both
 `inspectOwnerWindow` and `recoverOwnerWindow`. Supported keys are `maxEntries`,
-`maxDepth`, `maxFileBytes` and `maxTotalBytes`, with positive safe integers.
-Choose any adjustment from the observed checkout and the available resources.
-Omitted keys keep their existing defaults. The override is scoped to the
-sidecar owner-window operation. Every physical root still receives a complete
-snapshot, with the same limits bound to the observation and used at both
-rechecks. The original attempt and normal dispatch limits are preserved.
+`maxDepth`, `maxFileBytes`, `maxTotalBytes` and `timeoutMs`, with positive
+safe integers. The timeout applies to each whole-root SVN snapshot, defaults
+to 60 seconds, and may be set up to 3,600,000 ms. Individual SVN commands
+remain capped at 15 seconds or the remaining snapshot budget, whichever is
+shorter. Choose an explicit adjustment from the observed checkout and available
+resources. The same limits are bound to the observation and used at both
+rechecks. Every physical root still receives a complete snapshot.
 
 A continued conversation can recover an orphaned sidecar execution window
 through the same live adapter if the host observed the original coordinator
@@ -106,8 +107,8 @@ verifier independently authenticates the historical anchor.
 `inspectSidecarRetirement({owner, request, adapter, svnSnapshotLimits})`
 returns the scope digest for a complete measurement. A successful inspection
 leaves the window held. Pass that digest as `expected` to `retireSidecarWindow`
-with the same options and exact original request. The owner fence protects
-the renewed measurements and archive operation. A candidate in the receipt
+with the same options, including any `timeoutMs`, and exact original request.
+The owner fence protects the renewed measurements and archive operation. A candidate in the receipt
 or a retained result channel preserves the normal replay path and refuses
 administrative retirement.
 

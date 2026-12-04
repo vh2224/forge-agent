@@ -894,6 +894,30 @@ test('strict SVN bounds each command by remaining time and preserves timeout cau
   assert.strictEqual(timeout.diagnostic.stage, 'svnversion');
 }));
 
+test('strict SVN extends only the owner coordination deadline and keeps the command cap', () => strictSvnFixture(({ lab, write }) => {
+  write('a.txt', 'content');
+  let clock = 0;
+  const timeouts = [];
+  const runner = (binary, args, options) => {
+    timeouts.push(options.timeout);
+    clock += 10000;
+    return spawnSync(binary, args, { ...options, timeout: 10000 });
+  };
+  const opts = { vcs: 'svn', strict: true, strictNow: () => clock, runner };
+  const standard = vcs.captureDirty(lab.wc, opts);
+  assert.strictEqual(standard.error, 'svn-snapshot-timeout');
+  assert.strictEqual(standard.diagnostic.budget_ms, 60000);
+  const outOfScope = vcs.captureDirty(lab.wc, { ...opts, strictTimeoutMs: 120000 });
+  assert.strictEqual(outOfScope.error, 'svn-snapshot-policy-invalid');
+  clock = 0;
+  timeouts.length = 0;
+  const extended = vcs.captureDirty(lab.wc, { ...opts, captureMode: true, coordinationTimeoutMs: 120000 });
+  assert(extended.ok, extended.error);
+  assert(vcs.validateSvnStrictSnapshot(extended));
+  assert(clock > 60000);
+  assert(timeouts.every(timeout => timeout > 0 && timeout <= 15000));
+}));
+
 test('strict SVN streams content, closes descriptors on deadline and retains complete evidence', () => strictSvnFixture(({ lab, write }) => {
   write('a.txt', 'a'.repeat(2 * 1024 * 1024));
   const originalRead = fs.readSync, originalClose = fs.closeSync;

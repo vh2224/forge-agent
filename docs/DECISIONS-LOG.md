@@ -1232,3 +1232,11 @@ An operator continuation could be persisted as a successful result for a unit th
 Resolve the pause against the committed BEGIN, lease generation, result and published order. A dispatch continuation requires an explicit execution intent. The controller opens the same unit on a fresh lease and preserves its workflow step. For a newly resumed ordinary artifact unit, the Native or Sidecar publisher binds its attempt and successful publication to that BEGIN and lease. Completion verifies the bound publication and rereads the required owner artifacts. The execution and partial continuation paths continue to use their delivery and live inspection checks. Genuine questions retain the answer path.
 
 The isolated milestone fixtures cover refused text with unchanged event bytes, a new lease for the same step, stable replay, stale publication refusal, and CLI completion with evidence from the matching publisher. The local Native fixture uses the supervised invocation boundary. The Sidecar fixture uses canonical artifact publication and readback.
+
+## 2026-12-04 — Scope long SVN snapshots to an explicit Sidecar recovery (#579)
+
+A real working copy passed the explicit byte limit and exceeded the fixed 60-second whole-root deadline during content hashing. The refused snapshot had no complete digest.
+
+Accept a bounded `timeoutMs` in the Sidecar recovery snapshot limits and carry it through inspection and fenced remeasurement. The default whole-root and individual command budgets still apply when the corresponding deadline is not overridden. Require complete root coverage and the original writer and origin checks before either recovery or administrative retirement.
+
+The owner fixtures compare different time budgets and preserve original metadata when bound evidence changes. The VCS fixture exercises the distinction between the ordinary and extended deadlines with an injected clock and real SVN commands.

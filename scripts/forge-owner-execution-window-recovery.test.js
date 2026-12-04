@@ -203,10 +203,20 @@ async function runSvnSidecar(administrative=false) {
   fs.truncateSync(large,64);
   const constrained={...options,svnSnapshotLimits:{maxFileBytes:32}};
   assert.equal(api.inspect(constrained).reason_code,'svn-snapshot-limit');
-  const full={...options,svnSnapshotLimits:{maxFileBytes:128}};
+  const short={...options,svnSnapshotLimits:{maxFileBytes:128,timeoutMs:1}};
+  const timeout=api.inspect(short);
+  assert.equal(timeout.status,'held');
+  assert.equal(timeout.reason_code,'svn-snapshot-timeout');
+  assert.equal(timeout.snapshot_diagnostic.budget_ms,1);
+  assert.equal(timeout.observation_sha256,null);
+  const full={...options,svnSnapshotLimits:{maxFileBytes:128,timeoutMs:3600_000}};
   const expected=api.inspect(full).observation_sha256;assert.match(expected,/^[a-f0-9]{64}$/);
   assert.throws(()=>api.inspect({...options,svnSnapshotLimits:{unbounded:true}}),{code:'svn-snapshot-policy-invalid'});
-  await assert.rejects(api.recover({...options,adapter,expected}),{code:'owner-window-recovery-conflict'});
+  for(const timeoutMs of [0,3600_001,1.5]){
+   assert.throws(()=>api.inspect({...options,svnSnapshotLimits:{timeoutMs}}),{code:'svn-snapshot-policy-invalid'});
+  }
+  const differentBudget={...full,svnSnapshotLimits:{...full.svnSnapshotLimits,timeoutMs:120_000}};
+  await assert.rejects(api.recover({...differentBudget,adapter,expected}),{code:'owner-window-recovery-conflict'});
   assert.equal(observations,0);
   const wrongGeneration=api.createObservedHostAdapter({hostRuntime:'codex',observeWriters:challenge=>{
    const proof=observe(challenge);proof.previous_coordinator.lock_generation='foreign';return proof;
@@ -285,7 +295,7 @@ async function testAdministrativeSidecar(f,q,held,files,original,ownerBefore,dir
   reconcile(challenge){assert(fenced);changes?.();return{scope_sha256:challenge.scope_sha256,reconciled:true,reference:'fixture exact owner and SVN roots'};},
   authorize(challenge){return{source:'user-text',challenge_sha256:roots.digest(challenge),outcome:authorization?'retire-coordination':'deny',reference:'fixture authorization for the exact window'};},
  });
- const options={owner:f.owner,request:q,adapter};
+ const options={owner:f.owner,request:q,adapter,svnSnapshotLimits:{timeoutMs:120_000}};
  const inspect=()=>doctor.inspectSidecarRetirement(options);
  try{
   const withoutAnchor={...originalBinding};delete withoutAnchor.sidecar_boot_anchor;
@@ -303,6 +313,8 @@ async function testAdministrativeSidecar(f,q,held,files,original,ownerBefore,dir
   await assert.rejects(doctor.inspectSidecarRetirement({...options,adapter:{...adapter}}),{code:'sidecar-retirement-live-host-required'});
   const inspection=await inspect();assert.equal(inspection.historical_join,'not-observed');assert.match(inspection.scope_sha256,/^[a-f0-9]{64}$/);
   const apply=(expected=inspection.scope_sha256)=>doctor.retireSidecarWindow({...options,expected});
+  await assert.rejects(doctor.retireSidecarWindow({...options,svnSnapshotLimits:{timeoutMs:180_000},expected:inspection.scope_sha256}),
+   {code:'sidecar-retirement-observation-changed'});
   authorization=false;await assert.rejects(apply(),{code:'sidecar-retirement-decision-required'});authorization=true;
   invokeFence=false;await assert.rejects(apply(),/sidecar.*fenc/);invokeFence=true;
   writerMode='foreign-census';await assert.rejects(apply(),/sidecar.*writ/);
