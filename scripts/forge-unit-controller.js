@@ -218,6 +218,14 @@ function validateRecord(record, kind, key, options) {
       throw new ControllerError('record-conflict', 'checksum/identidade da transação inválido');
     }
     assertWorkflowBinding(record);
+    if (own(record, 'interruption_reentry') || own(record.event, 'interruption_reentry_sha256')) {
+      const pin = record.interruption_reentry;
+      if (record.action !== 'begin' || record.unit.type !== 'execute-task' || !/^[a-f0-9]{64}$/.test(pin?.terminal_sha256 || '')
+          || pin.actor?.host_runtime !== record.host_runtime || !/^[a-f0-9]{64}$/.test(pin.actor.session_sha256 || '')
+          || record.event.interruption_reentry_sha256 !== interruptionReentryChecksum(pin, record)) {
+        throw new ControllerError('record-conflict', 'interruption reentry marker differs from begin/event');
+      }
+    }
     // Issue 343 U0d: a stored plan_generation enrollment belongs to exactly the plan-slice
     // begin that carries it; its digest is recomposed from its own fields. The completion
     // evidence lives inside result, so the result checksum above already covers it.
@@ -937,6 +945,7 @@ function assertTimeOptionAdmission(cwd, milestone, unit, key, slice, options, li
   }
   return { status: state.status };
 }
+const REENTRY_INSPECTION = Symbol('reentry-inspection');
 function select(cwd, request, options) {
   const input = object(request, 'request');
   const prefsResult = resolvePrefs(cwd, options);
@@ -946,13 +955,24 @@ function select(cwd, request, options) {
   const id_kind = forgeIds.entityKind(milestone) || 'milestone';
   const current = forgeState.read(cwd, milestone);
   if (!current) throw new ControllerError('invalid-request', `STATE ausente para ${milestone}`);
-  let inventory = options && typeof options.inventoryReader === 'function' ? options.inventoryReader(cwd, milestone, current) : discoverInventory(cwd, milestone, current, options);
+  const interrupted = pendingInvokedReentry(cwd, milestone, options?.[REENTRY_INSPECTION]);
+  let inventory = !interrupted && options && typeof options.inventoryReader === 'function'
+    ? options.inventoryReader(cwd, milestone, current) : discoverInventory(cwd, milestone, current, options);
   inventory=require('./forge-completion-delivery-recovery').projectVerifiedRepairs(cwd,milestone,inventory,options?.deliveryRepairActor);
   inventory.deferred_slices = failureProjection(cwd, milestone).filter(item => !item.entry).map(item => item.slice).filter(Boolean);
   const selection = selectNextUnit({ state: current, inventory, prefs: prefsResult.prefs });
+  if (interrupted) {
+    try {
+      assertInvokedReentryQuestions(cwd, milestone, forgeRuns.get(cwd, milestone));
+      assertInvokedReentrySelection(selection, interrupted);
+    } catch (error) {
+      if (!['owner-interruption-reentry-selection-mismatch', 'pending-questions'].includes(error.code)) throw error;
+      return { ok: false, reason: error.code, done: false, milestone, id_kind };
+    }
+  }
   // Issue 343 U1: an opted-in caller (orchestrate next in auto mode) also receives the same
   // enumeration the execute-task was picked from; nothing here selects, admits or begins more.
-  const cohort = input.cohort === true && selection.ok && !selection.decomposition_verification && selection.unit.type === 'execute-task'
+  const cohort = !interrupted && input.cohort === true && selection.ok && !selection.decomposition_verification && selection.unit.type === 'execute-task'
     ? cohortOf(cwd, milestone, inventory, selection.slice, options) : null;
   return { ...selection, id_kind, ...(cohort ? { cohort } : {}),
     ...(inventory.delivery_repair_diagnostics?.length ? { delivery_repair_diagnostics: inventory.delivery_repair_diagnostics } : {}) };
@@ -1628,10 +1648,24 @@ function publishState(cwd, transaction) {
   } else forgeState.updateFields(cwd, transaction.milestone, transaction.after.state_patch);
 }
 
-function runTransaction(cwd, transaction, ownerToken, generation, options) {
+function runTransaction(cwd, transaction, ownerToken, generation, options, session) {
   const phases = new Set(PHASES);
   if (!phases.has(transaction.phase)) throw new ControllerError('invalid-request', `fase de transação desconhecida: ${transaction.phase}`);
   if (transaction.phase === 'committed') return { ok: true, reason: 'already-committed', transaction: publicTransaction(transaction, cwd) };
+  if (transaction.action === 'begin') {
+    const target = pendingInvokedReentry(cwd, transaction.milestone);
+    if (target || transaction.interruption_reentry) {
+      if (!target || transaction.event.interruption_reentry_sha256 !== interruptionReentryChecksum(target, transaction)) {
+        throw new ControllerError('owner-interruption-witness-invalid', 'the incomplete BEGIN lacks its exact reentry witness');
+      }
+      const actor = observeInvokedReentryActor(cwd, transaction.milestone, target, transaction.host_runtime, session);
+      const held = assertLease(cwd, transaction.unit.key, ownerToken, generation);
+      if (held.session !== actor.sessionId || held.host_runtime !== actor.hostRuntime) {
+        throw new ControllerError('owner-interruption-actor-mismatch', 'reentry lease belongs to another observed actor');
+      }
+      assertInvokedReentrySelection(select(cwd, { milestone: transaction.milestone }, options), target);
+    }
+  }
   const publication = transaction.result?.resumed_publication;
   if (publication) {
     const begin = lookupRecord(cwd, 'transaction', publication.begin_key);
@@ -1909,7 +1943,17 @@ function beginInside(cwd, request, options, extra = {}) {
   }
   // A legacy BEGIN is never retrofitted when replayed by a newer loop.
   if (existing) return runTransaction(cwd, existing, ownerToken,
-    input.generation || (serialBoundary || boundBatch ? existing.lease_generation : undefined), options);
+    input.generation || (serialBoundary || boundBatch ? existing.lease_generation : undefined), options, input.session);
+  const interrupted = pendingInvokedReentry(cwd, input.milestone);
+  let reentrySession;
+  if (interrupted) {
+    const run = forgeRuns.get(cwd, input.milestone);
+    assertInvokedReentryQuestions(cwd, input.milestone, run);
+    assertInvokedReentrySelection(select(cwd, { milestone: input.milestone }, options), interrupted);
+    assertInvokedReentrySelection({ ok: !boundBatch && input.resume_from === undefined && input.decomposition_from === undefined,
+      unit, slice: availabilitySlice }, interrupted);
+    reentrySession = observeInvokedReentryActor(cwd, input.milestone, interrupted, hostRuntime, input.session).sessionId;
+  }
   const otherPending = pendingTransactions(cwd);
   if (otherPending.length) throw new ControllerError('transaction-pending', 'recovery obrigatório antes de novo begin');
   const resumed = serialBoundary ? serialResumed : resumedPause(cwd, input, unit, options);
@@ -1934,7 +1978,7 @@ function beginInside(cwd, request, options, extra = {}) {
     ownerToken,
     requestId: key,
     hostRuntime,
-    session: input.session,
+    session: reentrySession ?? input.session,
     ttlMs: input.ttl_ms || input.ttlMs,
     graceMs: input.grace_ms || input.graceMs,
     now: options && options.now,
@@ -1944,6 +1988,10 @@ function beginInside(cwd, request, options, extra = {}) {
   try {
     fail(options, 'before-make-transaction');
     transaction = makeTransaction(cwd, input, 'begin', unit, key, ownerToken, acquired.generation, hostRuntime, nowOf(options));
+    if (interrupted) {
+      transaction.interruption_reentry = { terminal_sha256: interrupted.terminal_sha256, actor: clone(interrupted.actor) };
+      transaction.event.interruption_reentry_sha256 = interruptionReentryChecksum(transaction.interruption_reentry, transaction);
+    }
     if (originalWorkflow) {
       transaction.workflow_binding = workflowBinding(transaction, originalWorkflow);
       transaction.event.workflow_binding_sha256 = sha(transaction.workflow_binding);
@@ -1983,7 +2031,7 @@ function beginInside(cwd, request, options, extra = {}) {
     throw error;
   }
   fail(options, 'after-intent');
-  const output = runTransaction(cwd, transaction, ownerToken, acquired.generation, options);
+  const output = runTransaction(cwd, transaction, ownerToken, acquired.generation, options, input.session);
   output.owner_token = ownerToken;
   output.generation = acquired.generation;
   return output;
@@ -2152,7 +2200,7 @@ function resumeInside(cwd, request, options) {
     if (record.terminal_failure || record.linked_entry) throw new ControllerError('linked-operation-required', 'replay exige operação vinculada e adapters vivos');
     const ownerToken = input.owner_token === undefined ? input.ownerToken : input.owner_token;
     const generation = input.generation || record.lease_generation;
-    results.push(runTransaction(cwd, record, ownerToken, generation, options));
+    results.push(runTransaction(cwd, record, ownerToken, generation, options, input.session));
   }
   return { ok: true, reason: records.length ? 'transition-committed' : 'already-committed', recovered: results.length, results };
 }
@@ -2383,6 +2431,9 @@ function archiveOwnerInterruptionWitnesses(cwd, milestone) {
   if (history !== undefined && !Array.isArray(history)) throw new ControllerError('owner-interruption-witness-invalid', 'unknown owner history');
   const witnesses = (history || []).filter(row => row.kind === 'interrupted-owner-transfer');
   if (pendingOwnerInterruptions(cwd).some(basis => basis.milestone === milestone)) throw new ControllerError('owner-interruption-pending', 'cannot remove an unfinished interruption anchor');
+  if (pendingInvokedReentry(cwd, milestone)) {
+    throw new ControllerError('owner-interruption-reentry-pending', 'cannot remove the owner before the authorized reentry');
+  }
   // Validate all before writing the first archive. A failure leaves the run.
   const entries = witnesses.map(witness => {
     const basis = verifyOwnerInterruption(cwd, witness);
@@ -2397,13 +2448,22 @@ function archiveOwnerInterruptionWitnesses(cwd, milestone) {
 }
 
 // Issue 550: one target only, positively observed by the live host as never invoked.
-function uninvokedSingleInterruption(basis) {
+// Follow-up: one target only, invoked by the stopped owner with no receipt or saved
+// response, retired with an explicit live reentry authorization. Both close
+// expired-safe; neither accepts artifacts nor creates a worker receipt.
+function singleInterruption(basis) {
   return Array.isArray(basis?.targets) && basis.targets.length === 1 && Array.isArray(basis.safety)
-    && basis.safety.length === 1 && basis.safety[0]?.invocation_status === 'not-invoked';
+    && basis.safety.length === 1 && ['not-invoked', 'invoked-unverified'].includes(basis.safety[0]?.invocation_status);
+}
+function uninvokedSingleInterruption(basis) {
+  return singleInterruption(basis) && basis.safety[0].invocation_status === 'not-invoked';
+}
+function invokedSingleInterruption(basis) {
+  return singleInterruption(basis) && basis.safety[0].invocation_status === 'invoked-unverified';
 }
 function verifyOwnerInterruption(cwd, witness) {
   const basis = readRecordJson(interruptionFile(cwd, witness.operation_id));
-  const uninvoked = uninvokedSingleInterruption(basis);
+  const uninvoked = uninvokedSingleInterruption(basis), invoked = invokedSingleInterruption(basis), single = uninvoked || invoked;
   if (!basis || sha(basis) !== witness.manifest_sha256 || basis.run_before_sha256 !== witness.previous_record_sha256
     || basis.milestone !== witness.milestone || !Array.isArray(witness.terminals)
     || witness.terminals.length !== basis.targets.length) throw new ControllerError('owner-interruption-witness-invalid', 'interruption manifest differs');
@@ -2414,15 +2474,18 @@ function verifyOwnerInterruption(cwd, witness) {
     const event = terminal && readEvents(eventsFile(cwd, basis.milestone)).find(row => row.idempotency_key === target.terminal_key);
     const content = event && { ...event }; if (content) delete content.sequence;
     if (!begin || sha(begin) !== target.begin_checksum || !terminal || pin.key !== target.terminal_key
-      || pin.sha256 !== sha(terminal) || terminal.phase !== 'committed' || terminal.action !== (uninvoked ? 'expired-safe' : 'fail')
+      || pin.sha256 !== sha(terminal) || terminal.phase !== 'committed' || terminal.action !== (single ? 'expired-safe' : 'fail')
       || terminal.owner_interruption?.operation_id !== witness.operation_id || terminal.owner_interruption.target_begin !== target.begin_key
       || terminal.owner_interruption.manifest_sha256 !== sha(basis)
       || terminal.owner_interruption.role !== (i === 0 ? 'original' : 'successor')
-      || i === 0 && !uninvoked && sha(terminal.terminal_failure?.safety.pending_questions) !== sha(ownerInterruptionQuestions(basis))
-      || uninvoked && Object.hasOwn(terminal, 'terminal_failure')
+      || i === 0 && !single && sha(terminal.terminal_failure?.safety.pending_questions) !== sha(ownerInterruptionQuestions(basis))
+      || single && Object.hasOwn(terminal, 'terminal_failure')
+      || invoked && (terminal.result?.reason_code !== 'owner-stopped-unverified-begin'
+        || typeof basis.safety[0].reentry_authorization_reference !== 'string' || !basis.safety[0].reentry_authorization_reference.trim()
+        || terminal.result?.output?.reentry_authorization_reference !== basis.safety[0].reentry_authorization_reference)
       || terminal.owner_digest !== begin.owner_digest || terminal.lease_generation !== begin.lease_generation
       || terminal.unit.key !== begin.unit.key || terminal.milestone !== begin.milestone
-      || !terminal.boundary?.handoff_ready || terminal.result?.status !== (uninvoked ? 'cancelled' : 'failed')
+      || !terminal.boundary?.handoff_ready || terminal.result?.status !== (single ? 'cancelled' : 'failed')
       || terminal.result?.output?.artifacts_accepted !== false || !result || sha(result) !== sha(terminal.result)
       || !content || sha(content) !== sha(terminal.event)) throw new ControllerError('owner-interruption-witness-invalid', 'administrative terminal differs');
   }
@@ -2447,6 +2510,84 @@ function witnessedOwnerInterruption(cwd, transaction) {
   const witness = storedOwnerInterruptionWitness(cwd, basis);
   if (!witness) return false;
   return witness.terminals.some(pin => pin.key === transaction.idempotency_key && pin.sha256 === sha(transaction));
+}
+function interruptionReentryChecksum(target, begin) {
+  return sha({ terminal_sha256: target.terminal_sha256, actor: target.actor, begin_key: begin.idempotency_key,
+    unit: begin.unit.key, slice: begin.after.state.active_slice, milestone: begin.milestone,
+    generation: begin.lease_generation, owner_digest: begin.owner_digest, host_runtime: begin.host_runtime });
+}
+function pendingInvokedReentry(cwd, milestone, inspectingOperation) {
+  const history = forgeRuns.get(cwd, milestone)?.owner_resume_history;
+  const transfers = Array.isArray(history) ? history.filter(row => row?.kind === 'interrupted-owner-transfer'
+    && (!Array.isArray(row.terminals) || row.terminals.length === 1)) : [];
+  // The independently retained run history can still name a lost manifest or
+  // terminal. Verify that anchor even when the interruption directory is gone.
+  const witnesses = new Map();
+  for (const witness of transfers) {
+    const basis = verifyOwnerInterruption(cwd, witness);
+    if (invokedSingleInterruption(basis)) witnesses.set(basis.operation_id, basis);
+  }
+  if (!witnesses.size && !fs.existsSync(path.join(rootDir(cwd), 'owner-interruptions'))) return null;
+  const records = discoverRecords(cwd, 'transaction').filter(row => row.milestone === milestone && row.phase === 'committed');
+  const interruptions = records.filter(row => row.action === 'expired-safe' && row.owner_interruption
+    && row.result?.reason_code === 'owner-stopped-unverified-begin');
+  if (!interruptions.length) return null;
+  const events = readEvents(eventsFile(cwd, milestone));
+  const position = row => {
+    const matches = events.flatMap((event, index) => event.idempotency_key === row.idempotency_key ? [index] : []);
+    if (matches.length !== 1) return -1;
+    const { sequence, ...event } = events[matches[0]];
+    return Number.isSafeInteger(sequence) && sha(event) === sha(row.event) ? matches[0] : -1;
+  };
+  const pending = [];
+  for (const terminal of interruptions) {
+    const operation = terminal.owner_interruption.operation_id;
+    let basis = witnesses.get(operation);
+    if (!basis) {
+      // Only the same fenced, in-progress interruption may inspect the owner
+      // inventory after its terminal commits but before the transfer witness.
+      if (operation === inspectingOperation) continue;
+      basis = readRecordJson(interruptionFile(cwd, operation));
+      const witness = basis && storedOwnerInterruptionWitness(cwd, basis);
+      if (!witness || !invokedSingleInterruption(basis)) throw new ControllerError('owner-interruption-witness-invalid', 'missing ordinary reentry witness');
+    }
+    const prior = lookupRecord(cwd, 'transaction', terminal.owner_interruption.target_begin);
+    const slice = prior.after.state.active_slice, boundary = position(terminal);
+    if (boundary < 0) throw new ControllerError('owner-interruption-witness-invalid', 'reentry boundary event differs');
+    const target = { slice, unit: prior.unit.key, actor: basis.actor, terminal_sha256: sha(terminal) };
+    if (!records.some(row => row.action === 'begin' && !row.batch && !row.linked_entry && !row.resumed_pause && !row.decomposition_entry
+        && row.unit.key === prior.unit.key && row.after.state.active_slice === slice
+        && row.lease_generation !== prior.lease_generation && row.host_runtime === target.actor.host_runtime
+        && row.event.interruption_reentry_sha256 === interruptionReentryChecksum(target, row)
+        && position(row) > boundary)) pending.push(target);
+  }
+  if (pending.length > 1) throw new ControllerError('owner-interruption-reentry-selection-mismatch', 'ambiguous pending reentry');
+  return pending[0] || null;
+}
+function assertInvokedReentrySelection(selection, target) {
+  if (!selection.ok || selection.unit.key !== target.unit || selection.slice !== target.slice) {
+    throw new ControllerError('owner-interruption-reentry-selection-mismatch', 'reconcile the owner inventory before the exact ordinary reentry');
+  }
+}
+function observeInvokedReentryActor(cwd, milestone, target, hostRuntime, session) {
+  const run = forgeRuns.get(cwd, milestone);
+  const observed = run && forgeRuns.observeHostSession(hostRuntime, session ?? run.session_id);
+  if (!run?.active || !forgeRuns.knownResumeBinding(run) || !observed || observed.sessionId !== run.session_id
+      || session != null && session !== observed.sessionId || observed.hostRuntime !== run.host_runtime
+      || observed.source !== run.owner_session_source || observed.hostRuntime !== target.actor.host_runtime
+      || sha(observed.sessionId) !== target.actor.session_sha256) {
+    throw new ControllerError('owner-interruption-actor-mismatch', 'ordinary reentry requires the exact observed transfer recipient');
+  }
+  return observed;
+}
+function assertInvokedReentryQuestions(cwd, milestone, run, pending = run?.pending_questions || []) {
+  assertQuestionsResolved(pending);
+  const inventory = require('./forge-pending-questions').listPendingQuestions({ cwd, filter: { type: 'milestone', id: milestone } });
+  if (run?.pending_decisions?.length || inventory.census.invalid || inventory.census.excess
+      || ![null, 'no-questions', 'no-matching-questions'].includes(inventory.empty_reason)) {
+    throw new ControllerError('pending-questions', 'run decisions or durable questions remain unverified');
+  }
+  assertQuestionsResolved(inventory.questions);
 }
 // Historical route-chain records have no universal dispatch-authority schema.
 // Read the referenced real lines, then require a LIVE host adapter to attest
@@ -2572,13 +2713,17 @@ function inspectInterruptionTargets(cwd, handle, basis, options) {
       role: i === 0 ? 'original' : 'successor', operation_id: basis.operation_id });
     if (!context || context.begin_key !== target.begin_key || context.begin_checksum !== target.begin_checksum
       || typeof context.observation_reference !== 'string' || !context.observation_reference.trim()) throw new ControllerError('owner-interruption-evidence-missing', 'positive begin-bound host observation required');
-    // A lone original (no successor) is admitted only when the live host positively observed
-    // that its dispatch never started: there is no unverified worker output to retire.
     const single = basis.targets.length === 1;
-    const expected = i === 0 && !single ? 'invoked-unverified' : 'not-invoked';
-    if (context.invocation_status !== expected) throw new ControllerError('owner-interruption-invocation-unknown', single
-      ? 'single original begin requires a positively not-invoked dispatch'
+    // A lone original may be positively not-invoked (#550) or invoked by the
+    // stopped owner without receipt; the latter additionally needs the live
+    // reentry authorization below. Unknown remains refused.
+    const expected = single ? ['not-invoked', 'invoked-unverified'] : i === 0 ? ['invoked-unverified'] : ['not-invoked'];
+    if (!expected.includes(context.invocation_status)) throw new ControllerError('owner-interruption-invocation-unknown', single
+      ? 'single original begin requires a positively observed not-invoked or invoked-unverified dispatch'
       : 'original unverified / successor not-invoked required');
+    if (single && context.invocation_status === 'invoked-unverified' && begin.unit.type !== 'execute-task') {
+      throw new ControllerError('owner-interruption-reentry-scope-invalid', 'ordinary reentry is limited to an interrupted task');
+    }
     let superseded = null;
     if (context.receipt_path !== null || context.saved_response !== 'none-observed') {
       if (i !== 0 || single) throw new ControllerError('saved-response-replay-required', 'successors must remain positively uninvoked and receiptless');
@@ -2600,17 +2745,46 @@ function inspectInterruptionTargets(cwd, handle, basis, options) {
     proofs.push({ roots, pending_questions: pending, invocation_status: context.invocation_status,
       observation_reference: context.observation_reference, receipt_sha256: superseded?.evidence.receipt.sha256 || null,
       ...(superseded ? { superseded_attempt: superseded.evidence } : {}),
-      historical_reason: 'owner-stopped-unverified-lineage', provenance_gaps: [single ? 'dispatch-not-started' : 'receiptless-legacy-native'],
+      historical_reason: 'owner-stopped-unverified-lineage', provenance_gaps: [single && context.invocation_status === 'not-invoked' ? 'dispatch-not-started' : 'receiptless-legacy-native'],
       process_stopped: true, roots_reconciled: true });
+  }
+  const reentry = proofs.length === 1 && proofs[0].invocation_status === 'invoked-unverified';
+  const checkReentry = () => {
+    const target = basis.targets[0], begin = lookupRecord(cwd, 'transaction', target.begin_key);
+    assertInvokedReentryQuestions(cwd, basis.milestone, held.record, proofs[0].pending_questions);
+    const current = select(cwd, { milestone: basis.milestone }, { ...options, inventoryReader: undefined, [REENTRY_INSPECTION]: basis.operation_id });
+    assertInvokedReentrySelection(current, { unit: target.unit, slice: begin.after.state.active_slice });
+    return begin.after.state.active_slice;
+  };
+  const persistedReentry = invokedSingleInterruption(basis);
+  if (basis.safety && (reentry || persistedReentry) && (reentry !== persistedReentry
+      || basis.safety[0].observation_reference !== proofs[0].observation_reference)) {
+    throw new ControllerError('owner-interruption-evidence-changed', 'the live invocation observation changed');
   }
   const challenge = { operation_id: basis.operation_id, record_sha256: held.expectedRecordSha256,
     milestone: basis.milestone, actor: held.actor, targets: basis.targets.map(row => ({ begin_key: row.begin_key, begin_checksum: row.begin_checksum })),
     roots: proofs.map(row => row.roots),
+    // The invoked lone original is not replaced by a linked entry: the same unit
+    // returns to ordinary selection, so the operator authorizes that reentry here.
+    ...(reentry ? { reentry: { unit: basis.targets[0].unit, begin_key: basis.targets[0].begin_key, slice: checkReentry(),
+      observation_reference: proofs[0].observation_reference, mode: 'ordinary-begin-same-unit', artifacts_accepted: false } } : {}),
     ...(proofs.some(row => row.superseded_attempt) ? { superseded_attempts: proofs.map(row => row.superseded_attempt || null) } : {}) };
   const attestation = options.attestOwnerInterruption(clone(challenge));
   if (!attestation || attestation.challenge_sha256 !== sha(challenge) || attestation.previous_owner_stopped !== true
     || attestation.workspace_quiescent !== true || typeof attestation.reference !== 'string' || !attestation.reference.trim()) throw new ControllerError('owner-interruption-attestation-required', 'live host must attest stopped owner and reconciled workspace');
+  if (reentry) {
+    const stored = basis.safety?.[0]?.reentry_authorization_reference;
+    if (attestation.reentry_authorized !== true || typeof attestation.reentry_reference !== 'string' || !attestation.reentry_reference.trim()
+      || stored !== undefined && stored !== attestation.reentry_reference) throw new ControllerError('owner-interruption-reentry-authorization-required', 'invoked lone original needs a live explicit reentry authorization');
+    checkReentry();
+    proofs[0].reentry_authorization_reference = attestation.reentry_reference;
+  }
+  // A lone original also pins its observed invocation and reentry authorization:
+  // a replayed phase whose live observation drifts refuses instead of skipping the
+  // reentry reattestation. Multi-target lineages keep their historical identity.
   const safetyIdentity = rows => rows.map(row => ({ roots: row.roots, pending_questions: row.pending_questions,
+    ...(rows.length === 1 ? { invocation_status: row.invocation_status,
+      reentry_authorization_reference: row.reentry_authorization_reference ?? null } : {}),
     ...(row.superseded_attempt ? { receipt_sha256: row.receipt_sha256, superseded_attempt: row.superseded_attempt } : {}) }));
   if (basis.safety && sha(safetyIdentity(basis.safety)) !== sha(safetyIdentity(proofs))) {
     throw new ControllerError('owner-interruption-evidence-changed', 'interruption roots/questions/attempt evidence changed');
@@ -2710,10 +2884,16 @@ function settleInterruptedLineage(cwd, handle, options) {
         // Issue 550: a lone begin whose dispatch never started produced no worker
         // output. It is released as expired-safe (not a failure needing a linked
         // entry), so the unit returns to ordinary selection with a normal begin.
-        const uninvoked = uninvokedSingleInterruption(basis);
-        tx = uninvoked ? makeTransaction(cwd, { milestone: basis.milestone,
-          result: { status: 'cancelled', reason_code: 'owner-stopped-uninvoked-begin', output: {
-            administrative_interruption: true, worker_result: 'not-invoked', artifacts_accepted: false, provider_called: false } },
+        // A lone begin invoked by the stopped owner (receiptless, unverified) is
+        // released the same way only with the live reentry authorization recorded
+        // in the manifest; nothing it wrote is accepted as delivery.
+        const uninvoked = uninvokedSingleInterruption(basis), invoked = invokedSingleInterruption(basis);
+        tx = uninvoked || invoked ? makeTransaction(cwd, { milestone: basis.milestone,
+          result: uninvoked ? { status: 'cancelled', reason_code: 'owner-stopped-uninvoked-begin', output: {
+            administrative_interruption: true, worker_result: 'not-invoked', artifacts_accepted: false, provider_called: false } }
+            : { status: 'cancelled', reason_code: 'owner-stopped-unverified-begin', output: {
+            administrative_interruption: true, worker_result: 'unverified', artifacts_accepted: false, provider_called: 'unknown',
+            reentry_authorization_reference: basis.safety[0].reentry_authorization_reference } },
           state_patch: { active_slice: first.after.state.active_slice,
             active_task: begin.unit.type === 'execute-task' ? begin.unit.id : '\u2014', owner: null } },
         'expired-safe', begin.unit, target.terminal_key, 'administrative-interruption-not-an-old-owner-token',
@@ -2729,7 +2909,7 @@ function settleInterruptedLineage(cwd, handle, options) {
         tx.owner_digest = begin.owner_digest;
         tx.owner_interruption = { operation_id: operationId, target_begin: begin.idempotency_key,
           manifest_sha256: sha(basis), role: i === 0 ? 'original' : 'successor', actor: clone(basis.actor) };
-        if (i === 0 && !uninvoked) tx.terminal_failure = { kind: 'owner-interruption', begin_key: begin.idempotency_key,
+        if (i === 0 && !uninvoked && !invoked) tx.terminal_failure = { kind: 'owner-interruption', begin_key: begin.idempotency_key,
           begin_checksum: sha(begin), slice: begin.after.state.active_slice,
           safety: { ...basis.safety[i], pending_questions: ownerInterruptionQuestions(basis) } };
         saveTransaction(cwd, tx, nowOf(options), options); fail(options, 'owner-interruption-after-intent');
@@ -3682,6 +3862,7 @@ module.exports = {
 // Issue 440 (S02/T06): exported non-enumerable so the pinned public inventory
 // (Object.keys of this module) stays byte-identical until its owner re-pins it.
 Object.defineProperties(module.exports, {
+  hasPendingInvokedReentry: { value: (cwd, milestone) => pendingInvokedReentry(cwd, milestone) !== null, enumerable: false },
   ATTEMPT_SUCCESSOR_CODES: { value: ATTEMPT_SUCCESSOR_CODES, enumerable: false },
   admitAttemptSuccessor: { value: admitAttemptSuccessor, enumerable: false },
   dispatchPauseKey: { value: dispatchPauseKey, enumerable: false },
