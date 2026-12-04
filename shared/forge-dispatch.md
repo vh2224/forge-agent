@@ -3013,19 +3013,21 @@ Execute-task dispatches may run **in parallel** when the ready set has ≥2 task
 
 ### Contract — plan frontmatter
 
-Every net-new `T##-PLAN.md` carries two unconditional frontmatter fields:
+Every net-new executable `T##-PLAN.md` declares its predecessors, writes and expected outputs:
 
 ```yaml
 depends: [T01, T02]   # task IDs in the same slice that must complete before this one; [] if none
 writes:               # every file/glob this task will create, modify, or delete
   - "src/auth/jwt.ts"
   - "src/auth/__tests__/**"
+expected_output:
+  - "src/auth/jwt.ts"
 ```
 
 - `depends` is a flat array of task IDs. Empty array means no predecessors.
 - `writes` uses literal paths OR globs (`*`, `**`). Paths use forward slashes (Windows-safe).
-- Both fields are emitted explicitly on every new plan, by `forge-planner` and by the direct creators (`/forge-add-task`, `/forge-add-slice`, decompose); `writes: []` only when the task writes no product file.
-- New output is admitted by the owner gate before any success (`shared/forge-plan-gate.md § New task declarations`): both planner transports and the owner sidecar publisher, the native `complete(plan-slice)`, the first execute begin and sidecar pre-spawn, and the creators' `begin-mutation`/`finish-mutation` pair refuse missing, bare-empty, scalar, duplicate or malformed declarations, unknown/self references, cycles and protected product paths by name. A refused new plan never becomes `legacy`.
+- `forge-planner` and the direct creators (`/forge-add-task`, `/forge-add-slice`, decompose) emit all three fields. `writes` and `expected_output` must each contain at least one entry. Every output is covered by the declared writes. Run a verification that produces no file as a host check or as part of a task with real deliverables.
+- Fresh plan admission rejects missing, invalid or empty execution declarations before publishing success. The same owner gate covers planner transports, Native plan completion and direct plan creation (`shared/forge-plan-gate.md § New task declarations`). Current execution still verifies the admitted generation and the claim. Structural rechecks of a historical admission preserve its original evidence.
 - `T##-SUMMARY.md` existence = task done. `forge-parallelism.js` uses this as the done signal.
 
 ### Algorithm

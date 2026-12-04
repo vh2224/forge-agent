@@ -116,6 +116,7 @@ const LEGACY_ABSENCE = Object.freeze(['plan-declaration-depends-missing', 'plan-
 const CODES = Object.freeze([
   'plan-scope-invalid', 'plan-candidate-invalid', 'plan-task-id-invalid', 'plan-task-id-duplicate', 'plan-task-list-empty',
   'plan-task-list-mismatch', 'plan-must-haves-legacy', 'plan-must-haves-invalid', 'plan-dag-invalid',
+  'plan-execution-writes-required', 'plan-execution-expected-output-required', 'plan-execution-fields-invalid',
   'plan-addition-task-removed', 'plan-addition-order-changed', 'plan-addition-unaltered', 'plan-known-invalid',
   'plan-source-owner-unreadable', 'plan-source-owner-mismatch', 'plan-source-missing', 'plan-source-link',
   'plan-source-not-regular', 'plan-source-unreadable', 'plan-source-too-large', 'plan-source-unstable', 'plan-source-encoding',
@@ -289,6 +290,24 @@ function strictDeclarations(task) {
     return refuse(error.code, `${task.id}: ${error.detail}`, { task_id: task.id, errors: copy(error.errors || []) });
   }
 }
+// Fresh admission requires work and outputs the executor can read. The
+// historical task declarations and their semantic digest remain unchanged.
+function assertExecutionCriteria(task, declarations) {
+  if (!declarations.writes.length) {
+    refuse('plan-execution-writes-required', `${task.id}: writes must list at least one product path`,
+      { task_id: task.id, cause_code: 'execution-writes-required' });
+  }
+  let fields;
+  try { fields = must().parseExecutionFields(task.content); }
+  catch (error) {
+    refuse('plan-execution-fields-invalid', `${task.id}: execution declarations are invalid`,
+      { task_id: task.id, cause_code: error.message });
+  }
+  if (!fields.expected_output?.length) {
+    refuse('plan-execution-expected-output-required', `${task.id}: expected_output must list at least one produced path`,
+      { task_id: task.id, cause_code: fields.expected_output ? 'execution-plan-criteria-required' : 'execution-plan-expected_output-required' });
+  }
+}
 // A known, unaltered task of an addition: explicit declarations, or a genuine
 // historical plan whose depends/writes are only absent (legacy, never backfilled).
 // Anything malformed in the known set refuses the addition.
@@ -324,6 +343,16 @@ function declarationRow(id, entry) {
  * @returns {object} deep-frozen evidence; it authorizes nothing and is never saved here
  */
 function validateNewSlicePlan(candidate, scope) {
+  return validateSlicePlan(candidate, scope, true);
+}
+
+// Recompute historical evidence after independently establishing the existing
+// admission. This is not the producer of evidence for a newly admitted task.
+function validateSlicePlanStructure(candidate, scope) {
+  return validateSlicePlan(candidate, scope, false);
+}
+
+function validateSlicePlan(candidate, scope, requireExecutionCriteria) {
   const input = scopeOf(scope, ['owner', 'milestone', 'slice', 'known'], ['owner', 'milestone', 'slice']);
   const addition = input.known !== undefined;
   const returned = readPlanSet(candidate, input, 'candidate', false);
@@ -365,8 +394,11 @@ function validateNewSlicePlan(candidate, scope) {
   const declarations = new Map(), legacy = [];
   for (const id of listed) {
     const task = finalTasks.get(id);
-    if (returned.tasks.has(id)) declarations.set(id, strictDeclarations(task));
-    else {
+    if (returned.tasks.has(id)) {
+      const declaration = strictDeclarations(task);
+      if (requireExecutionCriteria) assertExecutionCriteria(task, declaration);
+      declarations.set(id, declaration);
+    } else {
       const read = knownDeclarations(task);
       declarations.set(id, read.declarations);
       if (read.legacy) legacy.push(id);
@@ -875,7 +907,7 @@ function verifyCompletedGeneration(cwd, scope) {
   }
   const current = collectOwnerSlicePlan(cwd, { milestone: input.milestone, slice: input.slice });
   let admission;
-  try { admission = validateNewSlicePlan(current, { owner, milestone: input.milestone, slice: input.slice }); }
+  try { admission = validateSlicePlanStructure(current, { owner, milestone: input.milestone, slice: input.slice }); }
   catch (error) {
     refuse('plan-generation-drift', `the current plan is no longer admissible (${error && error.code ? error.code : 'error'})`,
       { cause_code: error && error.code ? error.code : null });
@@ -1860,7 +1892,8 @@ function admitWritesAmendment(owner, intent, collected, scope, listed, knownIds)
     refuse('plan-mutation-delta-mismatch', `amend-writes keeps the membership [${knownIds.join(', ')}]; the slice lists [${listed.join(', ')}]`);
   }
   for (const id of intent.changed_task_ids) assertTaskNotCompleted(owner.real, collected, scope, id);
-  const evidence = validateNewSlicePlan(collected, scope);
+  const evidence = validateSlicePlanStructure(collected, scope);
+  const taskPlans = new Map(collected.task_plans.map(task => [task.id, task]));
   evidence.task_ids.forEach((id, index) => {
     const entry = evidence.declarations[index], at = intent.changed_task_ids.indexOf(id);
     if (at < 0) {
@@ -1872,6 +1905,7 @@ function admitWritesAmendment(owner, intent, collected, scope, listed, knownIds)
     const change = writesOnlyChange(intent.amended_declarations[at], entry);
     if (change === 'fixed') refuse('plan-mutation-known-changed', `${id}: amend-writes changes only writes (depends and roots stay as admitted)`, { task_id: id });
     if (change === 'unchanged') refuse('plan-mutation-delta-mismatch', `${id}: the amended writes are unchanged`, { task_id: id });
+    assertExecutionCriteria(taskPlans.get(id), entry);
   });
   return { ...mutationEvidence(evidence), kind: 'amendment', added_task_ids: [] };
 }
@@ -1990,7 +2024,7 @@ function admittedDecompositions(cwd, scope) {
 module.exports = {
   REQUIREMENT, REQUIREMENT_SHA256, MAX_PLAN_BYTES, TRANSACTION_FIELDS, CODES,
   isScopeSegment: safeId, // the one milestone/slice segment grammar an enrollment can carry
-  validateNewSlicePlan, collectOwnerSlicePlan, readOwnerTaskPlan, buildPlanGeneration, verifyPlanGeneration,
+  validateNewSlicePlan, validateSlicePlanStructure, collectOwnerSlicePlan, readOwnerTaskPlan, buildPlanGeneration, verifyPlanGeneration,
   planGenerationIntegrity, buildPlanValidation, verifyPlanValidation, semanticDigest, assertCurrentGeneration,
   classifySliceGeneration, assertSliceGeneration,
   MUTATION_OPERATIONS, beginOwnerPlanMutation, finishOwnerPlanMutation, inspectOwnerPlanMutations, readDecompositionAdmission, admittedDecompositions,

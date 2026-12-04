@@ -1004,10 +1004,12 @@ function verifyPlanValidationEvidence(evidence, marker) {
       || !Array.isArray(evidence.task_ids) || source.task_plans.length !== evidence.task_ids.length) invalid('source does not follow task_ids');
   return evidence;
 }
-// The shared strict admission of returned bytes under the trusted scope.
-function admitReturnedPlan(request, root, slicePlan, taskPlans, extra = {}) {
+// Fresh return uses admission rules. Only a caller replaying stored admission
+// evidence can select a structural recheck of its exact bytes.
+function admitReturnedPlan(request, root, slicePlan, taskPlans, { replay = false, ...extra } = {}) {
   try {
-    return planApi().validateNewSlicePlan({ slice_plan: { content: slicePlan },
+    const api = planApi(), validate = replay ? api.validateSlicePlanStructure : api.validateNewSlicePlan;
+    return validate({ slice_plan: { content: slicePlan },
       task_plans: taskPlans.map(plan => ({ id: plan.id, content: plan.content })) }, planScope(request, root));
   } catch (error) {
     if (error && typeof error === 'object') Object.assign(error, { diagnostic: { reason: 'validator-failed' }, stage: 'plan-admission' }, extra);
@@ -1078,7 +1080,7 @@ function nativePlanArtifactOrigin(request, root, options = {}) {
   } else planApi().assertSliceGeneration(root, planScope(request, root));
   return { begin, generation, checksum: controller.recordChecksum(begin) };
 }
-function admitNativeArtifactPlan(request, record, root) {
+function admitNativeArtifactPlan(request, record, root, options) {
   const artifacts = record.artifacts || record.result?.artifacts;
   const loc = locations(request), expected = loc.required[0];
   if (!Array.isArray(artifacts) || artifacts.length !== 1 || artifacts[0].path !== expected || typeof artifacts[0].content !== 'string') {
@@ -1089,7 +1091,7 @@ function admitNativeArtifactPlan(request, record, root) {
     if (source.status !== 'ok') planRefusal('plan-validation-source-mismatch', 'native plan task source is absent or unreadable');
     return { id, content: source.content };
   });
-  const admission = admitReturnedPlan(request, root, slice, tasks);
+  const admission = admitReturnedPlan(request, root, slice, tasks, options);
   for (const source of admission.source.task_plans) {
     const observed = planApi().readOwnerTaskPlan(root, { milestone: request.milestoneId, slice: request.sliceId, task: source.id });
     if (observed.status !== 'ok' || observed.sha256 !== source.sha256) planRefusal('plan-validation-source-mismatch', 'native task sources changed during admission');
@@ -1129,7 +1131,8 @@ function verifyNativeArtifactPlanPublication(request, record, root) {
   const origin = nativePlanArtifactOrigin(request, root, { replay: true });
   if (proof.begin_key !== origin.begin.idempotency_key || proof.begin_checksum !== origin.checksum
       || canonicalDigest(proof.generation) !== canonicalDigest(origin.generation)) invalid('native admission belongs to another real begin');
-  const checked = planApi().verifyPlanValidation(proof.validation, origin.generation), admission = admitNativeArtifactPlan(request, record, root);
+  const checked = planApi().verifyPlanValidation(proof.validation, origin.generation);
+  const admission = admitNativeArtifactPlan(request, record, root, { replay: true });
   const current = planApi().buildPlanValidation(origin.generation, admission, { validatedAt: checked.validated_at });
   if (canonicalDigest(current) !== canonicalDigest(checked)) planRefusal('plan-validation-source-mismatch', 'native plan source bytes changed since admission');
   return admission;
@@ -1186,9 +1189,9 @@ function assertPlanGenerationPublication(request, record, root) {
       planRefusal('plan-validation-source-mismatch', 'an artifact is not the admitted byte content');
     }
   }
-  // Independent re-admission of exactly those bytes: digests alone never authorize.
+  // Recompute the admitted structure of exactly those bytes. Digests alone never authorize.
   const admission = admitReturnedPlan(request, root, byPath.get(evidence.source.slice_plan.path).content,
-    evidence.source.task_plans.map(entry => ({ id: entry.id, content: byPath.get(entry.path).content })));
+    evidence.source.task_plans.map(entry => ({ id: entry.id, content: byPath.get(entry.path).content })), { replay: true });
   if (admission.semantic_sha256 !== evidence.semantic_sha256 || admission.graph_sha256 !== evidence.graph_sha256
       || canonicalDigest(admission.source) !== canonicalDigest(evidence.source)
       || canonicalDigest(admission.task_ids) !== canonicalDigest(evidence.task_ids)) {
@@ -4059,9 +4062,11 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
         const saved = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
         if (!Object.hasOwn(saved, 'plan_generation')) planRefusal('plan-generation-marker-missing', 'the started receipt carries no plan_generation', { provider_called: true });
         const marker = verifyPlanGenerationMarker(saved.plan_generation, r, saved, root);
-        const admission = admitReturnedPlan(r, root, result.slice_plan.content, result.task_plans, { provider_called: true });
+        const replay = Object.hasOwn(saved, 'plan_validation');
+        if (replay) verifyPlanValidationEvidence(saved.plan_validation, marker);
+        const admission = admitReturnedPlan(r, root, result.slice_plan.content, result.task_plans, { replay, provider_called: true });
         const evidence = buildPlanValidationEvidence(marker, admission);
-        if (Object.hasOwn(saved, 'plan_validation')) {
+        if (replay) {
           if (canonicalDigest(saved.plan_validation) !== canonicalDigest(evidence)) {
             planRefusal('plan-validation-invalid', 'the receipt already carries other plan_validation evidence', { provider_called: true });
           }

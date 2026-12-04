@@ -1114,10 +1114,79 @@ function generationRegressionFixture(label, foreignHistory = false) {
   if (foreignHistory) fs.writeFileSync(controller.eventsFile(root, M), JSON.stringify({ event: 'foreign-old-schema', schema_version: 0 }) + '\n');
   const request = extra => ({ milestone: M, unit, host_runtime: 'claude', session: 'session-neutral', ...extra });
   const begin = key => controller.begin(root, request({ owner_token: `owner-${key}`, idempotency_key: key }), { prefsReader });
-  const complete = (begun, key) => controller.complete(root, request({ owner_token: begun.owner_token, generation: begun.generation,
-    idempotency_key: key, result: { status: 'succeeded' } }), { prefsReader });
-  return { root, controller, begin, complete };
+  const complete = (begun, key, options) => controller.complete(root, request({ owner_token: begun.owner_token, generation: begun.generation,
+    idempotency_key: key, result: { status: 'succeeded' } }), { prefsReader, ...options });
+  return { root, controller, begin, complete, prefsReader };
 }
+
+test('issue581 fresh admission and the CLI refuse empty work or output before a controller completion intent', () => {
+  const f = generationRegressionFixture('issue581-admission');
+  const begun = f.begin('issue581-begin');
+  const valid = taskPlan('T01');
+  const cases = [
+    [valid.replace('writes:\n  - "src/t01.js"\n', 'writes: []\n'), 'plan-execution-writes-required', 'execution-writes-required'],
+    [valid.replace('expected_output:\n  - src/t01.js\n', 'expected_output: []\n'), 'plan-execution-expected-output-required', 'execution-plan-criteria-required'],
+    [valid.replace('expected_output:\n  - src/t01.js\n', 'expected_output:\n  []\n'), 'plan-execution-expected-output-required', 'execution-plan-criteria-required'],
+    [valid.replace('expected_output:\n  - src/t01.js\n', ''), 'plan-execution-expected-output-required', 'execution-plan-expected_output-required'],
+    [valid.replace('expected_output:', 'expected_output :'), 'plan-execution-expected-output-required', 'execution-plan-expected_output-required'],
+    [valid.replace('expected_output:\n  - src/t01.js\n', 'expected_output: src/t01.js\n'), 'plan-execution-fields-invalid', 'declaration-scalar'],
+  ];
+  const lease = require('./forge-unit-lease');
+  const key = 'issue581-complete';
+  for (const [content, code, cause] of cases) {
+    assert.notStrictEqual(content, valid);
+    const input = candidate(['T01'], { T01: content });
+    assert.strictEqual(refuses(() => pv.validateNewSlicePlan(input, scopeFor(f.root)), code, 'fresh candidate').cause_code, cause);
+    publish(f.root, input);
+    const cli = spawnSync(process.execPath, [MODULE, '--check', '--cwd', f.root, '--milestone', M, '--slice', S],
+      { encoding: 'utf8', cwd: TMP, timeout: 60000 });
+    assert.deepStrictEqual([cli.status, JSON.parse(cli.stdout).code], [1, code]);
+    assert.throws(() => f.complete(begun, key), error => {
+      assert.strictEqual(error.code, code);
+      assert.strictEqual(error.details.plan_generation.cause_code, cause);
+      return true;
+    });
+    assert.strictEqual(f.controller.lookupRecord(f.root, 'transaction', key), null);
+    assert.strictEqual(lease.observe(f.root, `plan-slice/${S}`).lease.generation, begun.generation);
+  }
+  publish(f.root, candidate(['T01'], { T01: valid }));
+  const completed = f.complete(begun, key);
+  assert.strictEqual(completed.transaction.phase, 'committed');
+  assert.strictEqual(pv.assertCurrentGeneration(f.root, { milestone: M, slice: S, validation_key: key }).status, 'current');
+});
+
+test('issue581 a pre-upgrade completion intent preserves its admitted evidence through restart and replay', () => {
+  const f = generationRegressionFixture('issue581-existing-admission');
+  const begun = f.begin('issue581-existing-begin');
+  const oldTask = taskPlan('T01', { writes: ['writes: []'] }).replace('expected_output:\n  - src/t01.js\n', 'expected_output: []\n');
+  const input = candidate(['T01'], { T01: oldTask });
+  publish(f.root, input);
+  const key = 'issue581-existing-complete', currentAdmission = pv.validateNewSlicePlan;
+  // Reproduce the pre-upgrade structural admission through the real controller writer.
+  try {
+    pv.validateNewSlicePlan = pv.validateSlicePlanStructure;
+    assert.throws(() => f.complete(begun, key, { failpoint: name => name === 'after-intent' }),
+      error => error.code === 'CONTROLLER_FAILPOINT');
+  } finally { pv.validateNewSlicePlan = currentAdmission; }
+  const intent = f.controller.lookupRecord(f.root, 'transaction', key);
+  assert.strictEqual(intent.phase, 'intent');
+  assert(intent.result.plan_validation);
+  refuses(() => pv.validateNewSlicePlan(input, scopeFor(f.root)), 'plan-execution-writes-required', 'the same bytes are refused as new');
+  const resume = spawnSync(process.execPath, ['-e', `
+    const [file, cwd, key, token, generation] = process.argv.slice(1);
+    require(file).resume(cwd, { idempotency_key: key, owner_token: token, generation }, { prefsReader: () => ({ ok: true, prefs: {} }) });
+  `, require.resolve('./forge-unit-controller'), f.root, key, begun.owner_token, begun.generation], { encoding: 'utf8', cwd: TMP, timeout: 60000 });
+  assert.strictEqual(resume.status, 0, resume.stderr || String(resume.error));
+  const resumed = f.controller.lookupRecord(f.root, 'transaction', key);
+  assert.strictEqual(resumed.phase, 'committed');
+  assert.deepStrictEqual(resumed.result.plan_validation, intent.result.plan_validation);
+  const result = withoutWrites(() => pv.assertCurrentGeneration(f.root, { milestone: M, slice: S, validation_key: key }));
+  assert.strictEqual(result.semantic_sha256, pv.semanticDigest(intent.result.plan_validation));
+  const file = f.controller.transactionFile(f.root, key), saved = fs.readFileSync(file);
+  assert.strictEqual(f.complete(begun, key).reason, 'already-committed');
+  assert(fs.readFileSync(file).equals(saved));
+  assert.strictEqual(fs.readFileSync(taskFile(f.root, 'T01'), 'utf8'), oldTask);
+});
 
 test('issue343 U0d current generation keys reject superseded completions in the API and CLI without changing committed replay', () => {
   const f = generationRegressionFixture('current-superseded');

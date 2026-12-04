@@ -1218,3 +1218,9 @@ A local reboot can end the original Sidecar coordinator without retaining its te
 For an explicitly enrolled Codex Windows Sidecar execution, seal the exact request, binding and coordinator identity before launch with the OS-protected boot key. Administrative retirement requires an authenticated later boot of the same machine and physical roots, an exact live decision, current writer quiescence and a complete remeasurement under the owner fence. Archive the original lock with its durable intent. Resolve pending readback only after fresh validation of the same evidence. A retired dispatch cannot write or publish, and the original `started` receipt, reservation, lease, claim and files stay intact. Ordinary controller admission remains responsible for any new attempt.
 
 The isolated SVN fixture uses the real origin signature and archive transitions with a controlled Windows observation and private key. It checks absence and tampering of the anchor, same boot and reused PID, current writer coverage, retained output, root and reservation drift, interrupted archive readback, and controller admission without dispatch. The reported historical window has no pre-boot anchor. Its reboot and retained timestamps leave the original coordinate binding unproved.
+
+## 2026-12-04 — Require execution declarations at new plan admission (#581)
+
+A verification-only plan with empty `writes` and `expected_output` could be admitted and would then refuse execution. Apply the executor's nonempty declaration requirements at fresh plan admission. Keep the structural and historical checks for existing generations and replays. Use host checks or the verification of a task with real deliverables for work that produces no file.
+
+The local baseline fixture admitted the plan and reproduced both executor refusals. Regression cases check fresh admission, valid declarations, historical structure and the direct plan creators.

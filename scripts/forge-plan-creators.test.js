@@ -938,6 +938,39 @@ test('amend-writes admits new writes of a paused task: check current, no drift, 
   refuses(() => pv.assertCurrentGeneration(dir, scope), 'plan-generation-drift', 'a later unadmitted edit');
 });
 
+test('issue581 amend-writes checks each changed task and preserves an unchanged historical task', () => {
+  const tasks = VALID(), original = tasks.T01;
+  tasks.T02 = tasks.T02.replace('expected_output:\n  - src/t02.js\n', 'expected_output: []\n');
+  // Seed an actual earlier admission under the former structural rules.
+  const currentAdmission = pv.validateNewSlicePlan;
+  let f;
+  try {
+    pv.validateNewSlicePlan = pv.validateSlicePlanStructure;
+    f = planned('issue581-amend', tasks);
+  } finally { pv.validateNewSlicePlan = currentAdmission; }
+  const { dir, validationKey } = f;
+  const intent = ok(begin(dir, 'amend-writes', ['T01']), 'amend historical slice').mutation;
+  const amended = withWrites(original, 'T01', ['src/supplement.js']);
+  for (const [content, code] of [
+    [original.replace('writes:\n  - "src/t01.js"\n', 'writes: []\n'), 'plan-execution-writes-required'],
+    [amended.replace('expected_output:\n  - src/t01.js\n', 'expected_output: []\n'), 'plan-execution-expected-output-required'],
+  ]) {
+    writeTask(dir, 'T01', content);
+    const before = tree(dir);
+    refused(finish(dir, intent.mutation_ref), code, 'amended task is not executable');
+    assert.deepStrictEqual(tree(dir), before, 'a refused finish preserves its open intent and plan bytes');
+  }
+  writeTask(dir, 'T01', amended);
+  const admission = ok(finish(dir, intent.mutation_ref), 'amend only the valid changed task').admission;
+  assert.strictEqual(admission.status, 'admitted');
+  assert.strictEqual(fs.readFileSync(taskFile(dir, 'T02'), 'utf8'), tasks.T02);
+  assert.strictEqual(pv.assertCurrentGeneration(dir, { milestone: M, slice: S, validation_key: validationKey }).status, 'current');
+  const before = tree(dir);
+  const replay = ok(finish(dir, intent.mutation_ref), 'replay the same admission').admission;
+  assert.deepStrictEqual([replay.status, replay.admission_sha256], ['replayed', admission.admission_sha256]);
+  assert.deepStrictEqual(tree(dir), before);
+});
+
 test('amend-writes refuses completed, unknown and unenrolled tasks, and admits only a writes change', () => {
   const f = planned('aw2', { T01: taskPlan('T01'), T02: taskPlan('T02') }), dir = f.dir, scope = { milestone: M, slice: S, validation_key: f.validationKey };
   refused(begin(dir, 'amend-writes', ['T09']), 'plan-mutation-task-unknown', 'an unlisted task');
