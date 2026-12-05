@@ -318,6 +318,28 @@ Como múltiplos /forge-auto//forge-task simultâneos isolam suas mudanças (M004
 - **Default:** `["node_modules/**","vendor/**",".forge-worktrees/**",".gsd/**","dist/**","build/**",".next/**"]`
 - **Descrição:** Globs a excluir do auto-detect. Default real do reader (forge-repos.js DEFAULT_EXCLUDE) — mais amplo que o exemplo do template.
 
+## svn_snapshot
+
+Orçamento do snapshot completo de uma raiz SVN, resolvido pelas preferências globais e locais da raiz de código. Todos os arquivos locais, inclusive ignorados, continuam com hash de conteúdo. O perfil escopado de review-fix e a recuperação da janela do owner usam seus próprios limites.
+
+### `svn_snapshot.timeout_ms`
+
+- **Tipo:** integer
+- **Default:** `60000`
+- **Descrição:** Prazo total em milissegundos. A comparação reaproveita o prazo registrado no snapshot. Cada comando SVN continua sujeito ao seu limite.
+
+### `svn_snapshot.max_file_bytes`
+
+- **Tipo:** integer
+- **Default:** `536870912`
+- **Descrição:** Limite de bytes por arquivo medido. O valor padrão é 512 MiB.
+
+### `svn_snapshot.max_total_bytes`
+
+- **Tipo:** integer
+- **Default:** `8589934592`
+- **Descrição:** Limite de bytes para a árvore medida. O valor padrão é 8 GiB. Uma medição que excede o limite é recusada antes do despacho.
+
 ## multi_run
 
 Registro e saúde de runs simultâneas (.gsd/forge/runs/*.json) — staleness, refuse sem ID, refresh do dashboard e alias legado.

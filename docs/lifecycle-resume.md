@@ -456,3 +456,23 @@ As APIs existentes `forge-runs.settleInterruptedOwner`, `forge-unit-controller.p
 O observador precisa devolver a identidade esperada do attempt que o host realmente observou independentemente (resultFile, owner/cwd/roots, unidade, workflow e dispatch); não pode inferi-la somente do receipt/arquivo retido. O contexto de supersession ainda precisa provar sua cadeia e o último nativo receiptless, processos parados e roots reconciliadas. Callback ausente não preenche request legado perdido; JSON approved/observer ou prova importada não é capacidade. O caminho com request externo exato permanece anterior e não consulta esse observador. Contexto receiptless positivamente não invocado também permanece anterior. Broker/linked membership não são recriados, e a integração administrativa não autoriza replay/publicação sem as capacidades vivas originais.
 
 Uso no embedding host: mantenha os callbacks/atestações reais existentes de `settleInterruptedOwner` e acrescente `observeOriginalAttempt` com a observação independente desse host; `inspectInterruption` fornece o receipt real junto das observações já exigidas. Não é necessário chamar `createArchivedRequestInspector` nem transportar sua chave WeakMap entre callbacks. O helper é uma API de host com função executável, não uma flag JSON/CLI que observa ferramentas por conta própria.
+
+### Resposta retida com alterações dos hooks do Claude (#591)
+
+Quando `execution-protected-metadata` deixa uma resposta retida, percorra os
+controles de reconciliação do owner e das raízes antes de reparar a verificação.
+Os sinais PostCompact podem integrar um delta aprovado quando as duas cópias
+têm os mesmos bytes do formato do hook, a sessão atual é observada pelo Claude
+e o run e o worker correspondem. O reparo revalida os sinais durante a operação.
+Esses sinais indicam compactação e podem ter sido atualizados depois da tentativa.
+
+Para um lock criado depois da baseline, confirme o alvo e a geração e reconcilie
+os escritores. O detentor pode usar a liberação canônica do `forge-filelock` com
+o token e a geração da própria aquisição. Confira se o registro v2 e seu mutex
+voltaram à ausência registrada na baseline e se os locks anteriores foram
+preservados. Sem essa custódia, conserve o lock e os registros para análise.
+O vencimento e a observação isolada de um PID não conferem essa custódia.
+
+Recalcule o delta depois da liberação e obtenha aprovação para o novo conjunto.
+Os controles de verificação então podem consumir a resposta retida vinculada à
+tentativa. O recibo e a resposta originais permanecem no histórico.

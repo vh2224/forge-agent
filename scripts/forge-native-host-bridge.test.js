@@ -607,7 +607,7 @@ async function assertManifestSpoolBounds(actualOwnerMetadata=null){
  copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
  const context={},request={resultFile:null,route:{fixture:true}},realRequire=copy.require.bind(copy);
  copy.require=name=>name==='./forge-native-host-request'?{assertOwnerContext(value){assert.equal(value,context);return{};},assertExecutionRequest(){return request;}}:name==='./forge-unit-sidecar'?{artifactFingerprint(){return'fixture';}}:name==='./forge-attempt-recovery'?{canonicalRequest:r=>r,requestIdentity:()=>({fixture:true})}:realRequire(name);
- copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__spoolData={writeImmutable,reserve,reconcile,read,parse,persistReceipt,spoolBound};\n',filename);
+ copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__spoolData={writeImmutable,reserve,reconcile,read,parse,persistReceipt,spoolBound,safeError};\n',filename);
  const d=copy.exports.__spoolData,limit=copy.exports.LIMIT,root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-manifest-bound-'))),st=fs.statSync(root),row={context,enrollment:{live:false},directory:root,identity:{dev:st.dev,ino:st.ino},reservations:new Set(),dispatch:'fixture'};
  const target=path.join(root,'native-result.manifest.json'),clear=()=>{for(const name of fs.readdirSync(root))fs.unlinkSync(path.join(root,name));};request.resultFile=path.join(root,'native-result');
  try{
@@ -624,6 +624,28 @@ async function assertManifestSpoolBounds(actualOwnerMetadata=null){
   for(const role of ['context','sealed','native-evidence','native-review','native-verification','unknown'])assert.throws(()=>d.reserve(row,role,limit.input+1,target),e=>e.code==='native-host-spool-bound');
   for(const role of ['candidate','return'])assert.throws(()=>d.reserve(row,role,limit.body+1,target),e=>e.code==='native-host-spool-bound');assert.throws(()=>d.reserve(row,'checkpoint',limit.terminal+1,target),e=>e.code==='native-host-spool-bound');
   for(const size of [-1,NaN,Infinity,1.5])assert.throws(()=>d.reserve(row,'native-manifest',size,target),e=>e.code==='native-host-spool-bound');assert.throws(()=>d.reserve(row,'native-manifest',0,target,Array(5).fill(path.join(root,'stage'))),e=>e.code==='native-host-spool-bound');
+  // A refused write names its role and sizes (closed data), so the operator sees which spool file overflowed.
+  {let refused;try{d.reserve(row,'native-manifest',limit.manifest+1,target);}catch(e){refused=e;}
+   assert.deepEqual(refused.spool_diagnostic,{role:'native-manifest',bytes:limit.manifest+1,bound:limit.manifest});
+   assert.deepEqual(d.safeError(refused).spool_diagnostic,{role:'native-manifest',bytes:limit.manifest+1,bound:limit.manifest});
+   assert.equal(d.safeError(Object.assign(new Error('x'),{code:'x',spool_diagnostic:{role:'C:\secret',bytes:1,bound:2}})).spool_diagnostic,undefined);}
+  // Strict SVN census sibling: dedicated role and name, its own bound, outside the worker/evidence aggregate.
+  {const big=Buffer.alloc(limit.aggregate+1024*1024,0x20),sha256=hash(big);
+   const census=path.join(root,'native-result.svn-state.'+sha256+'.json');
+   assert.equal(limit.snapshot,256*1024*1024);assert.equal(d.spoolBound('native-snapshot'),limit.snapshot);
+   assert.throws(()=>d.reserve(row,'native-snapshot',1,target),e=>e.code==='native-host-spool-target','census role requires the census name');
+   assert.throws(()=>d.reserve(row,'native-manifest',1,census),e=>e.code==='native-host-spool-target','census name is reserved to the census role');
+   assert.throws(()=>d.reserve(row,'native-snapshot',1,census,[path.join(root,'stage')]),e=>e.code==='native-host-spool-target');
+   assert.throws(()=>d.reserve(row,'native-snapshot',limit.snapshot+1,census),e=>e.code==='native-host-spool-bound'&&e.spool_diagnostic.role==='native-snapshot');
+   d.writeImmutable(row,'native-snapshot',census,big);assert.equal(row.reservations.size,0);
+   assert.deepEqual(d.writeImmutable(row,'native-snapshot',census,big).sha256,sha256,'an identical census is idempotent');
+   assert.deepEqual(copy.exports.measureNativeSvnCensusSpool(census,limit.snapshotAggregate),
+     {file:census,kind:'file',sha256,bytes:big.length});
+   assert.throws(()=>d.writeImmutable(row,'native-manifest',census,big),e=>e.code==='native-host-spool-target');
+   assert.doesNotThrow(()=>d.writeImmutable(row,'native-manifest',target,manifest),'the census does not consume the ordinary spool aggregate');
+   {const fd=fs.openSync(path.join(root,'native-result.svn-state.'+'b'.repeat(64)+'.json'),'w');try{fs.ftruncateSync(fd,limit.snapshotAggregate-big.length-10);}finally{fs.closeSync(fd);}}
+   assert.throws(()=>d.reserve(row,'native-snapshot',1024,path.join(root,'native-result.svn-state.'+'c'.repeat(64)+'.json')),e=>e.code==='native-host-spool-aggregate');
+   clear();}
   const reservation=d.reserve(row,'native-manifest',manifest.length,target);fs.writeFileSync(target,manifest);assert.equal(d.reconcile(row,reservation),true,'failed-write reconciliation uses the manifest role bound');assert.equal(row.reservations.size,0);clear();
   fs.writeFileSync(path.join(root,'occupied'),Buffer.alloc(9*1024*1024));assert.throws(()=>d.reserve(row,'native-manifest',limit.manifest,target),e=>e.code==='native-host-spool-aggregate');clear();
   fs.writeFileSync(target,'{');assert.throws(()=>d.parse(d.read(target,limit.manifest),limit.manifest),e=>e.code==='native-host-json-invalid');clear();
@@ -816,7 +838,7 @@ function assertEmptyChannelProtectionContract(){
   }else console.log('SKIP actual Windows ACL probe on non-Windows; strict ordering DATA still checked');
  }finally{assert.equal(fs.readFileSync(path.join(root,'OWNED'),'utf8'),marker);assert.equal(path.dirname(root),fs.realpathSync.native(os.tmpdir()));assert(!fs.lstatSync(root).isSymbolicLink());fs.rmSync(root,{recursive:true,force:true});}
 }
-async function assertNativeOSFailureOwnerFixture(f,observationFile,{unsealed=false}={}){
+async function assertNativeOSFailureOwnerFixture(f,observationFile){
  const Module=require('node:module'),filename=require.resolve('./forge-native-host-bridge'),source=fs.readFileSync(filename,'utf8'),cached=require.cache[filename],copy=new Module(filename+'#canonical-failed-owner',module);copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
  copy._compile(source.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__failedOwner={enrollHost,originalOwnerChannel,row:c=>channels.get(c),executeOwner,safeError};\n',filename);require.cache[filename]=copy;
  const requestApi=require('./forge-native-host-request'),profile=require('./forge-native-host-profile'),windows=require('./forge-owner-transport-window'),lease=require('./forge-unit-lease'),originalBind=profile.bindSealedInvocation,originalJoined=profile.assertJoined;
@@ -825,29 +847,14 @@ async function assertNativeOSFailureOwnerFixture(f,observationFile,{unsealed=fal
   const context=requestApi.buildOwnerContext(f.input),host=copy.exports.__failedOwner.enrollHost(context,observationFile),channel=copy.exports.__failedOwner.originalOwnerChannel(context,host,'synthetic-owner-input'),row=copy.exports.__failedOwner.row(channel);
   row.profile=profile.enrollForegroundProfile(context,host);row.requestHandle=requestApi.buildExecutionRequest(context,channel);
   const leaseBefore=lease.readLease(lease.leaseFile(f.owner,'execute-task/T01')).record;assert(lease.validRecord(leaseBefore,'execute-task/T01'));
-  profile.bindSealedInvocation=(...args)=>{if(!unsealed)originalBind(...args);callbackCalls++;throw Object.assign(Error('SECRET_SYNTHETIC_OS_MESSAGE'),{code:'native-host-os-observation-refused',os_diagnostic:{...diagnostic,packet:'SECRET_PACKET',path:'SECRET_PATH'}});};
+  profile.bindSealedInvocation=(...args)=>{originalBind(...args);callbackCalls++;throw Object.assign(Error('SECRET_SYNTHETIC_OS_MESSAGE'),{code:'native-host-os-observation-refused',os_diagnostic:{...diagnostic,packet:'SECRET_PACKET',path:'SECRET_PATH'}});};
   profile.assertJoined=(...args)=>{joinedCalls++;return originalJoined(...args);};
   await assert.rejects(()=>copy.exports.__failedOwner.executeOwner(row),error=>{
    assert.equal(error.code,'native-host-os-observation-refused');assert.equal(error.stage,'native-lifecycle');assert.deepEqual(error.os_diagnostic,diagnostic);
-   if(unsealed){
-    // Never sealed: the profile fence proves no native writer, so the same process releases its window.
-    assert.match(error.owner_window.status,/^closed/);assert.equal(error.owner_window.possible_native_writers,0);assert.equal(error.owner_window.provider_called,false);
-    assert.equal(error.provider_called,false);assert.equal(copy.exports.__failedOwner.safeError(error).provider_called,false);
-   }else{assert.equal(error.owner_window.status,'held');assert.equal(error.owner_window.possible_native_writers,'unknown');}
-   assert.equal(error.owner_window.reason_code,'native-host-os-observation-refused');
+   assert.equal(error.owner_window.status,'held');assert.equal(error.owner_window.possible_native_writers,'unknown');assert.equal(error.owner_window.reason_code,'native-host-os-observation-refused');
    assert(!JSON.stringify(copy.exports.__failedOwner.safeError(error)).includes('SECRET_'));return true;
   });
-  assert.equal(callbackCalls,1);assert.equal(joinedCalls,0,'failed action never enters assertJoined settlement');
-  if(unsealed){
-   assert.equal(windows.observed(f.owner),null,'unsealed failure releases the window, so later host hooks pass through');
-   assert.throws(()=>profile.fenceUnsealed(row.profile),e=>e.code==='native-host-unsealed-fence-refused');
-   assert.throws(()=>originalBind(row.profile,row.requestHandle,null,{}),e=>e.code==='native-host-sealed-after-unsealed-fence','the fence forbids any later seal');
-   const leaseAfter=lease.readLease(lease.leaseFile(f.owner,'execute-task/T01')).record;assert(lease.validRecord(leaseAfter,'execute-task/T01'));assert.equal(leaseAfter.generation,leaseBefore.generation);
-   assert.equal(row.ready,null);assert.equal(row.joined,null);
-   console.log(JSON.stringify({fixture_unsealed_failure:true,canonical_window_released:true,provider_called:false,lease_generation_preserved:true,Agent_calls:0,scope:'isolated fixture, not Original/I6'}));
-   return;
-  }
-  assert(windows.observed(f.owner),'canonical private owner window remains held');
+  assert.equal(callbackCalls,1);assert.equal(joinedCalls,0,'failed action never enters assertJoined settlement');assert(windows.observed(f.owner),'canonical private owner window remains held');
   const leaseAfter=lease.readLease(lease.leaseFile(f.owner,'execute-task/T01')).record;assert(lease.validRecord(leaseAfter,'execute-task/T01'));assert.equal(leaseAfter.generation,leaseBefore.generation);
   assert.equal(profile.describeProfile(row.profile).joined,false);assert.equal(profile.describeProfile(row.profile).known_workers,0);assert.equal(row.ready,null);assert.equal(row.joined,null);
   const files=fs.readdirSync(row.directory).filter(name=>/^native-result\.invocation\.[a-f0-9]{64}\.json$/.test(name));assert.equal(files.length,1);const persisted=JSON.parse(fs.readFileSync(path.join(row.directory,files[0])));
@@ -862,11 +869,6 @@ async function assertChannelACLAndPrimaryFailure(){
  assert.equal(child.status,0,'isolated canonical owner failure fixture must join naturally');assert.equal(child.signal,null);assert.equal(child.stderr,'');
  const lines=child.stdout.split(/\r?\n/).filter(line=>line.startsWith('{"fixture_os_failure":')),proof=lines.map(line=>JSON.parse(line));assert.equal(proof.length,1);assert.equal(proof[0].canonical_window_held,true);assert.equal(proof[0].profile_joined,false);assert.equal(proof[0].Agent_calls,0);
  console.log('PASS canonical failed owner child JOIN0: primary OS detail retained, private window/lease held, stopped unknown, no fabricated joined writer');
- const unsealed=cp.spawnSync(process.execPath,[__filename,'--owner-unsealed-failure-fixture'],{encoding:'utf8',windowsHide:true,maxBuffer:4*1024*1024});
- assert.equal(unsealed.status,0,'isolated unsealed owner failure fixture must join naturally: '+unsealed.stderr);assert.equal(unsealed.signal,null);
- const released=unsealed.stdout.split(/\r?\n/).filter(line=>line.startsWith('{"fixture_unsealed_failure":')).map(line=>JSON.parse(line));assert.equal(released.length,1);
- assert.equal(released[0].canonical_window_released,true);assert.equal(released[0].provider_called,false);assert.equal(released[0].Agent_calls,0);
- console.log('PASS unsealed failed owner: profile fence, window released, provider_called false, later seal refused, lease generation kept');
 }
 
 function assertPendingPreparedOrderingData(){
@@ -992,6 +994,97 @@ const originalLoad=Module._load;Module._load=function(request,parent,isMain){if(
  }finally{for(const k of Object.keys(process.env))if(!(k in saved))delete process.env[k];Object.assign(process.env,saved);assert.equal(fs.realpathSync.native(lab),lab);assert.equal(path.dirname(lab),base);assert.equal(fs.readFileSync(path.join(lab,'OWNED'),'utf8'),marker);if(fixtureComplete)fs.rmSync(lab,{recursive:true,force:true});else console.error(JSON.stringify({kind:'locator-fixture-retained',directory:lab,owned_marker_verified:true}));}
 }
 
+function fixtureManifestBound(bridgeFile,input,observationFile,limit){
+ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module');
+ assert.deepEqual(process.argv.slice(1),[bridgeFile,'owner','--input',input,'--host-observation',observationFile]);
+ const fixture=path.dirname(input);
+ assert.equal(path.dirname(observationFile),fixture);
+ const marker=JSON.parse(fs.readFileSync(path.join(fixture,'FIXTURE-ORIGIN.json'),'utf8'));
+ assert.equal(marker.kind,'forge-native463-isolated-fixture');assert.equal(marker.root,fixture);
+ const original=Module._extensions['.js'];
+ Module._extensions['.js']=function(module,filename){
+  if(filename!==bridgeFile)return original(module,filename);
+  Module._extensions['.js']=original;
+  const source=fs.readFileSync(filename,'utf8'),selector="function spoolBound(role) { if(role==='native-snapshot')return LIMIT.snapshot;";
+  assert.equal(source.split(selector).length,2);
+  module._compile(source.replace(selector,`${selector} if(role==='native-manifest')return ${limit};`),filename);
+ };
+}
+
+async function assertOversizeManifestOwnerExit(f,input,observationFile,preload){
+ const execution=require('./forge-task-execution'),lease=require('./forge-unit-lease'),windows=require('./forge-owner-transport-window');
+ const controller=require('./forge-unit-controller'),runs=require('./forge-runs');
+ const leaseFile=lease.leaseFile(f.owner,'execute-task/T01'),before=lease.readLease(leaseFile).record;
+ const beginSHA=controller.recordChecksum(controller.lookupRecord(f.owner,'transaction',f.key));
+ const claimSHA=digest(runs.get(f.owner,f.milestone).write_claim);
+ const roots=[f.owner,...f.contract.code_roots.map(row=>row.path)];
+ for(const root of roots){
+  const directory=path.join(root,'.gsd','fixture-census','a'.repeat(35),'b'.repeat(35),'c'.repeat(35));
+  fs.mkdirSync(directory,{recursive:true});
+  for(let index=0;index<80;index++)fs.writeFileSync(path.join(directory,'fixture-'+String(index).padStart(5,'0')+'.txt'),'fixture\n',{flag:'wx'});
+ }
+ const protectedSnapshots=roots.map(root=>execution.protectedSnapshot(root));
+ const bytes=protectedSnapshots.map(snapshot=>Buffer.byteLength(JSON.stringify(snapshot)));
+ const limit=32768;
+ assert(bytes.reduce((total,next)=>total+next,0)>limit&&bytes.every(size=>size<limit));
+ const bridgeFile=require.resolve('./forge-native-host-bridge');
+ const manifestPreload=path.join(path.dirname(input),'manifest-bound-preload.cjs');
+ put(manifestPreload,`(${fixtureManifestBound.toString()})(${[bridgeFile,input,observationFile,limit].map(value=>JSON.stringify(value)).join(',')});\n`);
+ const env={...process.env};
+ for(const key of Object.keys(env))if(['NODE_OPTIONS','NODE_PATH'].includes(key.toUpperCase()))delete env[key];
+ console.log(JSON.stringify({fixture:'owner-manifest-limit',phase:'fork',roots:bytes.length,protected_bytes:bytes,manifest_limit:limit}));
+ const stderrFile=path.join(path.dirname(input),'manifest-owner-stderr');
+ const stderr=fs.openSync(stderrFile,'wx',0o600);
+ let proc;
+ try{
+  proc=cp.fork(bridgeFile,['owner','--input',input,'--host-observation',observationFile],
+   {execArgv:['--require',preload,'--require',manifestPreload],env,stdio:['ignore','ignore',stderr,'ipc'],windowsHide:true});
+ }finally{fs.closeSync(stderr);}
+ let refusal=null,prepared=false;
+ proc.on('message',message=>{
+  if(message?.kind==='prepared'){prepared=true;proc.kill();}
+  if(message?.kind==='refused'){
+   refusal=message;
+   console.log(JSON.stringify({fixture:'owner-manifest-limit',phase:'refused',code:refusal.error?.code,status:refusal.error?.owner_window?.status??'unverified'}));
+   if(refusal.error?.owner_window?.status!=='closed')proc.kill();
+   else if(proc.connected)proc.disconnect();
+  }
+ });
+ let deadline;
+ const result=await new Promise((resolve,reject)=>{
+  proc.once('error',reject);
+  proc.once('exit',(code,signal)=>resolve({code,signal}));
+  deadline=setTimeout(()=>{proc.kill();reject(Object.assign(new Error('fixture owner exit deadline'),{code:'fixture-owner-exit-deadline'}));},240000);
+ }).finally(()=>clearTimeout(deadline));
+ const code=refusal?.error?.code||'no-refusal';
+ assert.deepEqual(result,{code:0,signal:null},code);
+ assert.equal(fs.statSync(stderrFile).size,0);assert.equal(prepared,false);
+ assert.equal(code,'native-host-spool-bound');
+ assert.equal(refusal.error.provider_called,false);
+ assert.equal(refusal.error.spool_diagnostic.role,'native-manifest');
+ assert.equal(refusal.error.spool_diagnostic.bound,limit);
+ assert(refusal.error.spool_diagnostic.bytes>limit);
+ assert.equal(refusal.error.owner_window.status,'closed');
+ assert.equal(refusal.error.owner_window.possible_native_writers,0);
+ assert.match(refusal.error.owner_window.reference,/^native-manifest-size-refused:pre-seal:[a-f0-9]{64}$/);
+ assert.equal(windows.observed(f.owner),null);
+ const after=lease.readLease(leaseFile).record;
+ assert.equal(after.generation,before.generation);
+ assert.equal(after.owner_token,before.owner_token);
+ assert.equal(after.request_id,before.request_id);
+ assert.equal(controller.recordChecksum(controller.lookupRecord(f.owner,'transaction',f.key)),beginSHA);
+ assert.equal(digest(runs.get(f.owner,f.milestone).write_claim),claimSHA);
+ const leaseRelative=path.relative(f.owner,leaseFile).split(path.sep).join('/');
+ protectedSnapshots[0][leaseRelative]=hash(fs.readFileSync(leaseFile));
+ for(let index=0;index<roots.length;index++)execution.assertProtected(roots[index],protectedSnapshots[index]);
+ const names=fs.readdirSync(refusal.directory);
+ assert(!names.some(name=>['sealed-invocation.json','agent-input-pointer.json','native-result'].includes(name)||name.startsWith('native-result.manifest')||name.startsWith('native-result.receipt')));
+ const checkpoints=names.filter(name=>/^checkpoint-/.test(name)).sort();
+ const final=JSON.parse(fs.readFileSync(path.join(refusal.directory,checkpoints.at(-1))));
+ assert.equal(final.phase,'failed');assert.deepEqual(final.details.owner_window,refusal.error.owner_window);
+ console.log('PASS original owner process exited after bounded manifest refusal and verified pre-seal coordination release; disposable fixture only');
+}
+
 async function main({partialPublication=false,manifestOnly=false,osFailureOnly=false,unsealedFailure=false}={}){
  if(!osFailureOnly){
   if(!partialPublication&&!manifestOnly)await assertManifestSpoolBounds();
@@ -1007,7 +1100,7 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
   // fixture parent short even when the CI worker's TMPDIR is deeply nested.
   const old={...process.env},tempParent=process.platform==='win32'?os.tmpdir():fs.realpathSync.native('/tmp');
   const privateTmp=fs.realpathSync.native(fs.mkdtempSync(path.join(tempParent,process.platform==='win32'?'forge-native463-test-':'fn-')));
-  let f=null,ownerReference=null,hostClose=null;
+  let f=null,ownerReference=null,hostClose=null,manifestOwnerExitVerified=false;
   try{
     // Stabilize the private temporary parent BEFORE creating the fixture root.
     process.env.TMP=privateTmp;process.env.TEMP=privateTmp;if(process.platform!=='win32')process.env.TMPDIR=privateTmp;
@@ -1042,8 +1135,8 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
       ['assertHostObservation',[{},{}]],['assertIngressCapability',[{},{}]],['assertObservation',[{},{}]],['assertCandidate',[{},{}]],['assertOriginalPreparePost',[{}, {}, 'not an authority']]])
       assert.throws(()=>bridge[name](...args),e=>/^native-host-/.test(e.code),'plain JSON cannot forge '+name);
     const marker={schema_version:1,kind:'forge-native463-isolated-fixture',root};put(path.join(root,'FIXTURE-ORIGIN.json'),marker);
-    f=require('./forge-native-host-request.test').createOwnerFixture({root,mode:partialPublication?'step':'auto'});
-    if(!partialPublication)fs.unlinkSync(f.planFile.replace('-PLAN.md','-PLAN-GATE.md')); // Full tests real auto producer; partial retains approved step path.
+    f=require('./forge-native-host-request.test').createOwnerFixture({root,mode:partialPublication||unsealedFailure?'step':'auto'});
+    if(!partialPublication&&!unsealedFailure)fs.unlinkSync(f.planFile.replace('-PLAN.md','-PLAN-GATE.md')); // Full tests real auto producer; partial retains approved step path.
     const requestApi=require('./forge-native-host-request'),isolationApi=require('./forge-isolation'),primary=f.contract.code_roots.find(row=>row.id===f.contract.primary_root_id),primaryBranch=isolationApi.gitCurrentBranch(primary.path);
     assert.equal(typeof primaryBranch,'string');assert(primaryBranch);
     const branchContext=requestApi.buildOwnerContext(f.input),renderIsolation=requestApi.assertOwnerContext(branchContext).render_isolation;
@@ -1068,7 +1161,8 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
       effort_observation:{transport:'agent-argument',value:'high',source_fingerprint:hash(fs.readFileSync(effortFile)),observation_reference:effortFile},
       agent_definition:{agent_type:'forge-executor',physical_path:agentFile,sha256:hash(fs.readFileSync(agentFile))},provenance:'fixture-origin'};
     const observationFile=path.join(root,'host-observation.json');put(observationFile,observation);
-    if(osFailureOnly){await assertNativeOSFailureOwnerFixture(f,observationFile,{unsealed:unsealedFailure});return;}
+    if(unsealedFailure){await assertOversizeManifestOwnerExit(f,input,observationFile,preload);manifestOwnerExitVerified=true;return;}
+    if(osFailureOnly){await assertNativeOSFailureOwnerFixture(f,observationFile);return;}
     if(manifestOnly){await assertAutoManifestStart(f,observationFile);return;}
     const ownerDigest=()=>{const rows=[];function walk(dir){for(const name of fs.readdirSync(dir).sort()){const file=path.join(dir,name),st=fs.lstatSync(file);assert(!st.isSymbolicLink());if(st.isDirectory())walk(file);else rows.push([path.relative(f.owner,file),hash(fs.readFileSync(file))]);}}walk(f.owner);return digest(rows);};
     // DATA-only reviewed version hint; this budget lookup grants no original host authority.
@@ -1200,7 +1294,8 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
   }finally{
     // The prepare CLI relinquishes its child handle. Endpoint disappearance is not
     // that child's close event. Retain the lab rather than infer OS join or delete it.
-    console.log('RETAIN private bridge evidence; owner OS process close not observed by this test; host child close '+String(hostClose?.closed===true));
+    const ownerExit=manifestOwnerExitVerified?'manifest owner exit and coordination release verified':'owner OS process close not observed by this test';
+    console.log('RETAIN private bridge evidence; '+ownerExit+'; host child close '+String(hostClose?.closed===true));
     for(const k of Object.keys(process.env))if(!Object.hasOwn(old,k))delete process.env[k];Object.assign(process.env,old);
   }
 }

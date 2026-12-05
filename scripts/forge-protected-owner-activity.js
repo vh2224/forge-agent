@@ -353,6 +353,9 @@ function createNativeFileLockLedger(owner, request, actor, writes, assertCurrent
     project(before) {
       const result={...before};for(const [key,chain]of chains){const value=before[key]??null;if(!chain.includes(value))refusal('baseline-unbound');const after=chain.at(-1);if(after===null)delete result[key];else result[key]=after;}return result;
     },
+    assertUnused() {
+      if (seen.size || locks.size || chains.size) refusal('unexpected-activity');
+    },
     releaseAll() {
       for(const state of locks.values()){if(state.unresolved)refusal('prior-operation-unsettled');if(state.acquired)mutate(state,()=>api.releaseFileLockDetailed(owner,state.file,runId,state.token,state.generation),true);}
     },
@@ -736,50 +739,55 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
       return true;
     },
   });
-  // A failure before any sealed Agent invocation: the profile fence proves no
-  // native writer was or can be launched, no custody or publication exists and
-  // no receipt was written. Only then is the window released by this same
-  // process; any other failure keeps the retained window and live settlement.
+  // Only the original Bridge manifest refusal can prove a pre-seal stop. The
+  // close callback consumes it and fences the profile under the owner lock.
   function receiptPresent() {
     const base = path.basename(r.resultFile) + '.receipt.json';
     return fs.readdirSync(path.dirname(r.resultFile)).some(name => name === base || name.startsWith(base + '.'));
   }
+  let preSealClosureStatus = null;
   function releaseUnsealed(error) {
-    if (joinedCustody || publicationAttemptWitness || publicationWitness || settled || coordinationClosed || leaseClosed) return null;
-    try { if (receiptPresent()) return null; syncProfile('fenceUnsealed', profileHandle); } catch { return null; }
-    const reason = /^[A-Za-z0-9_.-]{1,160}$/.test(error?.code || '') ? error.code : 'native-owner-failed';
+    if (!ownerBefore || joinedCustody || publicationAttemptWitness || publicationAttempt || publicationWitness || publication
+        || settling || settled || coordinationClosed || leaseClosed) return null;
     try {
-      fileLocks.releaseAll();
-      windows.close(ownerWindow, challenge => {
-        if (receiptPresent()) fail('native-owner-receipt-changed');
-        return { challenge_sha256: roots.digest(challenge), joined: true, possible_writers: 0,
-          reference: 'native-unsealed-refusal:' + reason + ':profile-fenced:receipt-absent:same-process' };
-      });coordinationClosed = true;
+      return enter(() => {
+        const bridge = require('./forge-native-host-bridge');
+        const { reference } = windows.close(ownerWindow, challenge => {
+          assertLive();
+          fileLocks.assertUnused();
+          assertOwnerSurface();
+          if (receiptPresent()) fail('native-owner-receipt-changed');
+          sameActorClaim();
+          const proof = bridge.consumePreSealManifestRefusal(error, { profileHandle, request: r, challenge });
+          return { challenge_sha256: roots.digest(challenge), joined: true, possible_writers: 0, reference: proof.reference };
+        });
+        coordinationClosed = true;
+        try { leaseClosed = leaseWindow.close()?.ok === true; } catch {}
+        if (leaseClosed) scopes.delete(scope);
+        preSealClosureStatus = leaseClosed ? 'closed' : 'closed-lease-unsettled';
+        return bridge.recordPreSealManifestClosure(error, { status: preSealClosureStatus, reason_code: error.code,
+          reference, possible_native_writers: 0, provider_called: false });
+      });
     } catch { return null; }
-    let closedLease = null;try { closedLease = leaseWindow.close(); } catch {}
-    leaseClosed = true;scopes.delete(scope);
-    return { status: closedLease?.ok ? 'closed' : 'closed-lease-unsettled', reason_code: reason, possible_native_writers: 0, provider_called: false };
   }
   scopes.add(scope);
-  let value, failure;
-  try { value = await enter(() => { ownerBefore = execution.protectedSnapshot(owner);return action(scope); }); }
-  catch (error) { failure = error; }
   try {
     // A failed action may have retained a ready receipt. Keep its exact live
     // custody/window for real replay; only retrySettlement after its readback can
     // close it. Failure never becomes no-spawn/join or a synthetic publication.
-    if (failure) throw failure;
+    const value = await enter(() => { ownerBefore = execution.protectedSnapshot(owner);return action(scope); });
     if (value?.published === true && !publicationWitness) fail('native-owner-publication-witness-required');
     await scope.retrySettlement();
+    return value;
   } catch (error) {
-    if (!failure) failure = error;
-    const released = releaseUnsealed(failure);
-    if (released) { failure.owner_window = released;failure.provider_called = false;throw failure; }
-    failure.owner_window = { status: coordinationClosed ? 'closed-lease-unsettled' : 'held',
-      reason_code: error.code || 'protected-owner-writer-unproven', possible_native_writers: joinedCustody ? 'observed-joined' : 'unknown' };
+    const released = releaseUnsealed(error);
+    try {
+      error.owner_window = released || { status: preSealClosureStatus || (coordinationClosed ? 'closed-lease-unsettled' : 'held'),
+        reason_code: error.code || 'protected-owner-writer-unproven', possible_native_writers: joinedCustody ? 'observed-joined' : 'unknown' };
+      if (released) error.provider_called = false;
+    } catch { /* Diagnostic publication never replaces the primary failure. */ }
+    throw error;
   }
-  if (failure) throw failure;
-  return value;
 }
 
 // No caller callback, snapshot authority or retained read view crosses this operation.
@@ -802,6 +810,37 @@ function expectedProtectedOwner(root, before) {
   return require('./forge-managed-attribution').projectExpected(root, projected);
 }
 
+const COMPACT_SIGNAL = '.gsd/forge/compact-signal.json';
+function assertCompactSignals(view, actor, scoped) {
+  const reject = () => fail('owner-reconciliation-compact-signal-invalid');
+  const io = Object.create(fs);
+  io.openSync = file => fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
+  const identity = ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'];
+  const stable = relative => {
+    try {
+      const file = path.join(view.owner, relative), before = fs.lstatSync(file);
+      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) reject();
+      const read = require('./forge-autonomy-sources').readBoundedStableFile(file, 4096, { io });
+      const after = fs.lstatSync(file);
+      if (read.error || read.stat.nlink !== 1 || !after.isFile() || after.isSymbolicLink() || after.nlink !== 1
+          || [before, after].some(stat => identity.some(key => stat[key] !== read.stat[key]))
+          || sha(read.buffer) !== view.current[relative]) reject();
+      return read.buffer;
+    } catch { reject(); }
+  };
+  const latest = require('./forge-runs').resolveBySessionOwner(view.owner, actor);
+  if (!latest || latest.id !== (view.r.runId || view.r.milestoneId)
+      || !(latest.worker === null || typeof latest.worker === 'string')) reject();
+  const bytes = stable(scoped);
+  if (!bytes.equals(stable(COMPACT_SIGNAL))) reject();
+  let signal;
+  try { signal = JSON.parse(bytes); } catch { reject(); }
+  const recoveredAt = signal?.recovered_at;
+  if (!Number.isSafeInteger(recoveredAt) || recoveredAt <= 0 || recoveredAt > Date.now()) reject();
+  // The PostCompact hook emits these exact bytes at both paths for a resolved owner.
+  const expected = JSON.stringify({ recovered_at: recoveredAt, milestone: latest.id, worker: latest.worker, session_id: actor.sessionId });
+  if (!bytes.equals(Buffer.from(expected))) reject();
+}
 // Issue 501: UI labels are DATA; recognize only the existing enum and one
 // exact optional recommendation suffix. Never rewrite the saved answer.
 function isOperatorApproval(answer) {
@@ -1159,7 +1198,7 @@ function createOwnerReconciliation(options = {}) {
     request_sha256: roots.digest(r), receipt_sha256: sha(view.receiptBytes), baseline_sha256: roots.digest(view.baseline),
     delta_sha256: view.deltaSha, changes: structuredClone(view.changes) });
   const historicalPins = new Map();
-  let stateHash = sha(view.stateBytes);
+  let stateHash = sha(view.stateBytes), checkCompactSignals;
   function live(acceptReset = false) {
     checkHistoricalDecisionRecords(view, historicalPins);
     if (rootAppend) rootAppend.check();
@@ -1178,6 +1217,7 @@ function createOwnerReconciliation(options = {}) {
       if (!acceptReset || roots.digest(immutableState) !== view.baseline.state_sha256) fail('owner-reconciliation-parent-changed');
       stateHash = sha(stateBytes);
     }
+    if (checkCompactSignals) checkCompactSignals();
   }
   live();
   let operatorApproved = false, preTransferApproved = false;
@@ -1212,6 +1252,8 @@ function createOwnerReconciliation(options = {}) {
   if (!classified || classified.then || classified.challenge_sha256 !== roots.digest(challenge)
       || !Array.isArray(classified.changes) || classified.changes.length !== view.changes.length) fail('owner-reconciliation-delta-attestation-required');
   const approved = new Map();
+  const scopedSignal = actor.hostRuntime === 'claude'
+    ? '.gsd/forge/compact-signal-' + require('./forge-hook').sanitizeRunId(actor.sessionId) + '.json' : null;
   const canonical = file => file === `.gsd/forge/runs/${r.runId || r.milestoneId}.json` || file === '.gsd/forge/auto-mode.json'
     || file === '.gsd/STATE.md' || file === `.gsd/milestones/${r.milestoneId}/${r.milestoneId}-STATE.md`
     || file === `.gsd/forge/time/${r.milestoneId}/journal.jsonl`;
@@ -1248,9 +1290,12 @@ function createOwnerReconciliation(options = {}) {
     }
     else if (row.kind === 'operator-reviewed') {
       const note = /^\.gsd\/(?:HANDOFF[-A-Za-z0-9_.]*\.md|sessions\/[A-Za-z0-9_.-]+\.md)$/.test(change.path);
-      if (!operatorApproved || !note && !canonical(change.path) && change.path !== leasePath
+      // A historical delta has no live file-lock acquisition/renewal/release ledger.
+      const compactSignal = scopedSignal && [scopedSignal, COMPACT_SIGNAL].includes(change.path);
+      if (!operatorApproved || !note && !canonical(change.path) && change.path !== leasePath && !compactSignal
           && !/^\.gsd\/forge\/evidence[-~][A-Za-z0-9_.~-]+\.jsonl$/.test(change.path)
           && !historicalDecisionRecord(view, change.path, historicalPins)) fail('owner-reconciliation-operator-decision-required');
+      if (compactSignal && !checkCompactSignals) checkCompactSignals = () => assertCompactSignals(view, actor, scopedSignal);
     } else if (row.kind === 'decision-record') {
       if (!operatorApproved || !historicalDecisionRecord(view, change.path, historicalPins)) fail('owner-reconciliation-operator-decision-required');
     } else {

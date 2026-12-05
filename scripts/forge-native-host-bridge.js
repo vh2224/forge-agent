@@ -5,11 +5,25 @@
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
 const crypto = require('node:crypto'), net = require('node:net'), child = require('node:child_process');
 const LIMIT = Object.freeze({ header: 2048, input: 2097152, manifest: 8388608, body: 1048576,
-  aggregate: 16777216, terminal: 65536, candidates: 8, returns: 2, evidence: 1024, checkpoints: 32 });
+  aggregate: 16777216, terminal: 65536, candidates: 8, returns: 2, evidence: 1024, checkpoints: 32,
+  snapshot: 268435456, snapshotAggregate: 536870912 });
+// Content-addressed SVN census written by the delivery manifest owner. It is
+// accounted apart from the worker/evidence spool and only under its own role.
+const SNAPSHOT_NAME = /^native-result\.svn-state\.([a-f0-9]{64})\.json$/;
 const channels = new WeakMap(), admissions = new WeakMap(), reservations = new WeakMap();
 const hostWitnesses = new WeakMap(), capabilities = new WeakMap(), observations = new WeakMap(), candidates = new WeakMap();
+const preSealManifestRefusals = new WeakMap();
+const nonfatalUnsealedHookRefusals = new WeakSet();
 const own = value => Object.freeze(value);
 function fail(code) { throw Object.assign(new Error(code), { code, stage: 'native-host-bridge' }); }
+// Closed sizing DATA for a refused spool write: role vocabulary and integers only.
+function spoolError(code, role, bytes, bound) { const spool_diagnostic = { role: typeof role === 'string' && /^[a-z][a-z-]{0,39}$/.test(role) ? role : 'invalid',
+  bytes: Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null, bound };
+  return Object.assign(new Error(code), { code, stage: 'native-host-bridge', spool_diagnostic }); }
+function failSpool(...details) { throw spoolError(...details); }
+function checkedSpoolDiagnostic(value) { if (!plain(value) || Object.keys(value).sort().join(',') !== 'bound,bytes,role') return null;
+  if (typeof value.role !== 'string' || !/^[a-z][a-z-]{0,39}$/.test(value.role) || !(value.bytes === null || Number.isSafeInteger(value.bytes) && value.bytes >= 0)
+    || !Number.isSafeInteger(value.bound) || value.bound < 0) return null; return { role: value.role, bytes: value.bytes, bound: value.bound }; }
 function hash(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex'); }
 function stable(v) { if (Array.isArray(v)) return v.map(stable); if (v && typeof v === 'object')
   return Object.fromEntries(Object.keys(v).sort().map(k => [k, stable(v[k])])); return v; }
@@ -45,15 +59,37 @@ function parse(bytes, max = LIMIT.input) {
   let value; try { value = JSON.parse(text); } catch { fail('native-host-json-invalid'); }
   if (!plain(value)) fail('native-host-json-object'); return value;
 }
-function binaryMeasure(file) {
+function binaryMeasure(file, max = 512 * 1024 * 1024, boundError = 'native-host-binary-bound') {
   physical(file); const fd = fs.openSync(file, 'r'), h = crypto.createHash('sha256');
-  try { const a = fs.fstatSync(fd); if (a.size > 512 * 1024 * 1024) fail('native-host-binary-bound');
+  try { const a = fs.fstatSync(fd); if (!a.isFile() || a.nlink !== 1 || a.size > max) fail(boundError);
     const chunk = Buffer.alloc(65536); let count, bytes = 0;
     while ((count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) { bytes += count; if (bytes > a.size) fail('native-host-binary-raced'); h.update(chunk.subarray(0, count)); }
     const b = fs.fstatSync(fd), c = fs.lstatSync(file);
     if (bytes !== a.size || ['dev','ino','size','mtimeMs','ctimeMs'].some(k => a[k] !== b[k] || b[k] !== c[k])) fail('native-host-binary-raced');
     physical(file);return{sha256:h.digest('hex'),identity:{dev:a.dev,ino:a.ino,size:a.size,mtimeMs:a.mtimeMs,ctimeMs:a.ctimeMs}};
   } finally { fs.closeSync(fd); }
+}
+function measureNativeSvnCensusSpool(file, remainingBytes) {
+  const name = SNAPSHOT_NAME.exec(path.basename(file));
+  if (!name) return null;
+  if (!Number.isSafeInteger(remainingBytes) || remainingBytes < 0) fail('native-host-snapshot-bound');
+  const evidence = binaryMeasure(file, Math.min(remainingBytes, LIMIT.snapshot), 'native-host-snapshot-bound');
+  if (evidence.sha256 !== name[1]) fail('native-host-snapshot-content-changed');
+  return { file, kind: 'file', sha256: evidence.sha256, bytes: evidence.identity.size };
+}
+function readNativeSvnCensusEvidence(file, expected, materialize = false) {
+  if (!Number.isSafeInteger(expected.bytes) || expected.bytes < 1 || expected.bytes > LIMIT.snapshot) fail('native-svn-state-ref-invalid');
+  try {
+    if (materialize) {
+      const bytes = read(file, expected.bytes);
+      if (bytes.length !== expected.bytes || hash(bytes) !== expected.sha256) fail('native-svn-state-changed');
+      return bytes;
+    }
+    const evidence = binaryMeasure(file, expected.bytes, 'native-svn-state-changed');
+    if (evidence.identity.size !== expected.bytes || evidence.sha256 !== expected.sha256) fail('native-svn-state-changed');
+  } catch (error) {
+    fail(error.code === 'ENOENT' ? 'native-svn-state-missing' : 'native-svn-state-changed');
+  }
 }
 function binaryPin(file,expected){const measured=binaryMeasure(file);if(measured.sha256!==sha(expected))fail('native-host-binary-changed');}
 function versionProbeEnv(){const env={};for(const key of ['PATH','Path','HOME','TMPDIR','LANG','LC_ALL','LC_CTYPE','SystemRoot','SYSTEMROOT','ComSpec','COMSPEC','PATHEXT','APPDATA','LOCALAPPDATA','USERPROFILE','TEMP','TMP'])if(typeof process.env[key]==='string')env[key]=process.env[key];return env;}
@@ -182,35 +218,129 @@ function ownedTarget(row,target) {
   try { physical(target); } catch(error) { if(error.code!=='ENOENT') throw error; }
   return target;
 }
-function spoolBytes(row) {
+function spoolBytes(row,snapshot=false) {
   let total=0; for (const name of fs.readdirSync(row.directory)) { const file=path.join(row.directory,name);
     if(process.platform!=='win32'&&file===endpoint(row.directory)){const stat=fs.lstatSync(file);if(!stat.isSocket()||stat.isSymbolicLink())fail('native-host-channel-socket');continue;}
+    if(SNAPSHOT_NAME.test(name)!==snapshot)continue;
     physical(file);total+=fs.statSync(file).size; }
   return total;
 }
 // The owner-produced manifest embeds protected metadata; it is not a worker body.
-function spoolBound(role) { return ['native-manifest','native-receipt'].includes(role)?LIMIT.manifest:['candidate','return'].includes(role)?LIMIT.body:role==='checkpoint'?LIMIT.terminal:LIMIT.input; }
+function spoolBound(role) { if(role==='native-snapshot')return LIMIT.snapshot; return ['native-manifest','native-receipt'].includes(role)?LIMIT.manifest:['candidate','return'].includes(role)?LIMIT.body:role==='checkpoint'?LIMIT.terminal:LIMIT.input; }
+function assertSpoolTarget(row, role, target) {
+  ownedTarget(row, target);
+  const name = SNAPSHOT_NAME.exec(path.basename(target));
+  if (Boolean(name) !== (role === 'native-snapshot') || name && path.resolve(target) !== path.join(row.directory, name[0]))
+    fail('native-host-spool-target');
+  return name?.[1];
+}
 function reserve(row,role,bytes,target,stagingTargets=[]) {
-  currentChannel(row); ownedTarget(row,target);
-  const bound = spoolBound(role);
-  if (!Number.isSafeInteger(bytes)||bytes<0||bytes>bound||!Array.isArray(stagingTargets)||stagingTargets.length>4) fail('native-host-spool-bound');
-  for(const p of stagingTargets) ownedTarget(row,p);
+  currentChannel(row); assertSpoolTarget(row,role,target);
+  const bound = spoolBound(role), snapshot = role==='native-snapshot';
+  if (!Number.isSafeInteger(bytes)||bytes<0||bytes>bound||!Array.isArray(stagingTargets)||stagingTargets.length>4) failSpool('native-host-spool-bound',role,bytes,bound);
+  if (snapshot&&stagingTargets.length) fail('native-host-spool-target');
+  for(const p of stagingTargets) { ownedTarget(row,p); if(SNAPSHOT_NAME.test(path.basename(p))) fail('native-host-spool-target'); }
   if([...row.reservations].some(h=>{const r=reservations.get(h);return [r.target,...r.staging].some(p=>[target,...stagingTargets].includes(p));})) fail('native-host-spool-reservation-conflict');
-  const reserved=[...row.reservations].reduce((n,h)=>n+reservations.get(h).peak,0),peak=bytes*(1+stagingTargets.length);
-  const allowance=role==='checkpoint-terminal'?LIMIT.aggregate:LIMIT.aggregate-LIMIT.terminal;
-  if(spoolBytes(row)+reserved+peak>allowance) fail('native-host-spool-aggregate');
+  const reserved=[...row.reservations].reduce((n,h)=>{const r=reservations.get(h);return (r.role==='native-snapshot')===snapshot?n+r.peak:n;},0),peak=bytes*(1+stagingTargets.length);
+  const allowance=snapshot?LIMIT.snapshotAggregate:role==='checkpoint-terminal'?LIMIT.aggregate:LIMIT.aggregate-LIMIT.terminal;
+  if(spoolBytes(row,snapshot)+reserved+peak>allowance) failSpool('native-host-spool-aggregate',role,bytes,allowance);
   const handle=own({}); reservations.set(handle,{row,role,bytes,target,staging:[...stagingTargets],peak});row.reservations.add(handle);return handle;
 }
 function reservationOf(row,handle) {const r=reservations.get(handle);if(!r||r.row!==row||!row.reservations.has(handle))fail('native-host-reservation-required');return r;}
-function commit(row,handle) { currentChannel(row);const r=reservationOf(row,handle);if(read(r.target,r.bytes).length!==r.bytes)fail('native-host-spool-write-size');
+function commit(row,handle) { currentChannel(row);const r=reservationOf(row,handle);
+  const bytes=r.role==='native-snapshot'?measureNativeSvnCensusSpool(r.target,r.bytes).bytes:read(r.target,r.bytes).length;
+  if(bytes!==r.bytes)fail('native-host-spool-write-size');
   for(const p of r.staging)if(fs.existsSync(p))fail('native-host-staging-not-settled');row.reservations.delete(handle);reservations.delete(handle);return true; }
-function reconcile(row,handle) { currentChannel(row);const r=reservationOf(row,handle);for(const p of [r.target,...r.staging])if(fs.existsSync(p))read(p,spoolBound(r.role));
-  row.reservations.delete(handle);reservations.delete(handle);if(spoolBytes(row)>LIMIT.aggregate)fail('native-host-spool-aggregate');return true; }
+function reconcile(row,handle) { currentChannel(row);const r=reservationOf(row,handle);for(const p of [r.target,...r.staging])if(fs.existsSync(p)){
+  if (r.role==='native-snapshot') binaryMeasure(p,r.bytes,'native-host-snapshot-bound');
+  else read(p,spoolBound(r.role));
+}
+  row.reservations.delete(handle);reservations.delete(handle);if(spoolBytes(row)>LIMIT.aggregate||spoolBytes(row,true)>LIMIT.snapshotAggregate)fail('native-host-spool-aggregate');return true; }
+function preSealManifestState(row) {
+  currentChannel(row);
+  if (!row.activity || row.activity !== api('protected-owner-activity').currentScope()
+      || row.nativeCallbackStarted || row.sealed || row.originalInvocation || row.receipt
+      || row.genuineReturn || row.accepted || row.joined || row.ready || row.liveFatal
+      || row.reservations.size || row.counts.candidate || row.counts.return)
+    fail('native-host-unstarted-delivery-refusal-required');
+  const request=api('native-host-request').assertExecutionRequest(row.requestHandle,{context:row.context});
+  const owner=contextFacts(row.context).owner,window=api('owner-transport-window').observed(owner);
+  if (!window || window.binding.kind !== 'unit-execution' || window.binding.dispatch_id !== row.dispatch
+      || window.binding.request_sha256 !== nativeDigest(request)) fail('native-host-unstarted-delivery-window-changed');
+  const names=fs.readdirSync(row.directory).sort();
+  const result=path.basename(request.resultFile);
+  if (request.resultFile !== path.join(row.directory,'native-result')
+      || names.some(name=>name===result || name==='sealed-invocation.json' || name==='agent-input-pointer.json'
+        || name.startsWith(result+'.') && !SNAPSHOT_NAME.test(name))) fail('native-host-unstarted-delivery-evidence');
+  let ordinaryRemaining=LIMIT.aggregate,snapshotRemaining=LIMIT.snapshotAggregate;
+  const evidence=names.map(name=>{
+    const file=path.join(row.directory,name);
+    if (process.platform!=='win32' && file===endpoint(row.directory)) {
+      const stat=fs.lstatSync(file);
+      if (!stat.isSocket() || stat.isSymbolicLink())fail('native-host-channel-socket');
+      return {name,dev:stat.dev,ino:stat.ino};
+    }
+    const census=measureNativeSvnCensusSpool(file,snapshotRemaining);
+    if (census){snapshotRemaining-=census.bytes;return {name,sha256:census.sha256,bytes:census.bytes};}
+    const measured=binaryMeasure(file,ordinaryRemaining,'native-host-unstarted-delivery-evidence');
+    ordinaryRemaining-=measured.identity.size;
+    return {name,sha256:measured.sha256,bytes:measured.identity.size};
+  });
+  currentChannel(row);
+  if(nativeDigest(fs.readdirSync(row.directory).sort())!==nativeDigest(names))fail('native-host-unstarted-delivery-evidence-changed');
+  return { request, owner, windowSha:window.sha256, channelSha:channelDigest(row), evidenceSha:nativeDigest(evidence) };
+}
+function rememberPreSealManifestRefusal(row,target,error) {
+  try {
+    const start=preSealManifestState(row);
+    if (target===start.request.resultFile+'.manifest.json')preSealManifestRefusals.set(error,{row,start});
+  } catch { /* The original size refusal always stays primary. */ }
+}
+function consumePreSealManifestRefusal(error,{profileHandle,request,challenge}) {
+  const proof=preSealManifestRefusals.get(error);
+  if(!proof || proof.reference || proof.row.profile!==profileHandle || nativeDigest(request)!==nativeDigest(proof.start.request)
+    || challenge?.operation!=='close-owner-window' || challenge.binding_sha256!==proof.start.windowSha
+    || challenge.owner!==proof.start.owner)fail('native-host-unstarted-delivery-refusal-required');
+  const windows=api('owner-transport-window'),guard=windows.currentPublicationGuard(challenge.owner,true);
+  api('artifact-reconciliation').lock.assertGuard(challenge.owner,guard);
+  api('native-execution').assertUnstartedDeliveryRefusal(error,{request,admission:proof.row.admission});
+  const current=preSealManifestState(proof.row);
+  if(nativeDigest(current)!==nativeDigest(proof.start))fail('native-host-unstarted-delivery-evidence-changed');
+  api('native-host-profile').fenceUnsealed(profileHandle);
+  const reference='native-manifest-size-refused:pre-seal:'+proof.start.windowSha;
+  proof.reference=reference;
+  return Object.freeze({reference});
+}
+function recordPreSealManifestClosure(error,value) {
+  const proof=preSealManifestRefusals.get(error);
+  if(!proof?.reference || proof.closed || proof.row.activity!==api('protected-owner-activity').currentScope()
+    || value?.reference!==proof.reference || value.reason_code!=='native-host-spool-bound'
+    || !['closed','closed-lease-unsettled'].includes(value.status) || value.possible_native_writers!==0
+    || value.provider_called!==false || api('owner-transport-window').observed(proof.start.owner))
+    fail('native-host-unstarted-delivery-close-unverified');
+  proof.closed=Object.freeze({status:value.status,reason_code:value.reason_code,reference:value.reference,
+    possible_native_writers:0,provider_called:false});
+  return proof.closed;
+}
 function writeImmutable(row,role,target,bytes) {
-  if(!Buffer.isBuffer(bytes))fail('native-host-spool-buffer');ownedTarget(row,target);
-  if(fs.existsSync(target)){if(!read(target,Math.max(bytes.length,1)).equals(bytes))fail('native-host-immutable-conflict');return {file:target,sha256:hash(bytes)};}
+  if(!Buffer.isBuffer(bytes))fail('native-host-spool-buffer');
+  const expected=assertSpoolTarget(row,role,target),bound=spoolBound(role);
+  if(bytes.length>bound){
+    const refusal=spoolError('native-host-spool-bound',role,bytes.length,bound);
+    if(role==='native-manifest')rememberPreSealManifestRefusal(row,target,refusal);
+    throw refusal;
+  }
+  const sha256=hash(bytes);
+  if(expected&&sha256!==expected)fail('native-host-snapshot-content-changed');
+  if(fs.existsSync(target)){
+    if(expected){currentChannel(row);const prior=measureNativeSvnCensusSpool(target,bytes.length);
+      if(prior.bytes!==bytes.length||prior.sha256!==sha256)fail('native-host-immutable-conflict');
+      if(spoolBytes(row,true)>LIMIT.snapshotAggregate)failSpool('native-host-spool-aggregate',role,bytes.length,LIMIT.snapshotAggregate);
+    }else if(!read(target,Math.max(bytes.length,1)).equals(bytes))fail('native-host-immutable-conflict');
+    return {file:target,sha256};
+  }
   const h=reserve(row,role,bytes.length,target);try{if(row.enrollment.live&&(role==='sealed'||role==='agent-input-pointer'))writeFreshLiveFile(target,bytes,role);else fs.writeFileSync(target,bytes,{flag:'wx',mode:0o600});commit(row,h);}catch(error){if(row.reservations.has(h))reconcile(row,h);throw error;}
-  return {file:target,sha256:hash(bytes)};
+  return {file:target,sha256};
 }
 function assertOwnedChannel(channel,context) {const row=channels.get(channel);if(!row||row.context!==context)fail('native-host-owned-channel-required');currentChannel(row);
   return own({attempt_id:row.attempt,dispatch_id:row.dispatch,directory:row.directory,result_file:path.join(row.directory,'native-result'),
@@ -365,8 +495,8 @@ function checkedIPCDiagnostic(value){
   return Object.fromEntries(fields.map(k=>[k,descriptors[k].value]));
  }catch{return null;}
 }
-function safeError(error) {let sourceError=null,osDiagnostic=null,unverifiedRefusal=null,ipcDiagnostic=null;try{if(Object.getOwnPropertyDescriptor(error,'code')?.value==='native-host-live-ipc-cap')ipcDiagnostic=checkedIPCDiagnostic(Object.getOwnPropertyDescriptor(error,'ipc_diagnostic')?.value);}catch{}try{unverifiedRefusal=checkedUnverifiedRefusal(Object.getOwnPropertyDescriptor(error,'unverified_refusal')?.value);}catch{}try{sourceError=sourceErrorDiagnostic(error);}catch{}try{osDiagnostic=safeOSDiagnostic(error.os_diagnostic)||childProcessErrorDiagnostic(error);}catch{}return {code:String(error.code||'native-host-owner-failed').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,160),
-  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{}),...(error.code==='native-host-original-bootstrap-required'?{guidance:'Carrier ausente não comprova defeito de settings. Verifique o registro com forge-doctor --check native-hooks; reparo explícito restrito: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. Não há reparo automático nem autoridade por este diagnóstico.'}:{})};}
+function safeError(error) {const closedWindow=preSealManifestRefusals.get(error)?.closed;let spoolDiagnostic=null;try{spoolDiagnostic=checkedSpoolDiagnostic(Object.getOwnPropertyDescriptor(error,'spool_diagnostic')?.value);}catch{}let sourceError=null,osDiagnostic=null,unverifiedRefusal=null,ipcDiagnostic=null;try{if(Object.getOwnPropertyDescriptor(error,'code')?.value==='native-host-live-ipc-cap')ipcDiagnostic=checkedIPCDiagnostic(Object.getOwnPropertyDescriptor(error,'ipc_diagnostic')?.value);}catch{}try{unverifiedRefusal=checkedUnverifiedRefusal(Object.getOwnPropertyDescriptor(error,'unverified_refusal')?.value);}catch{}try{sourceError=sourceErrorDiagnostic(error);}catch{}try{osDiagnostic=safeOSDiagnostic(error.os_diagnostic)||childProcessErrorDiagnostic(error);}catch{}return {code:String(error.code||'native-host-owner-failed').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,160),
+  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(closedWindow?{owner_window:closedWindow}:{}),...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(spoolDiagnostic?{spool_diagnostic:spoolDiagnostic}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{}),...(error.code==='native-host-original-bootstrap-required'?{guidance:'Carrier ausente não comprova defeito de settings. Verifique o registro com forge-doctor --check native-hooks; reparo explícito restrito: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. Não há reparo automático nem autoridade por este diagnóstico.'}:{})};}
 function tellParent(message) {if(process.connected&&typeof process.send==='function')process.send(message,()=>{});}
 function reply(socket,value) {const bytes=json(value);if(bytes.length>LIMIT.header)fail('native-host-ack-bound');socket.write(bytes);}
 // Local-only bounded timing DATA. Never read by an admission/authority decision.
@@ -379,9 +509,12 @@ function finishLivePrechallenge(sample,refused=false){try{if(sample){sample.tota
 function withLivePrechallengeTiming(row,value){try{const ring=livePrechallengeRows.get(row);if(!ring?.length||!value||typeof value!=='object'||Array.isArray(value))return value;const fields=Object.getOwnPropertyDescriptors(value);if(Reflect.ownKeys(fields).some(k=>typeof k!=='string'||!Object.hasOwn(fields[k],'value')||!fields[k].enumerable))return value;const samples=ring.slice(-16).map(s=>({header_callback_ms:s.header_callback_ms,phase:s.phase,header_ms:s.header_ms,binding_ms:s.binding_ms,key_ms:s.key_ms,total_ms:s.total_ms,counts:[...s.counts],state:s.state})),summary={schema_version:1,kind:'native-host-prechallenge-timing-v1',samples};while(samples.length&&json(summary).length>4096)samples.shift();if(!samples.length)return value;return{...Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value])),prechallenge_timing:summary};}catch{return value;}}
 
 function startServer(row) {
-  let active=null,connections=0;
+  let active=null;
+  const connections=new Set();
+  row.serverConnections=connections;
   const server=net.createServer(socket=>{
-    if(++connections>16){connections--;socket.destroy();return;}socket.once('close',()=>connections--);
+    if(connections.size>=16){socket.destroy();return;}
+    connections.add(socket);socket.once('close',()=>connections.delete(socket));
     let headerBytes=Buffer.alloc(0),header=null,body=null,n=0,reservation=null,finished=false,prechallengeObservation=null;
     function releaseAdmission(){if(active===socket)active=null;}
     function reject(error){if(finished)return;finishLivePrechallenge(prechallengeObservation,true);finished=true;try{if(reservation&&row.reservations.has(reservation))reconcile(row,reservation);}finally{releaseAdmission();}
@@ -480,6 +613,7 @@ async function executeOwner(row) {
     const actualResult=await native.run({request,invocationOptions:options,nativeHostAdmission:row.admission,...requestApi.ownerAdapters(row.context),
       persistDeliveryReceipt:pointer=>persistReceipt(row,pointer),
       invokeNative:async(args,invocation,observer,witness)=>{
+        row.nativeCallbackStarted=true;
         const sealedProfile=profile.bindSealedInvocation(row.profile,row.requestHandle,witness,{args,invocation}),binding=sealedProfile?.original_callback_binding;
         // Binding DATA comes only from the existing synchronous Profile operation,
         // which freshly consumes the branded callback witness before returning.
@@ -571,9 +705,13 @@ async function ownerMain(inputFile,observationFile) {
     tellParent({kind:'refused',error:original,...(row?{directory:row.directory}:{})});
     // The activity released its window only for an unsealed, fenced, receipt-free
     // failure. Nothing is left to observe: stop serving so this owner can exit.
-    const released=error?.owner_window;
-    if(row&&!row.sealed&&released?.possible_native_writers===0&&/^closed/.test(released.status||'')&&row.server&&!row.serverClosing){
-      row.serverClosing=true;row.server.close(closeError=>{if(closeError)row.closeError=safeError(closeError);});
+    const released=preSealManifestRefusals.get(error);
+    if(row&&released?.row===row&&released.closed?.status==='closed'&&row.server&&!row.serverClosing){
+      row.serverClosing=true;
+      await new Promise(resolve=>{
+        row.server.close(closeError=>{if(closeError)row.closeError=safeError(closeError);resolve();});
+        for(const socket of row.serverConnections)socket.destroy();
+      });
     }
     // Retain uncertain process/window state; never delete a channel or mint a new BEGIN.
   }
@@ -1009,7 +1147,12 @@ function serveLiveHook(row,socket,first,prechallengeObservation,releaseAdmission
   Promise.resolve().then(async()=>{currentChannel(row);const packet=parse(buffer.subarray(0,at),LIMIT.body*2);const hasAgentInput=Object.hasOwn(packet,'agent_input');closed(packet,['authentication','capture',...(hasAgentInput?['agent_input']:[]),'mac'],'native-host-live-envelope');const a=packet.authentication;closed(a,['domain','binding','sequence','nonce','phase','raw_sha256','raw_bytes','sender','foreground',...(hasAgentInput?['agent_input_sha256']:[])],'native-host-live-authentication');if(a.foreground!==undefined&&a.foreground!==null&&a.foreground!=='1')fail('native-host-live-authentication');if(a.domain!==LIVE_DOMAIN||!LIVE_PHASES.includes(a.phase)||a.nonce!==challenge.nonce||a.sequence!==challenge.sequence||a.sequence!==(row.liveSequence||0)+1||nativeDigest(a.binding)!==nativeDigest(challenge.binding))fail('native-host-live-replay');
    const key=liveKey(row);try{checkLiveMac(key,a,packet.mac);}finally{key.fill(0);}if(typeof packet.capture!=='string'||Buffer.byteLength(packet.capture)!==a.raw_bytes||a.raw_bytes>LIMIT.body||hash(Buffer.from(packet.capture))!==a.raw_sha256)fail('native-host-live-capture-bound');
    if(hasAgentInput&&(buffer.subarray(0,at).length>LIMIT.body||a.agent_input_sha256!==digest(packet.agent_input)))fail('native-host-agent-input-envelope-bound');if(['pre','post','subagent-start','subagent-stop'].includes(a.phase))socket.setTimeout(180000);verifyLiveSender(row,a.sender,a.phase);if(nativeDigest(currentLiveBinding(row))!==nativeDigest(challenge.binding))fail('native-host-live-window-changed');if(typeof row.activity?.assertIngressCurrent!=='function')fail('native-host-live-activity-required');row.activity.assertIngressCurrent();row.liveSequence=a.sequence;
-   const agentInput=checkedAgentProjection(row,a.phase,parse(Buffer.from(packet.capture),LIMIT.body),hasAgentInput?packet.agent_input:undefined);const before=row.liveControl&&{...row.liveControl},output=retainLiveObservation(row,a.phase,Buffer.from(packet.capture),a,agentInput),commands=liveControlCommands(row);row.activity.assertIngressCurrent();
+   const raw=Buffer.from(packet.capture),event=parse(raw,LIMIT.body);
+   if(!row.sealed&&a.phase==='post'&&first.phase==='post'&&event.hook_event_name==='PostToolUse'&&event.tool_name==='Bash'){
+    const refusal=Object.assign(Error('native-host-live-unsealed-window'),{code:'native-host-live-unsealed-window'});
+    nonfatalUnsealedHookRefusals.add(refusal);throw refusal;
+   }
+   const agentInput=checkedAgentProjection(row,a.phase,event,hasAgentInput?packet.agent_input:undefined);const before=row.liveControl&&{...row.liveControl},output=retainLiveObservation(row,a.phase,raw,a,agentInput),commands=liveControlCommands(row);row.activity.assertIngressCurrent();
    if(a.phase==='post'&&before&&!row.liveControl&&[commands.accept,commands.replay].includes(before.command)&&row.accepted){
     completionAccepted=true;row.originalCompletionBinding={...challenge.binding};socket.setTimeout(0);replyLive(row,socket,challenge,{protocol_version:1,ack:'live-completion-pending',ready:false});
     const facts=await waitForCompletion(row,socket);return{ready:facts,sender:a.sender,phase:a.phase};
@@ -1017,7 +1160,8 @@ function serveLiveHook(row,socket,first,prechallengeObservation,releaseAdmission
    return{exit_code:0,hook_output:output};
   }).then(result=>{try{if(result.ready){sendLiveReady(row,socket,challenge,result.ready,()=>verifyLiveSender(row,result.sender,result.phase));return;}releaseAdmission();replyLive(row,socket,challenge,{protocol_version:1,ack:'live-retained',...result});socket.end();}catch(error){row.lastAcknowledgmentError=safeError(error);socket.destroy();}},error=>{
    if(completionAccepted){row.lastAcknowledgmentError=safeError(Object.assign(error,{provider_called:row.joined?.provider_called??'unknown'}));if(error.code==='native-host-ready-observer-lost')return;try{replyLive(row,socket,challenge,{protocol_version:1,ack:'refused',error:row.lastAcknowledgmentError,exit_code:2,hook_output:completionFailureOutput(row,error)});}catch{socket.destroy();}finally{socket.end();}return;}
-   row.lastError=safeError(error);try{checkpoint(row,'failed',row.lastError);}catch{}row.liveFatal=error;try{replyLive(row,socket,challenge,{protocol_version:1,ack:'refused',error:safeError(error),exit_code:2,hook_output:liveHookOutput(first.phase,false)});}catch{socket.destroy();}finally{socket.end();}
+   if(!nonfatalUnsealedHookRefusals.has(error)){row.lastError=safeError(error);try{checkpoint(row,'failed',row.lastError);}catch{}row.liveFatal=error;}
+   try{replyLive(row,socket,challenge,{protocol_version:1,ack:'refused',error:safeError(error),exit_code:2,hook_output:liveHookOutput(first.phase,false)});}catch{socket.destroy();}finally{socket.end();}
   });
  });
 }
@@ -1420,5 +1564,5 @@ function fixtureCompletionReply(row,socket,result,releaseAdmission){
  waitForCompletion(row,socket).then(facts=>{let bytes=Buffer.alloc(0),done=false;socket.on('data',chunk=>{if(done)return;bytes=Buffer.concat([bytes,chunk]);if(bytes.length>LIMIT.header){done=true;socket.destroy();return;}const at=bytes.indexOf(10);if(at<0)return;done=true;try{const ack=parse(bytes.subarray(0,at),LIMIT.header);closed(ack,['kind','ready_sha256'],'native-host-fixture-ready-receipt');if(ack.kind!=='fixture-ready-received'||ack.ready_sha256!==nativeDigest(currentReadyFacts(row)))fail('native-host-fixture-ready-receipt');row.readyReceiptObserved=true;socket.end();releaseAdmission();closeAfterReadyReceipt(row);}catch{socket.destroy();}});reply(socket,{protocol_version:1,ack:'retained',phase:row.phase,ready:true,completion_receipt:facts,sha256:result?.sha256||null});},error=>{if(error.code==='native-host-ready-observer-lost')return;reply(socket,{protocol_version:1,ack:'retained',phase:row.phase,ready:false,error:safeError(error),sha256:result?.sha256||null});releaseAdmission();socket.end();});
 }
 
-module.exports={deferCurrentHostFileLock,assertFileLockDeferral,agentInputOutputLimit,runOriginalReplayPublication,prepareTransportBudget,validateInitialPrepareCommand,assertOriginalPreparePost,collectOriginalHookBootstrap,assertOriginalHookResumeBootstrap,relayCurrentHostHook,assertLiveRelayReference,assertLiveControlCommand,main,LIMIT,relayHookObservation,assertOwnedChannel,assertNativeAdmission,assertHostObservation,assertIngressCapability,assertHostObservationAndIngress,assertObservation,assertCandidate};
+module.exports={deferCurrentHostFileLock,assertFileLockDeferral,agentInputOutputLimit,runOriginalReplayPublication,prepareTransportBudget,validateInitialPrepareCommand,assertOriginalPreparePost,collectOriginalHookBootstrap,assertOriginalHookResumeBootstrap,relayCurrentHostHook,assertLiveRelayReference,assertLiveControlCommand,main,LIMIT,relayHookObservation,assertOwnedChannel,assertNativeAdmission,assertHostObservation,assertIngressCapability,assertHostObservationAndIngress,assertObservation,assertCandidate,measureNativeSvnCensusSpool,readNativeSvnCensusEvidence,consumePreSealManifestRefusal,recordPreSealManifestClosure};
 if(require.main===module)main().catch(error=>{process.stderr.write(JSON.stringify(safeError(error))+'\n');process.exitCode=1;});
