@@ -80,7 +80,9 @@ function measureTask({owner,request,receiptCopy}){
 // lease/claim authority and pending questions remain exactly as observed.
 // Native orphan measurement is coordination data, never Native admission or join proof.
 function measureNativeRelay(binding,q,contract,metadata,exactRead){
- const ref=binding.native_host_relay,{LIMIT:limit,measureNativeSvnCensusSpool}=require('./forge-native-host-bridge');
+ // The bridge writes these attempt/pointer digests with its own key-sorted
+ // digest (bridgeDigest), not roots.digest: compare each in the producer's form.
+ const ref=binding.native_host_relay,{LIMIT:limit,measureNativeSvnCensusSpool,bridgeDigest:stable}=require('./forge-native-host-bridge');
  if(!ref||ref.protocol_version!==1||ref.kind!=='native-host-live-relay'||ref.profile_id!=='claude-agent-files-foreground-v1'
    ||typeof ref.directory!=='string'||!path.isAbsolute(ref.directory)||typeof ref.endpoint!=='string'||ref.endpoint.length>4096
    ||ref.dispatch_id!==q.dispatchId||ref.request_sha256!==digest(q)||ref.host_session_sha256!==binding.host_session_sha256
@@ -91,9 +93,9 @@ function measureNativeRelay(binding,q,contract,metadata,exactRead){
  const attempt=parseNative('attempt.json',limit.header),directory=roots.realDirectory(ref.directory),stat=fs.statSync(directory),directoryIdentity=identity(directory),pointer=parseNative('agent-input-pointer.json',limit.header),sealed=parseNative('sealed-invocation.json',limit.body),p=pointer.value,t=attempt.value,v=sealed.value;
  if(t.schema_version!==1||path.resolve(t.directory||'')!==path.resolve(ref.directory)||t.endpoint!==ref.endpoint
    ||t.attempt_id!==ref.attempt_id||t.dispatch_id!==q.dispatchId||t.request_sha256!==digest(q)||t.run_id!==q.runId
-   ||t.host_session_sha256!==binding.host_session_sha256||t.execution_contract_sha256!==digest(contract)
+   ||t.host_session_sha256!==binding.host_session_sha256||t.execution_contract_sha256!==stable(contract)
    ||t.claim_generation!==q.claim.generation||t.begin_checksum!==binding.begin_sha256||t.lease_generation!==binding.lease_generation
-   ||t.channel_identity_sha256!==digest({directory:ref.directory,dev:stat.dev,ino:stat.ino,attempt_id:ref.attempt_id}))fail('owner-window-native-attempt-mismatch');
+   ||t.channel_identity_sha256!==stable({directory:ref.directory,dev:stat.dev,ino:stat.ino,attempt_id:ref.attempt_id}))fail('owner-window-native-attempt-mismatch');
  if(p.schema_version!==1||p.kind!=='native-host-agent-input-pointer-v1'||typeof p.nonce!=='string'||!/^[a-f0-9]{64}$/.test(p.nonce)
    ||p.attempt_id!==ref.attempt_id||p.dispatch_id!==q.dispatchId||p.request_sha256!==digest(q)||p.host_session_sha256!==binding.host_session_sha256
    ||p.claim_generation!==q.claim.generation||p.begin_checksum!==binding.begin_sha256||p.lease_generation!==binding.lease_generation
@@ -103,7 +105,7 @@ function measureNativeRelay(binding,q,contract,metadata,exactRead){
  if(v.schema_version!==1||v.dispatch_id!==q.dispatchId||v.tool!=='Agent'||!v.arguments||typeof v.arguments!=='object'||Array.isArray(v.arguments)
    ||v.invocation_sha256!==t.invocation_sha256||v.binding?.invocation_sha256!==v.invocation_sha256
    ||v.binding?.dispatch_id!==q.dispatchId||v.binding?.request_sha256!==digest(q)||v.binding?.arguments_sha256!==digest(v.arguments)
-   ||p.effective_arguments_sha256!==digest(v.arguments)||p.raw_arguments_sha256!==digest({...v.arguments,prompt:'forge-native-agent-input:v1:'+p.nonce}))fail('owner-window-native-seal-mismatch');
+   ||p.effective_arguments_sha256!==stable(v.arguments)||p.raw_arguments_sha256!==stable({...v.arguments,prompt:'forge-native-agent-input:v1:'+p.nonce}))fail('owner-window-native-seal-mismatch');
  const names=fs.readdirSync(directory).sort();if(names.length>limit.evidence+limit.checkpoints+limit.candidates+limit.returns+16)fail('owner-window-native-channel-bound');
  let total=0,snapshotTotal=0;
  const channels=names.map(name=>{
