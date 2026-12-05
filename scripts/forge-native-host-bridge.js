@@ -1366,6 +1366,9 @@ function parseObservedPrepareBody(body,proof){
 const CLAUDE_RG_EXE_SNAPSHOT_CODE=Object.freeze({__proto__:null,
  'claude-2.1.333-git-bash-three-shell-v1':Object.freeze({sha256:'a18a65f4b23918365fd494fe1f879be0056b8bd1878b17cb13b414a79c6af902',code_profile:'claude-2.1.333-bash-rg-claude-exe-pkill-path-v1'}),
  'claude-2.1.334-git-bash-three-shell-v1':Object.freeze({sha256:'3dfdcf92dd2fbf63d2a44cdf6be7c93c7897fcdf75b12be4c6747b6f0f8f7014',code_profile:'claude-2.1.334-bash-rg-claude-exe-pkill-path-v1'}),
+ // Claude 2.1.337 writes the 2.1.334 snapshot CODE byte-for-byte (five live
+ // snapshots from three host processes on 2026-12-05 hash to the same digest).
+ 'claude-2.1.337-git-bash-stdin-carrier-v1':Object.freeze({sha256:'3dfdcf92dd2fbf63d2a44cdf6be7c93c7897fcdf75b12be4c6747b6f0f8f7014',code_profile:'claude-2.1.337-bash-rg-claude-exe-pkill-path-v1'}),
 });
 const CLAUDE_2133_WIN_EXE=/'([A-Za-z]:\\[^'\r\n\x00-\x1f\x7f`$]*)'/g,CLAUDE_2133_MSYS_EXE=/(?<=(?:-x |ARGV0=rg ))\/[A-Za-z]\/[A-Za-z0-9_.@/+~-]+(?=[ \n])/g;
 function claude2133SnapshotCode(lines){
@@ -1444,10 +1447,48 @@ function calculatePrepareBudget(unitCeilingMs,env){
 }
 function prepareBudgetForFacts(facts){return calculatePrepareBudget(api('worker-timeout').ceilingFromRoute(facts.route).ms,process.env);}
 // Each reviewed host version maps to exactly one wrapper/snapshot profile.
-const REVIEWED_PREPARE_PROFILES=Object.freeze({__proto__:null,'2.1.322':'claude-2.1.322-git-bash-three-shell-v1','2.1.333':'claude-2.1.333-git-bash-three-shell-v1','2.1.334':'claude-2.1.334-git-bash-three-shell-v1'});
+const REVIEWED_PREPARE_PROFILES=Object.freeze({__proto__:null,'2.1.322':'claude-2.1.322-git-bash-three-shell-v1','2.1.333':'claude-2.1.333-git-bash-three-shell-v1','2.1.334':'claude-2.1.334-git-bash-three-shell-v1','2.1.337':'claude-2.1.337-git-bash-stdin-carrier-v1'});
 // The Bash wrapper shape each reviewed profile observes. Claude 2.1.334 kept
 // the 2.1.333 wrapper byte-for-byte; only its shell snapshot CODE changed.
-const REVIEWED_PREPARE_WRAPPERS=Object.freeze({__proto__:null,'claude-2.1.322-git-bash-three-shell-v1':'claude-2.1.322-git-bash-three-shell-v1','claude-2.1.333-git-bash-three-shell-v1':'claude-2.1.333-git-bash-three-shell-v1','claude-2.1.334-git-bash-three-shell-v1':'claude-2.1.333-git-bash-three-shell-v1'});
+const REVIEWED_PREPARE_WRAPPERS=Object.freeze({__proto__:null,'claude-2.1.322-git-bash-three-shell-v1':'claude-2.1.322-git-bash-three-shell-v1','claude-2.1.333-git-bash-three-shell-v1':'claude-2.1.333-git-bash-three-shell-v1','claude-2.1.334-git-bash-three-shell-v1':'claude-2.1.333-git-bash-three-shell-v1','claude-2.1.337-git-bash-stdin-carrier-v1':'claude-2.1.337-git-bash-stdin-carrier-v1'});
+// Claude 2.1.337 no longer puts the command body in argv: every one of the three
+// Git-Bash shells receives this fixed stub, and the body (snapshot source, TEMP,
+// session exports, the command and the cwd file) arrives on stdin. The stub
+// carries no session datum, so it is pinned byte-for-byte. What argv used to
+// prove about the body is replaced by measureCarrierSnapshots (snapshot CODE)
+// and the PreToolUse/PostToolUse command grammar and binding, which apply to
+// every profile. TEMP, the cwd file and the in-body session exports are not
+// observable under this carrier and are not claimed.
+const STDIN_CARRIER_WRAPPERS=Object.freeze({__proto__:null,
+ 'claude-2.1.337-git-bash-stdin-carrier-v1':Object.freeze({sha256:'5a78c963f5f4f0f77b5f10ad8aa0555a84a2c2d35976ab146797b56d4e409fe9',stub:"(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) && \\builtin printf . >> \"$__CLAUDE_MARK_PATH\" && IFS= \\builtin read -r -d '' __claude_bytes && [[ $__claude_bytes == [0-9][0-9][0-9][0-9][0-9] ]] && LC_ALL=C IFS= \\builtin read -r -N \"$__claude_bytes\" __claude_line && \\builtin printf . >> \"$__CLAUDE_MARK_PATH\" || { \\builtin echo 'This command did not run. The shell stopped waiting. Run it again.'; \\builtin exit 126; }; SECONDS=0; eval \"\\builtin unset -v __CLAUDE_MARK_PATH __claude_bytes __claude_line; $__claude_line\""}),
+});
+function assertStdinCarrierStub(profile,body){
+ const reviewed=STDIN_CARRIER_WRAPPERS[profile];
+ if(!reviewed||typeof body!=='string'||body!==reviewed.stub||hash(Buffer.from(body))!==reviewed.sha256)fail('native-host-prepare-shell-wrapper-unsupported');
+ return reviewed;
+}
+// The stdin carrier hides which snapshot the shell sources. The host creates
+// its snapshot after its own start and has sourced it before this prepare ran,
+// so it is one of the snapshots stamped at or after the host start. Every such
+// candidate must pass the version's reviewed CODE; any other file, or none at
+// all, refuses. A concurrent later session of another version also refuses.
+const MAX_CARRIER_SNAPSHOTS=32,FILETIME_UNIX_EPOCH=116444736000000000n;
+function hostStartMs(started){
+ if(typeof started!=='string'||!/^\d{1,20}$/.test(started))fail('native-host-prepare-snapshot-unsupported');
+ const ft=BigInt(started);if(ft<=FILETIME_UNIX_EPOCH)fail('native-host-prepare-snapshot-unsupported');return Number((ft-FILETIME_UNIX_EPOCH)/10000n);
+}
+function measureCarrierSnapshots(profile,enrollment){
+ const snapshots=physical(path.join(liveRuntimeHome(),'shell-snapshots'),true),since=hostStartMs(enrollment.bootstrap.started),roots=rootList(contextFacts(enrollment.context));
+ const NAME=/^snapshot-bash-(\d{13})-[A-Za-z0-9]{6}\.sh$/;let names;try{names=fs.readdirSync(snapshots);}catch{fail('native-host-prepare-snapshot-unsupported');}
+ const candidates=names.map(name=>[name,NAME.exec(name)]).filter(([,m])=>m&&Number(m[1])>=since).map(([name])=>name).sort();
+ if(!candidates.length||candidates.length>MAX_CARRIER_SNAPSHOTS)fail('native-host-prepare-snapshot-unsupported');
+ return candidates.map(name=>{
+  const file=path.join(snapshots,name);if(roots.some(root=>inside(root,file)))fail('native-host-prepare-wrapper-path');physical(file);
+  const before=fs.statSync(file),facts=validateObservedPrepareSnapshot(read(file,65536),profile);
+  if(facts.rg_fallback_exe!==undefined)binaryPin(facts.rg_fallback_exe,enrollment.bootstrap.exe_sha256);
+  return {file,profile,dev:String(before.dev),ino:String(before.ino),...facts};
+ });
+}
 // A version hint can only deny early. It is never host observation/admission.
 function assertReviewedPrepareVersion(version) {
  if(version===undefined||version==='')fail('native-host-prepare-version-missing');
@@ -1473,20 +1514,22 @@ function measureOriginalPrepare(enrollment,inputFile){
  const proof={context:enrollment.context,input:physical(inputFile),input_sha256:hash(read(inputFile)),node_exe:physical(parent.exe),node_pid:parent.pid,node_started:parent.started,argv_sha256:nativeDigest(expected),source_sha256:hash(read(__filename)),binding_sha256:originalPrepareBinding(facts),prepare_timeout_ms:prepareBudgetForFacts(facts).prepare_timeout_ms,session_exports:canonicalPrepareSessionExports(facts.actor,enrollment.bootstrap),consumed:false};
  // Measure every still-live shell between the original prepare and Claude.
  // Only the original direct literal, or exactly an observed three-shell
- // Claude 2.1.322/2.1.333/2.1.334 Git-Bash wrapper, is supported. Unknown wrappers still refuse.
+ // Claude 2.1.322/2.1.333/2.1.334 Git-Bash wrapper, or the 2.1.337 stdin carrier, is supported. Unknown wrappers still refuse.
  const shells=[];let cursor=parent.ppid;while(cursor!==enrollment.bootstrap.pid&&shells.length<4){const shell=liveProcess(cursor);if(!['bash.exe','sh.exe'].includes(path.basename(shell.exe).toLowerCase())||hash(shell.sid)!==enrollment.bootstrap.sid_sha256)fail('native-host-prepare-shell-wrapper-unsupported');shells.push(shell);cursor=shell.ppid;}
  if(cursor!==enrollment.bootstrap.pid||![1,3].includes(shells.length))fail('native-host-prepare-shell-wrapper-unsupported');
  let snapshot=null;if(shells.length===1){assertClosedPrepareShell(shells[0].command_line,proof);}else{
   if(process.platform!=='win32')fail('native-host-prepare-shell-wrapper-unsupported');const gitRoot=path.resolve(path.dirname(shells[2].exe),'..'),outer=path.join(gitRoot,'bin','bash.exe'),inner=path.join(gitRoot,'usr','bin','bash.exe');
-  let selected=null;for(let i=0;i<shells.length;i++){const shell=shells[i],args=liveArgv(shell.command_line);if(initialPathKey(shell.exe)!==initialPathKey(i===2?outer:inner)||args.length!==3||initialPathKey(args[0])!==initialPathKey(shell.exe)||args[1]!=='-c')fail('native-host-prepare-shell-wrapper-unsupported');const current=parseObservedPrepareBody(args[2],proof);if(selected&&nativeDigest(current)!==nativeDigest(selected))fail('native-host-prepare-shell-wrapper-unsupported');selected=current;}
+  if(!Object.hasOwn(REVIEWED_PREPARE_WRAPPERS,reviewedPrepare.profile))fail('native-host-prepare-shell-wrapper-unsupported');const carrier=Object.hasOwn(STDIN_CARRIER_WRAPPERS,REVIEWED_PREPARE_WRAPPERS[reviewedPrepare.profile]);
+  let selected=null;for(let i=0;i<shells.length;i++){const shell=shells[i],args=liveArgv(shell.command_line);if(initialPathKey(shell.exe)!==initialPathKey(i===2?outer:inner)||args.length!==3||initialPathKey(args[0])!==initialPathKey(shell.exe)||args[1]!=='-c')fail('native-host-prepare-shell-wrapper-unsupported');if(carrier){assertStdinCarrierStub(REVIEWED_PREPARE_WRAPPERS[reviewedPrepare.profile],args[2]);continue;}const current=parseObservedPrepareBody(args[2],proof);if(selected&&nativeDigest(current)!==nativeDigest(selected))fail('native-host-prepare-shell-wrapper-unsupported');selected=current;}
+  if(carrier){snapshot=measureCarrierSnapshots(reviewedPrepare.profile,enrollment);proof.wrapper={profile:reviewedPrepare.profile,carrier:'stdin',stub_sha256:STDIN_CARRIER_WRAPPERS[REVIEWED_PREPARE_WRAPPERS[reviewedPrepare.profile]].sha256,snapshot_candidates:snapshot.map(v=>({sha256:v.sha256,bytes:v.bytes}))};}else{
   // The observed wrapper must be the profile reviewed for the measured host version.
   if(!Object.hasOwn(REVIEWED_PREPARE_WRAPPERS,reviewedPrepare.profile)||selected.profile!==REVIEWED_PREPARE_WRAPPERS[reviewedPrepare.profile])fail('native-host-prepare-shell-wrapper-unsupported');
   // The snapshot CODE is checked under the version's own profile, not the wrapper's.
-  snapshot=measureObservedPrepareFiles({...selected,profile:reviewedPrepare.profile},enrollment);proof.wrapper={profile:reviewedPrepare.profile,snapshot_sha256:snapshot.sha256,snapshot_bytes:snapshot.bytes};
+  snapshot=measureObservedPrepareFiles({...selected,profile:reviewedPrepare.profile},enrollment);proof.wrapper={profile:reviewedPrepare.profile,snapshot_sha256:snapshot.sha256,snapshot_bytes:snapshot.bytes};}
  }
  const host=liveProcess(cursor);if(host.started!==enrollment.bootstrap.started||hash(host.sid)!==enrollment.bootstrap.sid_sha256)fail('native-host-original-prepare-ancestry');binaryPin(host.exe,enrollment.bootstrap.exe_sha256);
  for(const shell of shells){const now=liveProcess(shell.pid);if(now.started!==shell.started||now.ppid!==shell.ppid||now.sid!==shell.sid||now.exe!==shell.exe||now.command_line!==shell.command_line)fail('native-host-original-prepare-ancestry');}
- if(snapshot)assertObservedPrepareFilesCurrent(snapshot);return proof;
+ if(snapshot)for(const measured of [].concat(snapshot))assertObservedPrepareFilesCurrent(measured);return proof;
 }
 function originalOwnerChannel(context,host,inputFile){const enrollment=hostWitnesses.get(host);if(!enrollment||enrollment.context!==context)fail('native-host-host-witness-required');if(enrollment.live)enrollment.originalPrepare=measureOriginalPrepare(enrollment,inputFile);return createOwnedChannel(context,host);}
 function assertOriginalPreparePost(witness,context,post){

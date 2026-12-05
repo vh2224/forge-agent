@@ -70,7 +70,7 @@ The phase-specific bounds are unchanged by this document: 20 s for initial conne
 
 Start a fresh interactive Claude session with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` set in the environment or in the `env` object in Claude settings.
 If foreground cannot be established, preparation refuses before it opens the relay or protected owner activity.
-The Windows Bash wrapper requires separate review and observation as described above. Compatibility with Claude 2.1.337 requires separate validation.
+The Windows Bash wrapper requires separate review and observation as described above. Claude 2.1.337 moves the command body of that wrapper to stdin; its reviewed stdin-carrier profile is described in `docs/DECISIONS-LOG.md` (2026-12-05). A live Native dispatch on 2.1.337 still requires separate validation.
 
 Resolve the Node executable, current Core scripts and input file to physical absolute paths before opening the window. Create the closed selector/verification input in a separate already-completed operation. Preparation does not accept an approval flag or arbitrary callback, create another BEGIN, or choose a different unit. Invoke one literal Bash command, substituting all three observed absolute values before the call:
 
