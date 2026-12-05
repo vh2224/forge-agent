@@ -960,7 +960,7 @@ function clientAgentInput(ref,raw,who){
  const fullFile=path.join(dir,p.sealed_file);liveACL(fullFile);const fullBytes=read(fullFile,LIMIT.body);if(fullBytes.length!==p.sealed_bytes||hash(fullBytes)!==p.sealed_sha256)fail('native-host-agent-input-file-changed');
  const sealed=parse(fullBytes,LIMIT.body);closed(sealed,['schema_version','dispatch_id','tool','arguments','invocation_sha256','binding'],'native-host-agent-input-seal');
  if(sealed.schema_version!==1||sealed.dispatch_id!==ref.dispatch_id||sealed.tool!=='Agent'||digest(raw.tool_input)!==p.raw_arguments_sha256||digest(sealed.arguments)!==p.effective_arguments_sha256)fail('native-host-agent-input-arguments');
- closed(sealed.arguments,['description','subagent_type','prompt','model','effort'],'native-host-agent-input-arguments');
+ closed(sealed.arguments,['description','subagent_type','prompt','model','effort',...(Object.hasOwn(sealed.arguments,'run_in_background')?['run_in_background']:[])],'native-host-agent-input-arguments');if(Object.hasOwn(sealed.arguments,'run_in_background')&&sealed.arguments.run_in_background!==false)fail('native-host-agent-input-arguments');
  const projection={kind:'native-host-agent-materialization-v1',nonce:p.nonce,pointer_sha256:hash(bytes),tool_use_id:id(raw.tool_use_id),raw_arguments_sha256:p.raw_arguments_sha256,effective_arguments_sha256:p.effective_arguments_sha256,effective_arguments:structuredClone(sealed.arguments)};
  if(json({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',permissionDecisionReason:'Native files profile admitted',updatedInput:projection.effective_arguments}}).length>LIMIT.body)fail('native-host-agent-input-bound');return projection;
 }

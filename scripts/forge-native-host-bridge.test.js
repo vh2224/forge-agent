@@ -716,7 +716,7 @@ async function assertAgentMaterializationData(){
   const wire=a.issueAgentWire(row,full),raw={tool_name:'Agent',tool_use_id:'agent-data-id',tool_input:wire},who={parent:{pid:101,started:'1000'}};
   assert(wire.prompt.length<128);assert.equal(full.prompt.length,41477);assert.equal(protectCalls,0);assert.equal(hash(fs.readFileSync(sealedFile)),row.agentWire.pointer.sealed_sha256);
   const projection=a.clientAgentInput(ref,raw,who);assert.deepEqual(projection.effective_arguments,full);assert.notEqual(projection.raw_arguments_sha256,projection.effective_arguments_sha256);assert.deepEqual(a.checkedAgentProjection(row,'pre',raw,projection),projection);
-  assert.equal(Object.hasOwn(wire,'run_in_background'),false,'foreground default is never sealed: Claude Code 2.1.333 Agent has no run_in_background parameter');
+  assert.equal(Object.hasOwn(wire,'run_in_background'),false,'a host-background-disabled seal carries no run_in_background (the host removes the parameter)');
   assert.throws(()=>a.clientAgentInput(ref,{...raw,tool_input:{...wire,run_in_background:'false'}},who),e=>e.code==='native-host-agent-input-arguments','a host-coerced string mode never matches the sealed wire');
   // Original client validator and relay, with filesystem pointer/seal bytes.
   // Stop at net.connect: this proves client ordering/retry, not server admission.
