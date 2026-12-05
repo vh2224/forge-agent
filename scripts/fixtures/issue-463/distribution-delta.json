@@ -901,9 +901,9 @@
     },
     "scripts/forge-native-host-bridge.test.js": {
       "before": null,
-      "after": "ae123ec8c6e1b1fffddaa59a4228838462d4102cfb283bdaaf34d2920954d73c",
+      "after": "eee147cf5006336dc5f62acda0fbb77384dd35533908d17119bba9fd19d42e09",
       "attributed_before": null,
-      "attributed_after": "ae123ec8c6e1b1fffddaa59a4228838462d4102cfb283bdaaf34d2920954d73c",
+      "attributed_after": "eee147cf5006336dc5f62acda0fbb77384dd35533908d17119bba9fd19d42e09",
       "before_gzip_base64": null
     },
     "scripts/forge-native-host-profile.js": {
