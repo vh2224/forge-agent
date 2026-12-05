@@ -207,6 +207,7 @@ function buildNativeHostIntent(input, host, dispatch) {
     if (!facts || facts.profile_id !== profile.LIVE_PROFILE_ID || facts.tool !== 'Agent'
         || facts.agent_type !== 'forge-native-files' || facts.execution_admitted !== false
         || facts.effort_transport !== 'agent-argument'
+        || !['host-background-disabled', 'sealed-argument'].includes(facts.foreground_transport)
         || typeof facts.source_fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(facts.source_fingerprint)) {
       return refusal(host, 'native-host-intent-facts', 'The genuine profile did not return the closed file-worker intent.');
     }
@@ -236,8 +237,10 @@ function buildNativeHostIntent(input, host, dispatch) {
   }
   const args = { description: 'Forge ' + unitType + ': ' + unitId,
     subagent_type: agentType, prompt, model: alias, effort };
-  // The original authenticated Pre/Agent must prove background tasks disabled.
-  // Claude Code 2.1.333 exposes no run_in_background parameter to seal.
+  // Foreground proof: either the host has background tasks disabled (proved by
+  // the original authenticated Pre/Agent), or the Agent exposes
+  // run_in_background and the explicit false is sealed with the arguments.
+  if (facts.foreground_transport === 'sealed-argument') args.run_in_background = false;
   const telemetry = baseTelemetry(dispatch, alias, effort, { source: 'genuine-native-host-intent' });
   telemetry.effort_transport = 'native-argument';
   telemetry.effort_transport_value = effort;

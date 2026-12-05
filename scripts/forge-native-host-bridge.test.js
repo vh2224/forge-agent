@@ -344,7 +344,7 @@ async function assertReadClientSerializationData() {
  const finishServer=s=>{if(!s.closed){s.closed=true;s.emit('close');}};
  const nextEnd=()=>endings.length?Promise.resolve(endings.shift()):new Promise(resolve=>endWaiters.push(resolve));
  const server=new EventEmitter(),row={enrollment:{live:true},liveSequence:0,activity:{assertIngressCurrent(){trace.push('ingress');}}};server.listen=()=>server;
- const sc={Buffer,crypto,path,LIVE_DOMAIN:'DATA-domain',LIVE_PHASES:['pre','post','stop'],LIMIT:{body:2048,header:4096},json:v=>Buffer.from(JSON.stringify(v)+'\n'),parse:b=>JSON.parse(b.toString('utf8')),hash,nativeDigest:digest,net:{createServer(fn){connectServer=fn;return server;}},endpoint:()=>ref.endpoint,
+ const sc={nonfatalUnsealedHookRefusals:new WeakSet(),Buffer,crypto,path,LIVE_DOMAIN:'DATA-domain',LIVE_PHASES:['pre','post','stop'],LIMIT:{body:2048,header:4096},json:v=>Buffer.from(JSON.stringify(v)+'\n'),parse:b=>JSON.parse(b.toString('utf8')),hash,nativeDigest:digest,net:{createServer(fn){connectServer=fn;return server;}},endpoint:()=>ref.endpoint,
   currentChannel:()=>trace.push('channel'),currentLiveBinding:()=>binding,liveKey:()=>Buffer.from(key),macLive:auth.macLive,checkLiveMac:auth.checkLiveMac,closed:(v,ks,code)=>{if(Object.keys(v).sort().join(',')!==ks.slice().sort().join(','))throw Object.assign(Error(code),{code});},fail:code=>{throw Object.assign(Error(code),{code});},safeError:auth.safeError,
   livePrechallengeStamp:()=>null,beginLivePrechallenge:()=>null,measureLivePrechallenge:(o,k,fn)=>fn(),finishLivePrechallenge:()=>{},verifyLiveSender:()=>trace.push('sender'),checkedAgentProjection:()=>undefined,retainLiveObservation:()=>{profileCalls++;trace.push('retain');return{};},liveControlCommands:()=>({accept:'DATA-accept',replay:'DATA-replay'}),checkpoint:()=>trace.push('failed-checkpoint'),liveHookOutput:()=>({}),waitForCompletion:()=>assert.fail('Read-only transactions cannot enter completion pending'),sendLiveReady:()=>assert.fail('Read-only data is not ready authority'),
   reply(s,v){if(v.ack==='live-retained'&&!probeOnce){probeOnce=true;const probe=make(),denied=make();probe.write=b=>{probe.frame=JSON.parse(b)};probe.end=()=>probe;denied.write=b=>{denied.frame=JSON.parse(b)};denied.end=()=>denied;connectServer(probe);probe.emit('data',Buffer.from('{"protocol_version":1,"kind":"live-hook","phase":"pre"}\n'));assert.equal(probe.frame.kind,'native-host-live-challenge','actual closure frees admission BEFORE ACK write');finishServer(s);connectServer(denied);denied.emit('data',Buffer.from('{"protocol_version":1,"kind":"live-hook","phase":"pre"}\n'));assert.equal(denied.frame.ack,'refused','old close cannot clear the new socket active slot');finishServer(denied);finishServer(probe);}s.write(Buffer.from(JSON.stringify(v)+'\n'));}};
@@ -507,7 +507,7 @@ async function assertLiveIPCTimeoutDiagnostics(){
  {let now=0;auth.withPrechallengeClockForData(()=>now,()=>{
   const clock=socketClock(),first=clock.socket,busy=socketClock().socket,server=new EventEmitter(),row={enrollment:{live:true},directory:'DATA-channel',sequence:0,counts:{evidence:0,candidate:0},dedup:new Map(),checkpointCount:0,lastCheckpoint:null},calls={header:0,binding:0,key:0,writes:0,context:0};let connected;
   server.listen=()=>server;const rows=[],timing={livePrechallengeStamp:auth.livePrechallengeStamp,beginLivePrechallenge:auth.beginLivePrechallenge,measureLivePrechallenge:auth.measureLivePrechallenge,finishLivePrechallenge:auth.finishLivePrechallenge,withLivePrechallengeTiming:auth.withLivePrechallengeTiming};
-  const context={Buffer,crypto,path,LIVE_DOMAIN:'fixture-domain',LIVE_PHASES:['pre','post','stop'],LIMIT:{body:2048,header:4096,evidence:1024,terminal:65536},...timing,json:value=>Buffer.from(JSON.stringify(value)+'\n'),parse:bytes=>JSON.parse(bytes.toString('utf8')),hash,digest,nativeDigest:digest,
+  const context={nonfatalUnsealedHookRefusals:new WeakSet(),Buffer,crypto,path,LIVE_DOMAIN:'fixture-domain',LIVE_PHASES:['pre','post','stop'],LIMIT:{body:2048,header:4096,evidence:1024,terminal:65536},...timing,json:value=>Buffer.from(JSON.stringify(value)+'\n'),parse:bytes=>JSON.parse(bytes.toString('utf8')),hash,digest,nativeDigest:digest,
    net:{createServer(fn){connected=fn;return server;}},endpoint:()=> 'DATA-pipe',currentChannel(){calls.header++;now+=11;},currentLiveBinding(){calls.binding++;now+=13;return{attempt_id:'DATA-attempt'};},liveKey(){calls.key++;now+=17;return Buffer.from(keyBytes);},macLive:auth.macLive,safeError:auth.safeError,
    closed:(value,fields,code)=>{if(Object.keys(value).sort().join(',')!==fields.slice().sort().join(','))throw Object.assign(Error(code),{code});},fail:code=>{throw Object.assign(Error(code),{code});},reply:(socket,value)=>socket.write(Buffer.from(JSON.stringify(value)+'\n')),contextFacts(){calls.context++;return{DATA:true};},id:()=>{},
    writeImmutable(r,role,file,bytes){assert.equal(r,row);calls.writes++;rows.push({role,file,value:JSON.parse(Buffer.from(bytes).toString('utf8'))});return{file,sha256:hash(bytes)};}};
@@ -528,7 +528,7 @@ async function assertLiveIPCTimeoutDiagnostics(){
  for(const state of ['post-late-ack','pre-late-ack','bad-mac','bad-binding','stop-unchanged','post-timeout']){
   const phase=state.startsWith('pre-')?'pre':state==='stop-unchanged'?'stop':'post',clock=socketClock(),{socket,calls,writes}=clock,keys=[],binding={attempt_id:'fixture-attempt',dispatch_id:'fixture-dispatch'},row={liveSequence:0,activity:{assertIngressCurrent(){calls.push('ingress');}}};
   socket.setTimeout(20000,()=>socket.destroy());const initialCallback=clock.callback;
-  const context={Buffer,crypto,measureLivePrechallenge:auth.measureLivePrechallenge,finishLivePrechallenge:auth.finishLivePrechallenge,LIVE_DOMAIN:'fixture-domain',LIVE_PHASES:['pre','post','stop'],LIMIT:{body:2048,header:4096},json:value=>Buffer.from(JSON.stringify(value)+'\n'),parse:bytes=>JSON.parse(bytes.toString('utf8')),hash,nativeDigest:digest,
+  const context={nonfatalUnsealedHookRefusals:new WeakSet(),Buffer,crypto,measureLivePrechallenge:auth.measureLivePrechallenge,finishLivePrechallenge:auth.finishLivePrechallenge,LIVE_DOMAIN:'fixture-domain',LIVE_PHASES:['pre','post','stop'],LIMIT:{body:2048,header:4096},json:value=>Buffer.from(JSON.stringify(value)+'\n'),parse:bytes=>JSON.parse(bytes.toString('utf8')),hash,nativeDigest:digest,
    currentChannel:r=>{assert.equal(r,row);calls.push('channel');},currentLiveBinding:r=>{assert.equal(r,row);return binding;},liveKey:r=>{assert.equal(r,row);const key=Buffer.from(keyBytes);keys.push(key);return key;},macLive:auth.macLive,checkLiveMac:(key,value,mac)=>{auth.checkLiveMac(key,value,mac);calls.push('envelope-authenticated');},
    closed:(value,fields,code)=>{if(!value||Object.keys(value).sort().join(',')!==fields.slice().sort().join(','))throw Object.assign(Error(code),{code});},fail:code=>{throw Object.assign(Error(code),{code});},reply:(target,value)=>{assert.equal(target,socket);socket.write(Buffer.from(JSON.stringify(value)+'\n'));},
    verifyLiveSender:(r,sender,p)=>{assert.equal(r,row);assert.equal(p,phase);calls.push('sender');clock.advance(state==='post-timeout'?180000:state.endsWith('late-ack')?100000:0);},checkedAgentProjection:(r,p,raw,projection)=>{assert.equal(r,row);assert.equal(p,phase);assert.equal(projection,undefined);return undefined;},
@@ -555,7 +555,7 @@ async function assertLiveIPCTimeoutDiagnostics(){
    function consume(ms){assert(Number.isSafeInteger(ms)&&ms>=0);serverBusy=true;wall+=ms;serverNow=wall;clientNow=wall;maybeClientTimeout();serverBusy=false;}
    function socket(side,self,peer){Object.assign(self,{destroyed:false,ended:false});self.on('error',()=>{});self.setTimeout=(ms,fn)=>{assert([0,20000,60000,180000].includes(ms));arms[side].push(ms);if(fn!==undefined){if(side==='client')clientTimer=fn;else serverTimer=fn;}const cb=side==='client'?clientTimer:serverTimer;assert.equal(typeof cb,'function');if(side==='client')clientDeadline=ms===0?Infinity:clientNow+ms;else serverDeadline=ms===0?Infinity:serverNow+ms;return self;};self.write=data=>{if(self.destroyed)return false;const copy=Buffer.from(data);later(side==='client'?'server':'client',()=>{if(peer.destroyed||peer.ended)return;if(side==='client'&&serverDeadline!==Infinity)serverDeadline=serverNow+arms.server.at(-1);if(side==='server'&&clientDeadline!==Infinity)clientDeadline=clientNow+arms.client.at(-1);peer.emit('data',copy);});return true;};self.destroy=error=>{if(self.destroyed)return self;self.destroyed=true;trace.push(side+'-destroy');if(error)self.emit('error',error);self.emit('close');later(side==='client'?'server':'client',()=>{if(!peer.destroyed){peer.destroyed=true;peer.emit('close');}});return self;};self.end=()=>{if(self.ended)return self;self.ended=true;self.emit('close');later(side==='client'?'server':'client',()=>{if(!peer.destroyed){peer.destroyed=true;peer.emit('close');}});return self;};}
    socket('client',client,serverSocket);socket('server',serverSocket,client);let connect;listener.listen=()=>listener;
-   const serverContext={Buffer,crypto,path,LIVE_DOMAIN:'fixture-domain',LIVE_PHASES:['pre','post','subagent-start','subagent-stop','stop'],LIMIT:{body:2048,header:4096},json:v=>Buffer.from(JSON.stringify(v)+'\n'),parse:b=>JSON.parse(b.toString('utf8')),hash,nativeDigest:digest,
+   const serverContext={nonfatalUnsealedHookRefusals:new WeakSet(),Buffer,crypto,path,LIVE_DOMAIN:'fixture-domain',LIVE_PHASES:['pre','post','subagent-start','subagent-stop','stop'],LIMIT:{body:2048,header:4096},json:v=>Buffer.from(JSON.stringify(v)+'\n'),parse:b=>JSON.parse(b.toString('utf8')),hash,nativeDigest:digest,
     net:{createServer(fn){connect=fn;return listener;}},endpoint:()=> 'DATA-pipe',livePrechallengeStamp:()=>null,beginLivePrechallenge:()=>null,measureLivePrechallenge:(s,p,fn)=>fn(),finishLivePrechallenge:()=>{},
     currentChannel(){trace.push('channel');if(state==='late-handshake'&&!authenticated)consume(4976);},currentLiveBinding(){if(authenticated&&state==='lease-drift')throw Object.assign(Error('DATA-lease-expired'),{code:'DATA-lease-expired'});if(!authenticated)consume(state==='initial-cap'?60001:state==='late-handshake'?14435:4801);return state==='bad-binding'?{...binding,window_sha256:'DATA-changed'}:binding;},liveKey(){if(!authenticated){consume(state==='late-handshake'?1026:939);if(state==='late-handshake')consume(8);}return Buffer.from(keyBytes);},macLive:auth.macLive,checkLiveMac:(key,v,mac)=>{auth.checkLiveMac(key,v,mac);authenticated=true;trace.push('server-MAC');},
     closed:(value,fields,code)=>{if(Object.keys(value).sort().join(',')!==fields.slice().sort().join(','))throw Object.assign(Error(code),{code});},fail:code=>{throw Object.assign(Error(code),{code});},reply:(s,v)=>{if(v.kind==='native-host-live-challenge'&&state==='bad-challenge-MAC')v={...v,server_mac:'0'.repeat(64)};if(v.ack==='live-retained')trace.push('server-ACK');s.write(Buffer.from(JSON.stringify(v)+'\n'));},safeError:auth.safeError,
@@ -592,12 +592,38 @@ async function assertLiveIPCTimeoutDiagnostics(){
 async function assertSynchronousPreludeWiring(){
  const Module=require('node:module'),filename=require.resolve('./forge-native-host-bridge'),raw=fs.readFileSync(filename,'utf8'),copy=new Module(filename+'#closed-prelude-data',module);copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
  const requestHandle={},profileHandle={},request={test_only:true},options={},calls=[],sentinel=Object.assign(new Error('TEST_STOP_BEFORE_NATIVE_RUN'),{code:'TEST_STOP_BEFORE_NATIVE_RUN'}),actualRequire=copy.require.bind(copy);
- copy.require=name=>name==='./forge-native-host-request'?{runSynchronousReadPrelude(h,p,kind){assert.equal(h,requestHandle);assert.equal(p,profileHandle);assert.equal(kind,'execute-owner-preflight');calls.push(kind);return{request,options};}}:name==='./forge-native-host-profile'?{}:name==='./forge-native-execution'?{}:name==='./forge-protected-owner-activity'?{async withNativeExecutionActivity(r,p){assert.equal(r,request);assert.equal(p,profileHandle);assert(options.lifecycle?.journal);assert.equal(typeof options.lifecycle.adapter.subscribe,'function');calls.push('activity');throw sentinel;}}:actualRequire(name);
- copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__preludeExecuteOwner=executeOwner;\n',filename);
- await assert.rejects(copy.exports.__preludeExecuteOwner({requestHandle,profile:profileHandle,directory:path.dirname(filename),attempt:'TEST-ONLY'}),e=>e===sentinel);
- assert.deepEqual(calls,['execute-owner-preflight','activity']);
+ const unavailable=Object.assign(new Error('Foreground unavailable'),{code:'native-host-foreground-unavailable',stage:'native-host-profile'});
+ let preflightRefusal;
+ copy.require=name=>name==='./forge-native-host-request'?{runSynchronousReadPrelude(h,p,kind){assert.equal(h,requestHandle);assert.equal(p,profileHandle);assert.equal(kind,'execute-owner-preflight');calls.push(kind);if(preflightRefusal)throw preflightRefusal;return{request,options};}}:name==='./forge-native-host-profile'?{}:name==='./forge-native-execution'?{}:name==='./forge-protected-owner-activity'?{async withNativeExecutionActivity(r,p){assert.equal(r,request);assert.equal(p,profileHandle);assert(options.lifecycle?.journal);assert.equal(typeof options.lifecycle.adapter.subscribe,'function');calls.push('activity');throw sentinel;}}:actualRequire(name);
+ copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__preludeData={startOwnerExecution,safeError,observeStartup:(listen,store)=>{startServer=listen;checkpoint=store;}};\n',filename);
+ const {startOwnerExecution,safeError,observeStartup}=copy.exports.__preludeData;
+ const row={requestHandle,profile:profileHandle,directory:path.dirname(filename),attempt:'TEST-ONLY'};
+ observeStartup(actual=>{
+  assert.equal(actual,row);
+  calls.push('relay-listen');
+  const server=new (require('node:events').EventEmitter)();
+  queueMicrotask(()=>server.emit('listening'));
+  return server;
+ },(actual,phase)=>{
+  assert.equal(actual,row);
+  assert.equal(phase,'prepared');
+  calls.push('prepared-checkpoint');
+ });
+ await assert.rejects(startOwnerExecution(row),e=>e===sentinel);
+ assert.deepEqual(calls,['execute-owner-preflight','relay-listen','prepared-checkpoint','activity']);
+ calls.length=0;
+ preflightRefusal=unavailable;
+ await assert.rejects(startOwnerExecution(row),error=>{
+  assert.equal(error,unavailable);
+  const diagnostic=safeError(error);
+  assert.equal(diagnostic.code,'native-host-foreground-unavailable');
+  assert.equal(diagnostic.provider_called,false);
+  assert.match(diagnostic.guidance,/CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1/);
+  return true;
+ });
+ assert.deepEqual(calls,['execute-owner-preflight'],'a refused preflight opens neither the relay nor the activity');
  assert.equal(hash(fs.readFileSync(filename)),hash(raw));
- console.log('PASS bridge closed synchronous preflight wiring before activity/native.run; TEST DATA only');
+ console.log('PASS bridge closed synchronous preflight before relay and activity; TEST DATA only');
 }
 
 // Private Module DATA exercises the original spool functions. These rows are
@@ -738,7 +764,7 @@ async function assertAgentMaterializationData(){
   const wire=a.issueAgentWire(row,full),raw={tool_name:'Agent',tool_use_id:'agent-data-id',tool_input:wire},who={parent:{pid:101,started:'1000'}};
   assert(wire.prompt.length<128);assert.equal(full.prompt.length,41477);assert.equal(protectCalls,0);assert.equal(hash(fs.readFileSync(sealedFile)),row.agentWire.pointer.sealed_sha256);
   const projection=a.clientAgentInput(ref,raw,who);assert.deepEqual(projection.effective_arguments,full);assert.notEqual(projection.raw_arguments_sha256,projection.effective_arguments_sha256);assert.deepEqual(a.checkedAgentProjection(row,'pre',raw,projection),projection);
-  assert.equal(Object.hasOwn(wire,'run_in_background'),false,'foreground default is never sealed: Claude Code 2.1.333 Agent has no run_in_background parameter');
+  assert.equal(Object.hasOwn(wire,'run_in_background'),false,'a host-background-disabled seal carries no run_in_background (the host removes the parameter)');
   assert.throws(()=>a.clientAgentInput(ref,{...raw,tool_input:{...wire,run_in_background:'false'}},who),e=>e.code==='native-host-agent-input-arguments','a host-coerced string mode never matches the sealed wire');
   // Original client validator and relay, with filesystem pointer/seal bytes.
   // Stop at net.connect: this proves client ordering/retry, not server admission.
@@ -994,7 +1020,98 @@ const originalLoad=Module._load;Module._load=function(request,parent,isMain){if(
  }finally{for(const k of Object.keys(process.env))if(!(k in saved))delete process.env[k];Object.assign(process.env,saved);assert.equal(fs.realpathSync.native(lab),lab);assert.equal(path.dirname(lab),base);assert.equal(fs.readFileSync(path.join(lab,'OWNED'),'utf8'),marker);if(fixtureComplete)fs.rmSync(lab,{recursive:true,force:true});else console.error(JSON.stringify({kind:'locator-fixture-retained',directory:lab,owned_marker_verified:true}));}
 }
 
-async function main({partialPublication=false,manifestOnly=false,osFailureOnly=false}={}){
+function fixtureManifestBound(bridgeFile,input,observationFile,limit){
+ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module');
+ assert.deepEqual(process.argv.slice(1),[bridgeFile,'owner','--input',input,'--host-observation',observationFile]);
+ const fixture=path.dirname(input);
+ assert.equal(path.dirname(observationFile),fixture);
+ const marker=JSON.parse(fs.readFileSync(path.join(fixture,'FIXTURE-ORIGIN.json'),'utf8'));
+ assert.equal(marker.kind,'forge-native463-isolated-fixture');assert.equal(marker.root,fixture);
+ const original=Module._extensions['.js'];
+ Module._extensions['.js']=function(module,filename){
+  if(filename!==bridgeFile)return original(module,filename);
+  Module._extensions['.js']=original;
+  const source=fs.readFileSync(filename,'utf8'),selector="function spoolBound(role) { if(role==='native-snapshot')return LIMIT.snapshot;";
+  assert.equal(source.split(selector).length,2);
+  module._compile(source.replace(selector,`${selector} if(role==='native-manifest')return ${limit};`),filename);
+ };
+}
+
+async function assertOversizeManifestOwnerExit(f,input,observationFile,preload){
+ const execution=require('./forge-task-execution'),lease=require('./forge-unit-lease'),windows=require('./forge-owner-transport-window');
+ const controller=require('./forge-unit-controller'),runs=require('./forge-runs');
+ const leaseFile=lease.leaseFile(f.owner,'execute-task/T01'),before=lease.readLease(leaseFile).record;
+ const beginSHA=controller.recordChecksum(controller.lookupRecord(f.owner,'transaction',f.key));
+ const claimSHA=digest(runs.get(f.owner,f.milestone).write_claim);
+ const roots=[f.owner,...f.contract.code_roots.map(row=>row.path)];
+ for(const root of roots){
+  const directory=path.join(root,'.gsd','fixture-census','a'.repeat(35),'b'.repeat(35),'c'.repeat(35));
+  fs.mkdirSync(directory,{recursive:true});
+  for(let index=0;index<80;index++)fs.writeFileSync(path.join(directory,'fixture-'+String(index).padStart(5,'0')+'.txt'),'fixture\n',{flag:'wx'});
+ }
+ const protectedSnapshots=roots.map(root=>execution.protectedSnapshot(root));
+ const bytes=protectedSnapshots.map(snapshot=>Buffer.byteLength(JSON.stringify(snapshot)));
+ const limit=32768;
+ assert(bytes.reduce((total,next)=>total+next,0)>limit&&bytes.every(size=>size<limit));
+ const bridgeFile=require.resolve('./forge-native-host-bridge');
+ const manifestPreload=path.join(path.dirname(input),'manifest-bound-preload.cjs');
+ put(manifestPreload,`(${fixtureManifestBound.toString()})(${[bridgeFile,input,observationFile,limit].map(value=>JSON.stringify(value)).join(',')});\n`);
+ const env={...process.env};
+ for(const key of Object.keys(env))if(['NODE_OPTIONS','NODE_PATH'].includes(key.toUpperCase()))delete env[key];
+ console.log(JSON.stringify({fixture:'owner-manifest-limit',phase:'fork',roots:bytes.length,protected_bytes:bytes,manifest_limit:limit}));
+ const stderrFile=path.join(path.dirname(input),'manifest-owner-stderr');
+ const stderr=fs.openSync(stderrFile,'wx',0o600);
+ let proc;
+ try{
+  proc=cp.fork(bridgeFile,['owner','--input',input,'--host-observation',observationFile],
+   {execArgv:['--require',preload,'--require',manifestPreload],env,stdio:['ignore','ignore',stderr,'ipc'],windowsHide:true});
+ }finally{fs.closeSync(stderr);}
+ let refusal=null,prepared=false;
+ proc.on('message',message=>{
+  if(message?.kind==='prepared'){prepared=true;proc.kill();}
+  if(message?.kind==='refused'){
+   refusal=message;
+   console.log(JSON.stringify({fixture:'owner-manifest-limit',phase:'refused',code:refusal.error?.code,status:refusal.error?.owner_window?.status??'unverified'}));
+   if(refusal.error?.owner_window?.status!=='closed')proc.kill();
+   else if(proc.connected)proc.disconnect();
+  }
+ });
+ let deadline;
+ const result=await new Promise((resolve,reject)=>{
+  proc.once('error',reject);
+  proc.once('exit',(code,signal)=>resolve({code,signal}));
+  deadline=setTimeout(()=>{proc.kill();reject(Object.assign(new Error('fixture owner exit deadline'),{code:'fixture-owner-exit-deadline'}));},240000);
+ }).finally(()=>clearTimeout(deadline));
+ const code=refusal?.error?.code||'no-refusal';
+ assert.deepEqual(result,{code:0,signal:null},code);
+ assert.equal(fs.statSync(stderrFile).size,0);assert.equal(prepared,false);
+ assert.equal(code,'native-host-spool-bound');
+ assert.equal(refusal.error.provider_called,false);
+ assert.equal(refusal.error.spool_diagnostic.role,'native-manifest');
+ assert.equal(refusal.error.spool_diagnostic.bound,limit);
+ assert(refusal.error.spool_diagnostic.bytes>limit);
+ assert.equal(refusal.error.owner_window.status,'closed');
+ assert.equal(refusal.error.owner_window.possible_native_writers,0);
+ assert.match(refusal.error.owner_window.reference,/^native-manifest-size-refused:pre-seal:[a-f0-9]{64}$/);
+ assert.equal(windows.observed(f.owner),null);
+ const after=lease.readLease(leaseFile).record;
+ assert.equal(after.generation,before.generation);
+ assert.equal(after.owner_token,before.owner_token);
+ assert.equal(after.request_id,before.request_id);
+ assert.equal(controller.recordChecksum(controller.lookupRecord(f.owner,'transaction',f.key)),beginSHA);
+ assert.equal(digest(runs.get(f.owner,f.milestone).write_claim),claimSHA);
+ const leaseRelative=path.relative(f.owner,leaseFile).split(path.sep).join('/');
+ protectedSnapshots[0][leaseRelative]=hash(fs.readFileSync(leaseFile));
+ for(let index=0;index<roots.length;index++)execution.assertProtected(roots[index],protectedSnapshots[index]);
+ const names=fs.readdirSync(refusal.directory);
+ assert(!names.some(name=>['sealed-invocation.json','agent-input-pointer.json','native-result'].includes(name)||name.startsWith('native-result.manifest')||name.startsWith('native-result.receipt')));
+ const checkpoints=names.filter(name=>/^checkpoint-/.test(name)).sort();
+ const final=JSON.parse(fs.readFileSync(path.join(refusal.directory,checkpoints.at(-1))));
+ assert.equal(final.phase,'failed');assert.deepEqual(final.details.owner_window,refusal.error.owner_window);
+ console.log('PASS original owner process exited after bounded manifest refusal and verified pre-seal coordination release; disposable fixture only');
+}
+
+async function main({partialPublication=false,manifestOnly=false,osFailureOnly=false,unsealedFailure=false}={}){
  if(!osFailureOnly){
   if(!partialPublication&&!manifestOnly)await assertManifestSpoolBounds();
   await assertOwnerLocatorHookPhases();
@@ -1009,7 +1126,7 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
   // fixture parent short even when the CI worker's TMPDIR is deeply nested.
   const old={...process.env},tempParent=process.platform==='win32'?os.tmpdir():fs.realpathSync.native('/tmp');
   const privateTmp=fs.realpathSync.native(fs.mkdtempSync(path.join(tempParent,process.platform==='win32'?'forge-native463-test-':'fn-')));
-  let f=null,ownerReference=null,hostClose=null;
+  let f=null,ownerReference=null,hostClose=null,manifestOwnerExitVerified=false;
   try{
     // Stabilize the private temporary parent BEFORE creating the fixture root.
     process.env.TMP=privateTmp;process.env.TEMP=privateTmp;if(process.platform!=='win32')process.env.TMPDIR=privateTmp;
@@ -1044,8 +1161,8 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
       ['assertHostObservation',[{},{}]],['assertIngressCapability',[{},{}]],['assertObservation',[{},{}]],['assertCandidate',[{},{}]],['assertOriginalPreparePost',[{}, {}, 'not an authority']]])
       assert.throws(()=>bridge[name](...args),e=>/^native-host-/.test(e.code),'plain JSON cannot forge '+name);
     const marker={schema_version:1,kind:'forge-native463-isolated-fixture',root};put(path.join(root,'FIXTURE-ORIGIN.json'),marker);
-    f=require('./forge-native-host-request.test').createOwnerFixture({root,mode:partialPublication?'step':'auto'});
-    if(!partialPublication)fs.unlinkSync(f.planFile.replace('-PLAN.md','-PLAN-GATE.md')); // Full tests real auto producer; partial retains approved step path.
+    f=require('./forge-native-host-request.test').createOwnerFixture({root,mode:partialPublication||unsealedFailure?'step':'auto'});
+    if(!partialPublication&&!unsealedFailure)fs.unlinkSync(f.planFile.replace('-PLAN.md','-PLAN-GATE.md')); // Full tests real auto producer; partial retains approved step path.
     const requestApi=require('./forge-native-host-request'),isolationApi=require('./forge-isolation'),primary=f.contract.code_roots.find(row=>row.id===f.contract.primary_root_id),primaryBranch=isolationApi.gitCurrentBranch(primary.path);
     assert.equal(typeof primaryBranch,'string');assert(primaryBranch);
     const branchContext=requestApi.buildOwnerContext(f.input),renderIsolation=requestApi.assertOwnerContext(branchContext).render_isolation;
@@ -1070,6 +1187,7 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
       effort_observation:{transport:'agent-argument',value:'high',source_fingerprint:hash(fs.readFileSync(effortFile)),observation_reference:effortFile},
       agent_definition:{agent_type:'forge-executor',physical_path:agentFile,sha256:hash(fs.readFileSync(agentFile))},provenance:'fixture-origin'};
     const observationFile=path.join(root,'host-observation.json');put(observationFile,observation);
+    if(unsealedFailure){await assertOversizeManifestOwnerExit(f,input,observationFile,preload);manifestOwnerExitVerified=true;return;}
     if(osFailureOnly){await assertNativeOSFailureOwnerFixture(f,observationFile);return;}
     if(manifestOnly){await assertAutoManifestStart(f,observationFile);return;}
     const ownerDigest=()=>{const rows=[];function walk(dir){for(const name of fs.readdirSync(dir).sort()){const file=path.join(dir,name),st=fs.lstatSync(file);assert(!st.isSymbolicLink());if(st.isDirectory())walk(file);else rows.push([path.relative(f.owner,file),hash(fs.readFileSync(file))]);}}walk(f.owner);return digest(rows);};
@@ -1202,7 +1320,8 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
   }finally{
     // The prepare CLI relinquishes its child handle. Endpoint disappearance is not
     // that child's close event. Retain the lab rather than infer OS join or delete it.
-    console.log('RETAIN private bridge evidence; owner OS process close not observed by this test; host child close '+String(hostClose?.closed===true));
+    const ownerExit=manifestOwnerExitVerified?'manifest owner exit and coordination release verified':'owner OS process close not observed by this test';
+    console.log('RETAIN private bridge evidence; '+ownerExit+'; host child close '+String(hostClose?.closed===true));
     for(const k of Object.keys(process.env))if(!Object.hasOwn(old,k))delete process.env[k];Object.assign(process.env,old);
   }
 }
@@ -1244,6 +1363,7 @@ if(require.main===module){
   else if(kind==='--manifest-spool-only')assertManifestSpoolBounds().then(()=>main({manifestOnly:true})).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
   else if(kind==='--owner-locator-phases-only')assertOwnerLocatorHookPhases().catch(e=>{const d=fixtureOSDiagnostic(e),s=fixtureTestSourceError(e);console.error(JSON.stringify({code:typeof e.code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(e.code)?e.code:'owner-locator-fixture-failed',...(d?{os_diagnostic:d}:{}),...(s?{test_source_error:s}:{})}));process.exitCode=1;});
   else if(kind==='--channel-acl-failure-only')assertAgentMaterializationData().then(()=>assertChannelACLAndPrimaryFailure()).catch(e=>{const osDiagnostic=fixtureOSDiagnostic(e);console.error(JSON.stringify({code:typeof e.code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(e.code)?e.code:'channel-acl-fixture-failed',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{})}));process.exitCode=1;});
+  else if(kind==='--owner-unsealed-failure-fixture')main({osFailureOnly:true,unsealedFailure:true}).catch(e=>{console.error(e.code||'canonical-owner-unsealed-fixture-failed');process.exitCode=1;});
   else if(kind==='--owner-os-failure-fixture')main({osFailureOnly:true}).catch(e=>{console.error(e.code||'canonical-owner-failure-fixture-failed');process.exitCode=1;});
   else if(kind==='--agent-materialization-data-only')assertAgentMaterializationData().catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
   else if(kind==='--prepare-budget-only')assertPrepareBudgetRegressions();
