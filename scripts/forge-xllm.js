@@ -3515,6 +3515,30 @@ if (require.main === module) {
     process.exit(2);
   }
 
+  // A Claude Code session with CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 (the Native
+  // bridge's foreground proof) has no Bash run_in_background, which execute/plan
+  // dispatches rely on to outlive the 600 s foreground ceiling. Relaunch this same
+  // command detached and return at once: the result-file heartbeat stays the only
+  // protocol channel; the adapter's stderr goes to <result-file>.log and its exit
+  // status to <result-file>.exit.json. Without the variable nothing changes.
+  if ((mode === 'execute' || mode === 'plan') && typeof args['result-file'] === 'string'
+      && process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS === '1' && process.env.FORGE_XLLM_DETACHED !== '1') {
+    try {
+      const detach = require('./forge-detach');
+      const resultFile = path.resolve(args['result-file']);
+      const launched = detach.launch(detach.parse(['--exit-file', resultFile + '.exit.json', '--log', resultFile + '.log',
+        '--', __filename, ...process.argv.slice(2)]), { env: { ...process.env, FORGE_XLLM_DETACHED: '1' } });
+      process.stderr.write(`forge-xllm: detached (background tasks disabled); log ${launched.log}; exit status ${launched.exit_file}
+`);
+      process.exit(0);
+    } catch (error) {
+      cliRefusal(args, typeof error.code === 'string' && /^detach-[a-z-]+$/.test(error.code) ? error.code : 'detach-failed');
+      process.stderr.write(`forge-xllm: detached launch refused (${error.code || error.message}); nothing was launched
+`);
+      process.exit(2);
+    }
+  }
+
   const cwd = args.cwd ? path.resolve(args.cwd) : process.cwd();
   const model = typeof args.model === 'string' ? args.model : undefined;
   const effort = typeof args.effort === 'string' ? args.effort : undefined;
