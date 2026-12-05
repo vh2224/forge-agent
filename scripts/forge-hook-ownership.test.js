@@ -62,6 +62,15 @@ try {
   const owned = fixture('claude', 'owner-A'); fire(owned, 'owner-A');
   assert(runs.get(owned, 'M001').last_heartbeat > 1000);
   assert.equal(JSON.parse(fs.readFileSync(alias(owned), 'utf8')).last_heartbeat, runs.get(owned, 'M001').last_heartbeat);
+  // A unit lease may guard a protected owner window: a host-internal subagent
+  // event must not rewrite the run record or its alias while it exists.
+  const leased = fixture('claude', 'owner-A'), leaseDir = path.join(leased, '.gsd', 'forge', 'leases');
+  fs.mkdirSync(leaseDir, { recursive: true }); fs.writeFileSync(path.join(leaseDir, 'fixture.json'), '{}');
+  const leasedBefore = state(leased); fire(leased, 'owner-A');
+  assert.deepEqual(state(leased), leasedBefore, 'an open unit lease suppresses the hook heartbeat');
+  fs.rmSync(leaseDir, { recursive: true }); fire(leased, 'owner-A');
+  assert(runs.get(leased, 'M001').last_heartbeat > 1000, 'heartbeat resumes once no lease remains');
+  console.log('PASS hook heartbeat is suppressed while any unit lease exists');
   const codex = fixture('codex', 'owner-C');
   const update = runs.bumpOwnedHeartbeat(codex, 'M001', { sessionId: 'owner-C', hostRuntime: 'codex' }, 9000);
   assert.equal(update.updated, true); assert.equal(runs.get(codex, 'M001').last_heartbeat, 9000);
