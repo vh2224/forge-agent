@@ -1240,3 +1240,11 @@ A real working copy passed the explicit byte limit and exceeded the fixed 60-sec
 Accept a bounded `timeoutMs` in the Sidecar recovery snapshot limits and carry it through inspection and fenced remeasurement. The default whole-root and individual command budgets still apply when the corresponding deadline is not overridden. Require complete root coverage and the original writer and origin checks before either recovery or administrative retirement.
 
 The owner fixtures compare different time budgets and preserve original metadata when bound evidence changes. The VCS fixture exercises the distinction between the ordinary and extended deadlines with an injected clock and real SVN commands.
+
+## 2026-12-04 — Budget full SVN snapshots for larger working copies (#593)
+
+The reporting working copy contained about 15 GB of data, much of it ignored build cache. The ordinary 8 GiB total budget refused it before dispatch. The before/after checks use content hashes to establish whether writes stayed within the claim, including when an ignored path is explicitly claimed.
+
+Use the root's resolved `svn_snapshot` preferences to set time and byte budgets for an ordinary whole-tree SVN snapshot. The default remains 60 seconds, 512 MiB per file and 8 GiB total. The configured ceiling is 600 seconds and 64 GiB for each byte limit. Every measured file, including ignored files, keeps its content hash.
+
+The comparison reuses the snapshot's byte limits and recorded extended deadline unless given an explicit deadline. The profile for scoped review-fix and the fenced owner coordination API retain their own limits. A larger budget can increase the time spent at each checkpoint, and an over-budget tree still refuses the snapshot. The altered path has been tested with an isolated SVN fixture and controlled time, with no measurement of the reporting working copy.
