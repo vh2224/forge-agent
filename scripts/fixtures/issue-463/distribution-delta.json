@@ -880,16 +880,16 @@
     },
     "scripts/forge-native-host-bridge.js": {
       "before": null,
-      "after": "97e36268f2f4f65689340460b33c163183216be53279362e6c3f0c416831e88d",
+      "after": "b2686df55a871f0c692ca4a06adcac30506cb0c40e73e6d9461769b50ad03c9a",
       "attributed_before": null,
-      "attributed_after": "97e36268f2f4f65689340460b33c163183216be53279362e6c3f0c416831e88d",
+      "attributed_after": "b2686df55a871f0c692ca4a06adcac30506cb0c40e73e6d9461769b50ad03c9a",
       "before_gzip_base64": null
     },
     "scripts/forge-native-host-bridge.test.js": {
       "before": null,
-      "after": "f8a367a79bd300cc55d67542e655313637703ddb47707f8f83a3a74fe4461c50",
+      "after": "cb534fea22cb968db7357a4c3d9f246f12e6662776cc5d72357725c9b57f327a",
       "attributed_before": null,
-      "attributed_after": "f8a367a79bd300cc55d67542e655313637703ddb47707f8f83a3a74fe4461c50",
+      "attributed_after": "cb534fea22cb968db7357a4c3d9f246f12e6662776cc5d72357725c9b57f327a",
       "before_gzip_base64": null
     },
     "scripts/forge-native-host-profile.js": {

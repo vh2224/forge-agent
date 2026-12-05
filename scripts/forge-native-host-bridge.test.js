@@ -592,12 +592,29 @@ async function assertLiveIPCTimeoutDiagnostics(){
 async function assertSynchronousPreludeWiring(){
  const Module=require('node:module'),filename=require.resolve('./forge-native-host-bridge'),raw=fs.readFileSync(filename,'utf8'),copy=new Module(filename+'#closed-prelude-data',module);copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
  const requestHandle={},profileHandle={},request={test_only:true},options={},calls=[],sentinel=Object.assign(new Error('TEST_STOP_BEFORE_NATIVE_RUN'),{code:'TEST_STOP_BEFORE_NATIVE_RUN'}),actualRequire=copy.require.bind(copy);
- copy.require=name=>name==='./forge-native-host-request'?{runSynchronousReadPrelude(h,p,kind){assert.equal(h,requestHandle);assert.equal(p,profileHandle);assert.equal(kind,'execute-owner-preflight');calls.push(kind);return{request,options};}}:name==='./forge-native-host-profile'?{}:name==='./forge-native-execution'?{}:name==='./forge-protected-owner-activity'?{async withNativeExecutionActivity(r,p){assert.equal(r,request);assert.equal(p,profileHandle);assert(options.lifecycle?.journal);assert.equal(typeof options.lifecycle.adapter.subscribe,'function');calls.push('activity');throw sentinel;}}:actualRequire(name);
- copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__preludeExecuteOwner=executeOwner;\n',filename);
- await assert.rejects(copy.exports.__preludeExecuteOwner({requestHandle,profile:profileHandle,directory:path.dirname(filename),attempt:'TEST-ONLY'}),e=>e===sentinel);
+ const unavailable=Object.assign(new Error('Foreground unavailable'),{code:'native-host-foreground-unavailable',stage:'native-host-profile'});
+ let preflightRefusal;
+ copy.require=name=>name==='./forge-native-host-request'?{runSynchronousReadPrelude(h,p,kind){assert.equal(h,requestHandle);assert.equal(p,profileHandle);assert.equal(kind,'execute-owner-preflight');calls.push(kind);if(preflightRefusal)throw preflightRefusal;return{request,options};}}:name==='./forge-native-host-profile'?{}:name==='./forge-native-execution'?{}:name==='./forge-protected-owner-activity'?{async withNativeExecutionActivity(r,p){assert.equal(r,request);assert.equal(p,profileHandle);assert(options.lifecycle?.journal);assert.equal(typeof options.lifecycle.adapter.subscribe,'function');calls.push('activity');throw sentinel;}}:actualRequire(name);
+ copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__preludeData={executeOwner,safeError};\n',filename);
+ const {executeOwner,safeError}=copy.exports.__preludeData;
+ const row={requestHandle,profile:profileHandle,directory:path.dirname(filename),attempt:'TEST-ONLY',server:{close(callback){calls.push('relay-close');callback();}}};
+ await assert.rejects(executeOwner(row),e=>e===sentinel);
  assert.deepEqual(calls,['execute-owner-preflight','activity']);
+ assert.equal(row.serverClosing,undefined,'preflight success preserves the relay for the activity');
+ calls.length=0;
+ preflightRefusal=unavailable;
+ await assert.rejects(executeOwner(row),error=>{
+  assert.equal(error,unavailable);
+  const diagnostic=safeError(error);
+  assert.equal(diagnostic.code,'native-host-foreground-unavailable');
+  assert.equal(diagnostic.provider_called,false);
+  assert.match(diagnostic.guidance,/CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1/);
+  return true;
+ });
+ assert.equal(row.serverClosing,true);
+ assert.deepEqual(calls,['execute-owner-preflight','relay-close'],'a refused preflight closes the relay before activity');
  assert.equal(hash(fs.readFileSync(filename)),hash(raw));
- console.log('PASS bridge closed synchronous preflight wiring before activity/native.run; TEST DATA only');
+ console.log('PASS bridge closed synchronous preflight wiring and early relay closure; TEST DATA only');
 }
 
 // Private Module DATA exercises the original spool functions. These rows are

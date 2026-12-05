@@ -366,7 +366,7 @@ function checkedIPCDiagnostic(value){
  }catch{return null;}
 }
 function safeError(error) {let sourceError=null,osDiagnostic=null,unverifiedRefusal=null,ipcDiagnostic=null;try{if(Object.getOwnPropertyDescriptor(error,'code')?.value==='native-host-live-ipc-cap')ipcDiagnostic=checkedIPCDiagnostic(Object.getOwnPropertyDescriptor(error,'ipc_diagnostic')?.value);}catch{}try{unverifiedRefusal=checkedUnverifiedRefusal(Object.getOwnPropertyDescriptor(error,'unverified_refusal')?.value);}catch{}try{sourceError=sourceErrorDiagnostic(error);}catch{}try{osDiagnostic=safeOSDiagnostic(error.os_diagnostic)||childProcessErrorDiagnostic(error);}catch{}return {code:String(error.code||'native-host-owner-failed').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,160),
-  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{}),...(error.code==='native-host-original-bootstrap-required'?{guidance:'Carrier ausente não comprova defeito de settings. Verifique o registro com forge-doctor --check native-hooks; reparo explícito restrito: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. Não há reparo automático nem autoridade por este diagnóstico.'}:{})};}
+  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{}),...(error.code==='native-host-original-bootstrap-required'?{guidance:'Carrier ausente não comprova defeito de settings. Verifique o registro com forge-doctor --check native-hooks; reparo explícito restrito: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. Não há reparo automático nem autoridade por este diagnóstico.'}:{}),...(error.code==='native-host-foreground-unavailable'?{guidance:'Abra uma nova sessão do Claude Code com CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 no ambiente ou no campo env de settings.json.'}:{})};}
 function tellParent(message) {if(process.connected&&typeof process.send==='function')process.send(message,()=>{});}
 function reply(socket,value) {const bytes=json(value);if(bytes.length>LIMIT.header)fail('native-host-ack-bound');socket.write(bytes);}
 // Local-only bounded timing DATA. Never read by an admission/authority decision.
@@ -467,7 +467,19 @@ async function awaitReturn(row) {
 }
 async function executeOwner(row) {
   const requestApi=api('native-host-request'),profile=api('native-host-profile'),native=api('native-execution');
-  const {request,options}=requestApi.runSynchronousReadPrelude(row.requestHandle,row.profile,'execute-owner-preflight');
+  let preflight;
+  try {
+    preflight=requestApi.runSynchronousReadPrelude(row.requestHandle,row.profile,'execute-owner-preflight');
+  } catch(error) {
+    // The relay belongs to this attempt. Protected activity and the Agent handoff have not started.
+    if(row.server){
+      row.serverClosing=true;
+      row.server.close(closeError=>{if(closeError)row.closeError=safeError(closeError);});
+    }
+    if(error.code==='native-host-foreground-unavailable')error.provider_called=false;
+    throw error;
+  }
+  const {request,options}=preflight;
   const lifecycleFile=path.join(row.directory,'native-lifecycle.json');
   options.lifecycle={journal:{root:row.directory,file:lifecycleFile,authorize:probe=>{
     currentChannel(row);return probe.root===row.directory&&probe.file===lifecycleFile;
