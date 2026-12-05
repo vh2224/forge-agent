@@ -522,20 +522,23 @@ async function awaitReturn(row) {
   if(!parsed.ok||parsed.status!==parsed.payload?.status||!api('native-recovery-delivery').resultContract.validate(parsed.payload).ok)fail('native-host-capture-contract');
   return parsed.payload;
 }
-async function executeOwner(row) {
-  const requestApi=api('native-host-request'),profile=api('native-host-profile'),native=api('native-execution');
-  let preflight;
+function executeOwnerPreflight(row) {
   try {
-    preflight=requestApi.runSynchronousReadPrelude(row.requestHandle,row.profile,'execute-owner-preflight');
+    return api('native-host-request').runSynchronousReadPrelude(row.requestHandle,row.profile,'execute-owner-preflight');
   } catch(error) {
-    // The relay belongs to this attempt. Protected activity and the Agent handoff have not started.
-    if(row.server){
-      row.serverClosing=true;
-      row.server.close(closeError=>{if(closeError)row.closeError=safeError(closeError);});
-    }
     if(error.code==='native-host-foreground-unavailable')error.provider_called=false;
     throw error;
   }
+}
+async function startOwnerExecution(row) {
+  // Refuse before either accepting relay connections or retaining the owner window.
+  const preflight=executeOwnerPreflight(row);
+  await new Promise((resolve,reject)=>{startServer(row).once('listening',resolve).once('error',reject);});
+  checkpoint(row,'prepared');
+  return executeOwner(row,preflight);
+}
+async function executeOwner(row,preflight=executeOwnerPreflight(row)) {
+  const requestApi=api('native-host-request'),profile=api('native-host-profile'),native=api('native-execution');
   const {request,options}=preflight;
   const lifecycleFile=path.join(row.directory,'native-lifecycle.json');
   options.lifecycle={journal:{root:row.directory,file:lifecycleFile,authorize:probe=>{
@@ -630,8 +633,7 @@ async function ownerMain(inputFile,observationFile) {
     row=channels.get(channel);row.profile=api('native-host-profile').enrollForegroundProfile(context,host);
     row.requestHandle=api('native-host-request').buildExecutionRequest(context,channel);
     api('native-host-profile').assertCapabilityAdmission(row.profile); // Unsupported host opens no writer window.
-    await new Promise((resolve,reject)=>{startServer(row).once('listening',resolve).once('error',reject);});
-    checkpoint(row,'prepared');await executeOwner(row);
+    await startOwnerExecution(row);
   }catch(error){
     const original=safeError(error);
     if(row){row.lastError=original;try{checkpoint(row,row.receipt?'publication_pending':'failed',original);}catch(checkpointError){row.checkpointError=safeError(checkpointError);}}

@@ -595,15 +595,25 @@ async function assertSynchronousPreludeWiring(){
  const unavailable=Object.assign(new Error('Foreground unavailable'),{code:'native-host-foreground-unavailable',stage:'native-host-profile'});
  let preflightRefusal;
  copy.require=name=>name==='./forge-native-host-request'?{runSynchronousReadPrelude(h,p,kind){assert.equal(h,requestHandle);assert.equal(p,profileHandle);assert.equal(kind,'execute-owner-preflight');calls.push(kind);if(preflightRefusal)throw preflightRefusal;return{request,options};}}:name==='./forge-native-host-profile'?{}:name==='./forge-native-execution'?{}:name==='./forge-protected-owner-activity'?{async withNativeExecutionActivity(r,p){assert.equal(r,request);assert.equal(p,profileHandle);assert(options.lifecycle?.journal);assert.equal(typeof options.lifecycle.adapter.subscribe,'function');calls.push('activity');throw sentinel;}}:actualRequire(name);
- copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__preludeData={executeOwner,safeError};\n',filename);
- const {executeOwner,safeError}=copy.exports.__preludeData;
- const row={requestHandle,profile:profileHandle,directory:path.dirname(filename),attempt:'TEST-ONLY',server:{close(callback){calls.push('relay-close');callback();}}};
- await assert.rejects(executeOwner(row),e=>e===sentinel);
- assert.deepEqual(calls,['execute-owner-preflight','activity']);
- assert.equal(row.serverClosing,undefined,'preflight success preserves the relay for the activity');
+ copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__preludeData={startOwnerExecution,safeError,observeStartup:(listen,store)=>{startServer=listen;checkpoint=store;}};\n',filename);
+ const {startOwnerExecution,safeError,observeStartup}=copy.exports.__preludeData;
+ const row={requestHandle,profile:profileHandle,directory:path.dirname(filename),attempt:'TEST-ONLY'};
+ observeStartup(actual=>{
+  assert.equal(actual,row);
+  calls.push('relay-listen');
+  const server=new (require('node:events').EventEmitter)();
+  queueMicrotask(()=>server.emit('listening'));
+  return server;
+ },(actual,phase)=>{
+  assert.equal(actual,row);
+  assert.equal(phase,'prepared');
+  calls.push('prepared-checkpoint');
+ });
+ await assert.rejects(startOwnerExecution(row),e=>e===sentinel);
+ assert.deepEqual(calls,['execute-owner-preflight','relay-listen','prepared-checkpoint','activity']);
  calls.length=0;
  preflightRefusal=unavailable;
- await assert.rejects(executeOwner(row),error=>{
+ await assert.rejects(startOwnerExecution(row),error=>{
   assert.equal(error,unavailable);
   const diagnostic=safeError(error);
   assert.equal(diagnostic.code,'native-host-foreground-unavailable');
@@ -611,10 +621,9 @@ async function assertSynchronousPreludeWiring(){
   assert.match(diagnostic.guidance,/CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1/);
   return true;
  });
- assert.equal(row.serverClosing,true);
- assert.deepEqual(calls,['execute-owner-preflight','relay-close'],'a refused preflight closes the relay before activity');
+ assert.deepEqual(calls,['execute-owner-preflight'],'a refused preflight opens neither the relay nor the activity');
  assert.equal(hash(fs.readFileSync(filename)),hash(raw));
- console.log('PASS bridge closed synchronous preflight wiring and early relay closure; TEST DATA only');
+ console.log('PASS bridge closed synchronous preflight before relay and activity; TEST DATA only');
 }
 
 // Private Module DATA exercises the original spool functions. These rows are
