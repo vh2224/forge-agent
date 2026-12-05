@@ -248,15 +248,19 @@ function assertPublicationCurrent(handle,witness){
 function terminalResult(handle,result){const row=current(handle);return joined(row)&&rootsDigest(row.capture.parsed.payload)===rootsDigest(result);}
 // Supported observed subset, not an invented full Agent JSON schema.
 const LIVE_PROFILE_ID='claude-agent-files-foreground-v1';
-// Foreground proof. Claude Code 2.1.337 exposes Agent.run_in_background and,
-// when it is omitted, may start the subagent in the background; an explicit
-// false keeps it in the foreground (measured: PostToolUse status 'completed'
-// only after SubagentStop). With CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 the
-// host removes the parameter and drops it from the effective input, so the
-// two proofs are exclusive. Older hosts keep the environment proof only.
-const SEALED_FOREGROUND_MIN_VERSION=[2,1,337];
+// Foreground proof. Claude Code 2.1.337 exposes Agent.run_in_background only
+// in headless sessions (CLAUDE_CODE_ENTRYPOINT=sdk-cli, `claude -p`): when it
+// is omitted the subagent may start in the background; an explicit false keeps
+// it in the foreground (measured: PostToolUse status 'completed' only after
+// SubagentStop). Interactive sessions (entrypoint 'cli', measured on the same
+// 2.1.337) omit the parameter from the Agent schema: the model then sends an
+// untyped "false" and the original hook refuses the call after the owner
+// window is retained. With CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 the host
+// removes the parameter, so the two proofs are exclusive. Without either proof
+// the intent is refused here, before any Agent call.
+const SEALED_FOREGROUND_MIN_VERSION=[2,1,337],SEALED_FOREGROUND_ENTRYPOINTS=Object.freeze(['sdk-cli']);
 function versionAtLeast(value,min){const parts=normalizeObservedHostVersion(value).split('.').map(Number);for(let i=0;i<3;i++)if(parts[i]!==min[i])return parts[i]>min[i];return true;}
-function foregroundTransport(row){if(process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS==='1')return'host-background-disabled';return versionAtLeast(row.state.observation.host_binary.observed_version,SEALED_FOREGROUND_MIN_VERSION)?'sealed-argument':'host-background-disabled';}
+function foregroundTransport(row){if(process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS==='1')return'host-background-disabled';const sealed=versionAtLeast(row.state.observation.host_binary.observed_version,SEALED_FOREGROUND_MIN_VERSION);if(sealed&&SEALED_FOREGROUND_ENTRYPOINTS.includes(process.env.CLAUDE_CODE_ENTRYPOINT))return'sealed-argument';fail('native-host-foreground-unavailable');}
 function liveKeys(value,allowed,required=allowed){if(!plain(value)||Object.keys(value).some(k=>!allowed.includes(k))||required.some(k=>!Object.hasOwn(value,k)))fail('native-host-live-schema-unknown');}
 function liveCount(v,max=1000000000){if(!Number.isSafeInteger(v)||v<0||v>max)fail('native-host-live-count');}
 function liveHostState(context,witness,host,source){

@@ -174,15 +174,17 @@ try{
  const sdkReturn={status:'completed',prompt:fullAgent.prompt,agentId:'TEST-child',agentType:'forge-native-files',toolsUsed:[],harnessNoteCount:0,harnessTailCount:0,harnessSectionHash:'a'.repeat(16),content:[{type:'text',text:'{"status":"done"}'}],resolvedModel:'TEST-model',totalDurationMs:1,totalTokens:0,totalToolUseCount:0,usage,toolStats:{readCount:0,searchCount:0,bashCount:0,editFileCount:0,linesAdded:0,linesRemoved:0,otherToolCount:0},canContinueAgent:false};
  const returnRow=()=>{const row=freshAgentRow(true);observe(row,event(wireAgent),materialization);Object.assign(row.live,{agentId:'TEST-child',started:true,stopped:true,pending:new Map(),completed:new Map()});return row;};
  agentRow=returnRow();observe(agentRow,{...postRaw,tool_input:fullAgent,tool_response:sdkReturn},undefined,'post');assert.equal(agentRow.live.returned,true,'actual selected Post and result validators require effective full prompt');
- // Foreground proof selection: Claude Code >= 2.1.337 without the environment
- // proof seals run_in_background:false; the two proofs are exclusive.
- {const ft=v=>agentCopy.exports.__foregroundTransport({state:{observation:{host_binary:{observed_version:v}}}}),saved=process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;
-  try{delete process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;
+ // Foreground proof selection: only a headless (sdk-cli) Claude Code >= 2.1.337
+ // exposes run_in_background to seal; interactive sessions do not (the model
+ // sends an untyped "false"). Without either proof the intent is refused early.
+ {const ft=v=>agentCopy.exports.__foregroundTransport({state:{observation:{host_binary:{observed_version:v}}}}),saved={bg:process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS,ep:process.env.CLAUDE_CODE_ENTRYPOINT},restore=(k,v)=>{if(v===undefined)delete process.env[k];else process.env[k]=v;};
+  try{delete process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;process.env.CLAUDE_CODE_ENTRYPOINT='sdk-cli';
    for(const v of ['2.1.337','2.1.400','2.2.0','3.0.0'])assert.equal(ft(v),'sealed-argument',v);
-   for(const v of ['2.1.336','2.1.322','2.0.999','1.9.999'])assert.equal(ft(v),'host-background-disabled',v);
+   for(const v of ['2.1.336','2.1.322','2.0.999','1.9.999'])assert.throws(()=>ft(v),e=>e.code==='native-host-foreground-unavailable',v);
    assert.throws(()=>ft('2.1.337-beta'),e=>e.code==='native-host-observed-version-invalid');
-   process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS='1';assert.equal(ft('2.1.337'),'host-background-disabled','the host removes the parameter when background tasks are disabled');
-  }finally{if(saved===undefined)delete process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;else process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=saved;}}
+   for(const ep of ['cli','claude-vscode','sdk-ts','SDK-CLI','',undefined]){restore('CLAUDE_CODE_ENTRYPOINT',ep);assert.throws(()=>ft('2.1.337'),e=>e.code==='native-host-foreground-unavailable','an interactive or unmeasured entrypoint has no sealed foreground proof: '+ep);}
+   process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS='1';for(const ep of ['cli','sdk-cli'])for(const v of ['2.1.337','2.1.322']){process.env.CLAUDE_CODE_ENTRYPOINT=ep;assert.equal(ft(v),'host-background-disabled','the host removes the parameter when background tasks are disabled');}
+  }finally{restore('CLAUDE_CODE_DISABLE_BACKGROUND_TASKS',saved.bg);restore('CLAUDE_CODE_ENTRYPOINT',saved.ep);}}
  {const sealedFull={...fullAgent,run_in_background:false},sealedWire={...sealedFull,prompt:wireAgent.prompt},sealedMat={...materialization,raw_arguments_sha256:digest(sealedWire),effective_arguments_sha256:digest(sealedFull),effective_arguments:sealedFull};
   const sealedRow=()=>Object.assign(freshAgentRow(true),{liveArgs:sealedFull});
   const sealedReturnRow=()=>{const r=sealedRow();observe(r,event(sealedWire),sealedMat,'pre',false);Object.assign(r.live,{agentId:'TEST-child',started:true,stopped:true,pending:new Map(),completed:new Map()});return r;};
