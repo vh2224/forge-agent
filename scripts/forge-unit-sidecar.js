@@ -1329,6 +1329,32 @@ function artifactFingerprint(request) {
   return request.partialContinuation === undefined ? base : hash(JSON.stringify({ base, partialContinuation: request.partialContinuation }));
 }
 
+// canonicalRequest appends the derived scope/phase/contextRoot after the caller's own
+// keys. A receipt written from a caller request that omitted them carries the
+// fingerprint of that raw request; recovery validators always see the canonical
+// form. This recognizes exactly that historical projection: the trailing derived
+// keys are removed only when they hold the derived value, so no other byte of the
+// request may differ. It is identity recognition, never a capability.
+const DERIVED_REQUEST_KEYS = Object.freeze(['scope', 'phase', 'contextRoot']);
+function rawFingerprintCandidates(request) {
+  const keys = Object.keys(request || {}), out = [];
+  for (let n = 1; n <= DERIVED_REQUEST_KEYS.length; n++) {
+    const tail = keys.slice(-n);
+    if (tail.length !== n || tail.some(key => !DERIVED_REQUEST_KEYS.includes(key))) break;
+    if (tail.some((key, i) => i > 0 && DERIVED_REQUEST_KEYS.indexOf(key) <= DERIVED_REQUEST_KEYS.indexOf(tail[i - 1]))) break;
+    const raw = { ...request }; for (const key of tail) delete raw[key];
+    const derived = require('./forge-attempt-recovery').canonicalRequest(raw);
+    if (tail.some(key => derived[key] !== request[key])) continue;
+    out.push(raw);
+  }
+  return out;
+}
+function receiptFingerprintMatches(stored, request) {
+  if (typeof stored !== 'string' || !stored) return false;
+  if (stored === artifactFingerprint(request)) return true;
+  return rawFingerprintCandidates(request).some(raw => stored === artifactFingerprint(raw));
+}
+
 function resumedArtifactPublisher(request, root, fingerprint, operation = 'validateResumedPublisher', preProvider = true, receipt) {
   try {
     if (!request.milestoneId || request.unitType === 'memory-extract') {
@@ -4525,6 +4551,17 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
 }
 
 async function runUnitSidecar(request, runtime = {}) {
+  // A fresh milestone execute-task must name its scope: without it the protected
+  // owner window is never opened and the receipt binds a non-canonical identity
+  // that recovery cannot recognize. Existing receipts (replay/recovery) keep their
+  // historical request unchanged.
+  if (request && request.unitType === 'execute-task' && request.milestoneId && request.execution_contract
+      && request.scope === undefined && request.recoveryStateFile === undefined && request.resultFile
+      && !fs.existsSync(`${request.resultFile}.receipt.json`)) {
+    // Only an original dispatch is fenced: recovery continuations of a historical raw
+    // request carry recoveryStateFile and keep the caller's bytes for their identity.
+    throw Object.assign(new Error('execution-request-scope-required'), { code: 'execution-request-scope-required', provider_called: false });
+  }
   // Bind before activity fingerprints/tree custody; the inside entry revalidates
   // through the same producer without replacing this genuine opaque handle.
   if (request?.linked_begin_key) request = require('./forge-attempt-recovery').bindLinkedRequest(request, runtime.linkedEntryOptions);
@@ -4915,7 +4952,7 @@ module.exports = { appendProtectedOwnerEvents, preflightExecutionVerification, s
   memoryTransportSchema, memoryEvidenceContract, MEMORY_QUALITY_CONTRACT, locations, milestonePlanFile, validateRecoveryRequest, readExecutionInput, EXECUTION_INPUT_MAX_BYTES, projectTransportOptions, captureMilestoneBaseline, reconcileMilestoneAttempt, validateArtifacts, inspectArtifacts, inspectDeliveryContent, executeDeliveryArtifacts, MAX_ARTIFACT_BYTES,
   MAX_ARTIFACT_PAYLOAD_BYTES, target, markChecked, createTaskMarker, verifyTaskMarker, materialize, memoryPrompt, memorySourceContext,
   publishReadyRecord, prepareReadyMemoryPublication, applyReadyMemoryPublication, nativeMemoryFingerprint, acceptNativeMemoryResult, candidateFromNativeResult, runNativeMemory,
-  routeIdentity, artifactFingerprint, artifactAttemptFiles, beginArtifactAttempt, replayArtifactAttempt, reconcileLegacyReviewFix,
+  routeIdentity, artifactFingerprint, receiptFingerprintMatches, artifactAttemptFiles, beginArtifactAttempt, replayArtifactAttempt, reconcileLegacyReviewFix,
   failArtifactAttempt, acceptArtifactResult, reconcileArtifactAttempt, runUnitSidecar, recoverUnitSidecar, reviewFixUnitLabel, effortTelemetry,
   cliObservers, verificationFailureRef, verifyRetainedExecution, retainedPublication, publishRetainedMember };
 // Default CLI observers: stderr only, never through the announcer. Phase lines and
