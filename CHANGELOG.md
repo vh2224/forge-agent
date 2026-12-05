@@ -1,5 +1,7 @@
 ## Não lançado
 
+- `resumeOwner` transfere o claim retido de uma task cuja última fronteira é a interrupção `owner-stopped-uninvoked-begin` com witness, quando o owner que a recebeu parou antes do begin novo. Exige o claim exato fixado no manifesto (`claim_sha256`), raízes atuais e evidência íntegra; os demais casos seguem `owner-resume-claim-held`. Contrato em `docs/lifecycle-resume.md`.
+
 - Ponte nativa com raiz primária SVN: a execute-task nativa do Claude deixa de recusar `native-host-render-isolation-unsupported` quando a raiz primária é SVN. O prompt é renderizado em modo `shared`, sem branch e com CODE_DIR igual ao checkout primário, como o Forge já faz para SVN no sidecar e no isolamento. Raízes git seguem em worktree com o branch observado; outros VCS continuam recusados.
 
 - Snapshots SVN de árvores grandes aceitam um orçamento explícito de tempo e bytes por arquivo e por árvore. A comparação reaproveita os limites registrados e a medição mantém o hash de todo arquivo local, inclusive ignorados.
