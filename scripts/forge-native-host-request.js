@@ -106,7 +106,11 @@ if(bytes){total+=bytes.length;if(total>MAX_INPUT)fail('native-host-context-bound
 return rows;}
 function currentRenderIsolation(contract){
 const primary=contract.code_roots.find(root=>root.id===contract.primary_root_id);
-if(!primary||primary.vcs!=='git')fail('native-host-render-isolation-unsupported');
+if(!primary||!['git','svn'].includes(primary.vcs))fail('native-host-render-isolation-unsupported');
+// SVN has no branch/worktree isolation: Forge always runs SVN roots shared
+// (forge-isolation short-circuits svn), so the prompt renders exactly as the
+// sidecar's does, with CODE_DIR equal to the primary checkout and no branch.
+if(primary.vcs==='svn')return{mode:'shared',primary_root_id:primary.id,code_dir:primary.path,branch:null};
 const isolation=require('./forge-isolation');if(typeof isolation.gitCurrentBranch!=='function')fail('native-host-render-branch-producer-unavailable');
 const branch=isolation.gitCurrentBranch(primary.path);
 if(typeof branch!=='string'||!branch||!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch))fail('native-host-render-branch-required');
