@@ -2559,10 +2559,11 @@ function pendingInvokedReentry(cwd, milestone, inspectingOperation) {
     && (!Array.isArray(row.terminals) || row.terminals.length === 1)) : [];
   // The independently retained run history can still name a lost manifest or
   // terminal. Verify that anchor even when the interruption directory is gone.
-  const witnesses = new Map();
+  const witnesses = new Map(), settledSuccessors = [];
   for (const witness of transfers) {
     const basis = verifyOwnerInterruption(cwd, witness);
     if (invokedSingleInterruption(basis)) witnesses.set(basis.operation_id, basis);
+    if (singleInterruption(basis)) settledSuccessors.push(basis);
   }
   if (!witnesses.size && !fs.existsSync(path.join(rootDir(cwd), 'owner-interruptions'))) return null;
   const records = discoverRecords(cwd, 'transaction').filter(row => row.milestone === milestone && row.phase === 'committed');
@@ -2576,6 +2577,36 @@ function pendingInvokedReentry(cwd, milestone, inspectingOperation) {
     const { sequence, ...event } = events[matches[0]];
     return Number.isSafeInteger(sequence) && sha(event) === sha(row.event) ? matches[0] : -1;
   };
+  // A begin committed before the reentry fence existed carries no pin. It still
+  // discharged the obligation when the recipient actor itself owned it and a later
+  // verified single-target interruption, retained by the run or its archive,
+  // names exactly that begin and generation with the recipient as previous owner.
+  // Current code always pins a reentry, so an unpinned begin after the boundary
+  // can only come from that history; any other begin keeps the fence.
+  // The interruption that created the obligation can never witness itself: its
+  // targets[0] names the interrupted BEGIN (prior generation), never the reentry.
+  const successorMatches = (basis, row, actor) => singleInterruption(basis)
+    && basis.previous_session_sha256 === actor.session_sha256 && basis.previous_host_runtime === actor.host_runtime
+    && basis.targets[0].begin_key === row.idempotency_key && basis.targets[0].generation === row.lease_generation
+    && basis.targets[0].begin_checksum === recordChecksum(row);
+  const settledLegacySuccessor = (row, actor) => settledSuccessors.some(basis => successorMatches(basis, row, actor))
+    || records.some(terminal => {
+      const interruption = terminal.owner_interruption;
+      if (terminal.action !== 'expired-safe' || interruption?.role !== 'original'
+          || interruption.target_begin !== row.idempotency_key || terminal.lease_generation !== row.lease_generation
+          || position(terminal) <= position(row)) return false;
+      const basis = readRecordJson(interruptionFile(cwd, interruption.operation_id));
+      if (!successorMatches(basis, row, actor)) return false;
+      const witness = storedOwnerInterruptionWitness(cwd, basis);
+      return Boolean(witness?.terminals.some(pin => pin.key === terminal.idempotency_key && pin.sha256 === sha(terminal)));
+    });
+  const legacyReentry = (row, prior, target, boundary) => row.action === 'begin' && !row.batch && !row.linked_entry
+    && !row.resumed_pause && !row.decomposition_entry && !Object.hasOwn(row, 'interruption_reentry')
+    && !Object.hasOwn(row.event || {}, 'interruption_reentry_sha256')
+    && row.unit.key === prior.unit.key && row.after.state.active_slice === target.slice
+    && row.lease_generation !== prior.lease_generation && row.host_runtime === target.actor.host_runtime
+    && position(row) > boundary
+    && settledLegacySuccessor(row, target.actor);
   const pending = [];
   for (const terminal of interruptions) {
     const operation = terminal.owner_interruption.operation_id;
@@ -2596,7 +2627,8 @@ function pendingInvokedReentry(cwd, milestone, inspectingOperation) {
         && row.unit.key === prior.unit.key && row.after.state.active_slice === slice
         && row.lease_generation !== prior.lease_generation && row.host_runtime === target.actor.host_runtime
         && row.event.interruption_reentry_sha256 === interruptionReentryChecksum(target, row)
-        && position(row) > boundary)) pending.push(target);
+        && position(row) > boundary)
+        && !records.some(row => legacyReentry(row, prior, target, boundary))) pending.push(target);
   }
   if (pending.length > 1) throw new ControllerError('owner-interruption-reentry-selection-mismatch', 'ambiguous pending reentry');
   return pending[0] || null;
