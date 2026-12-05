@@ -510,7 +510,7 @@ async function runBootData(){
   const file=path.join(require('./forge-lock').lockPath(w.controlRoot(f.owner),'owner-transport-window'),'binding.json'),original=fs.readFileSync(file);const corrupt=JSON.parse(original);corrupt.native_boot_anchor.payload.uptime_ms='900000';put(file,corrupt);assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-anchor-authentication/);fs.writeFileSync(file,original);
   const noAnchor=JSON.parse(original);delete noAnchor.native_boot_anchor;put(file,noAnchor);assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q}),/native-boot-legacy-anchor-required/);fs.writeFileSync(file,original);
   assert.throws(()=>boot.prepareRecovery({owner:f.owner,request:q,unpersisted:true}),/native-boot-unpersisted-request-forbidden/);assert.throws(()=>boot.prepareRecovery({owner:f.owner,unpersisted:'yes'}),/native-boot-unpersisted-mode-invalid/);
-  assert.throws(()=>boot.prepareRecovery({owner:f.owner,unpersisted:true}),/native-boot-unpersisted-result-unmatched/,'result outside the relay channel is not provably absent');
+  assert.throws(()=>boot.prepareRecovery({owner:f.owner,unpersisted:true}),{code:'native-boot-request-persisted'},'the retained receipt and census in the relay prevent unpersisted recovery');
   const prepared=boot.prepareRecovery({owner:f.owner,request:q});assert.throws(()=>w.recover(f.owner,seen,JSON.parse(JSON.stringify(prepared.witness))),/native-boot-witness-required/);assert.throws(()=>realBoot.assertMeasurementWitness(prepared.witness,{owner:f.owner,binding:seen.binding}),/native-boot-witness-required/);
   const measured=r.capture({owner:f.owner,request:q,bootWitness:prepared.witness});
   assert.equal(measured.observation_sha256,prepared.scope_sha256);
