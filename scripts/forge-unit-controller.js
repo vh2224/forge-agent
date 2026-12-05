@@ -3885,7 +3885,7 @@ module.exports = {
   PROTOCOL_VERSION, BOUNDARY_KINDS, ACTIONS, PHASES, REASON_CODES, TIME_ADMISSION_CODES, ControllerError,
   selectNextUnit, discoverInventory, select, begin, beginSerial, transition, persistResult,
   complete, pause, fail: failUnit, expireSafe, resume, handoff,
-  withOwnerBoundary, verifyCommittedCompletionBoundary, verifyInterruptedClaimBoundary, validatePendingExecutionState, administrativelyReleasedBegin, pendingTransactions, incompleteUnits, pausePartial, pauseDecomposition, reconcilePartialSuccessors, inspectPausedAttempt, verifyCompletedAttempt, validatePausedEntry, projectLogicalHistory, logicalState, resolvePrefs,
+  withOwnerBoundary, verifyCommittedCompletionBoundary, validatePendingExecutionState, administrativelyReleasedBegin, pendingTransactions, incompleteUnits, pausePartial, pauseDecomposition, reconcilePartialSuccessors, inspectPausedAttempt, verifyCompletedAttempt, validatePausedEntry, projectLogicalHistory, logicalState, resolvePrefs,
   transactionDir, resultDir, boundaryDir, eventsFile, transactionFile,
   resultFile, boundaryFile, readEvents, readJson, writeAtomic,
   lookupRecord, recordCandidatePaths, preflightPaths,
@@ -3899,6 +3899,7 @@ module.exports = {
 // Issue 440 (S02/T06): exported non-enumerable so the pinned public inventory
 // (Object.keys of this module) stays byte-identical until its owner re-pins it.
 Object.defineProperties(module.exports, {
+  verifyInterruptedClaimBoundary: { value: verifyInterruptedClaimBoundary, enumerable: false },
   hasPendingInvokedReentry: { value: (cwd, milestone) => pendingInvokedReentry(cwd, milestone) !== null, enumerable: false },
   ATTEMPT_SUCCESSOR_CODES: { value: ATTEMPT_SUCCESSOR_CODES, enumerable: false },
   admitAttemptSuccessor: { value: admitAttemptSuccessor, enumerable: false },
