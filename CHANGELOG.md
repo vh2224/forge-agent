@@ -2,6 +2,9 @@
 
 - `forge-doctor --owner-window --apply --request-unpersisted` recupera, depois de um reboot, a janela Native retida por uma falha anterior ao selo quando o request nunca chegou a ser gravado. Recusa se o canal tiver selo, ponteiro, attempt ou qualquer resultado.
 
+- Ponte nativa com raiz primária SVN: a execute-task nativa do Claude deixa de recusar `native-host-render-isolation-unsupported` quando a raiz primária é SVN. O prompt é renderizado em modo `shared`, sem branch e com CODE_DIR igual ao checkout primário, como o Forge já faz para SVN no sidecar e no isolamento. Raízes git seguem em worktree com o branch observado; outros VCS continuam recusados.
+
+- Snapshots SVN de árvores grandes aceitam um orçamento explícito de tempo e bytes por arquivo e por árvore. A comparação reaproveita os limites registrados e a medição mantém o hash de todo arquivo local, inclusive ignorados.
 
 - `settleInterruptedOwner` admite a interrupção de um único `execute-task` invocado sem receipt nem resposta salva. Exige evidência viva de processo parado, raízes reconciliadas, autorização para retomar a mesma task no mesmo slice e resolução de perguntas pendentes. O terminal `expired-safe` registra `provider_called:'unknown'` e `artifacts_accepted:false`. O novo begin exige uma entrega verificada e mantém o censo estrito de leases. Contrato em `docs/lifecycle-resume.md`.
 

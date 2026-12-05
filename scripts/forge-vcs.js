@@ -550,6 +550,8 @@ const SVN_SNAPSHOT_VERSION = 2;
 const SVN_REVIEW_PROFILE = 'native-review-source-containers-v1';
 const SVN_REVIEW_LIMITATION = 'Only the retained source containers, structural ancestors and physical .gsd were observed. Writes outside this scope are not observed; native tools have no per-call OS write sandbox. Claims authorize only their exact files.';
 const SVN_STRICT_TIMEOUT_MS = 60_000;
+const SVN_STRICT_MAX_TIMEOUT_MS = 600_000;
+const SVN_SNAPSHOT_PREFERENCE_MAX_BYTES = 64 * 1024 ** 3;
 const SVN_COORDINATION_MAX_TIMEOUT_MS = 3_600_000;
 const SVN_STRICT_POLICY = Object.freeze({ maxEntries: 500000, maxDepth: 128,
   maxFileBytes: 512 * 1024 * 1024, maxTotalBytes: 8 * 1024 * 1024 * 1024 });
@@ -811,7 +813,8 @@ function svnStrictSnapshot(cwd, opts = {}) {
   const coordination = opts.coordinationTimeoutMs !== undefined;
   const started = now();
   const budgetMs = coordination ? opts.coordinationTimeoutMs : (opts.strictTimeoutMs ?? SVN_STRICT_TIMEOUT_MS);
-  const maxBudgetMs = coordination ? SVN_COORDINATION_MAX_TIMEOUT_MS : SVN_STRICT_TIMEOUT_MS;
+  const maxBudgetMs = coordination ? SVN_COORDINATION_MAX_TIMEOUT_MS
+    : opts.reviewObservation ? SVN_STRICT_TIMEOUT_MS : SVN_STRICT_MAX_TIMEOUT_MS;
   const diagnostic = { stage: 'policy', budget_ms: budgetMs, inventory_entries: 0,
     inventory_bytes: 0, content_bytes_read: 0 };
   const checkBudget = stage => {
@@ -1026,6 +1029,7 @@ function svnStrictSnapshot(cwd, opts = {}) {
     checkBudget('finalize');
     const coverage = { version: SVN_SNAPSHOT_VERSION, complete: true, scope: observation ? SVN_REVIEW_PROFILE : 'all-local-descendants', code_dir: root,
       ...(observation ? { observation } : {}),
+      ...(!coordination && budgetMs > SVN_STRICT_TIMEOUT_MS ? { strict_timeout_ms: budgetMs } : {}),
       links: 'opaque-no-follow',
       ignored: true, properties: true, administrative_exclusion: '.svn', policy, count: entries.length, bytes,
       fingerprint: evidenceHash(JSON.stringify(entries)) };
@@ -1040,6 +1044,10 @@ function validateSvnStrictSnapshot(snapshot) {
       || coverage.links !== 'opaque-no-follow'
       || coverage.complete !== true || !['all-local-descendants', SVN_REVIEW_PROFILE].includes(coverage.scope) || coverage.ignored !== true
       || coverage.properties !== true || coverage.administrative_exclusion !== '.svn'
+      || coverage.ignored_content !== undefined
+      || (coverage.strict_timeout_ms !== undefined && (coverage.scope !== 'all-local-descendants'
+        || !Number.isSafeInteger(coverage.strict_timeout_ms)
+        || coverage.strict_timeout_ms <= SVN_STRICT_TIMEOUT_MS || coverage.strict_timeout_ms > SVN_STRICT_MAX_TIMEOUT_MS))
       || !Array.isArray(snapshot.entries) || coverage.count !== snapshot.entries.length
       || !validateSvnMaterialBaseline(snapshot.baseline) || coverage.code_dir !== snapshot.baseline.code_dir) return false;
   if (!coverage.policy || Object.keys(coverage.policy).sort().join(',') !== Object.keys(SVN_STRICT_POLICY).sort().join(',')
@@ -1051,6 +1059,7 @@ function validateSvnStrictSnapshot(snapshot) {
       || JSON.stringify(coverage.observation) !== JSON.stringify(snapshot.baseline.observation))) return false;
   for (const entry of snapshot.entries) {
     if (!entry || typeof entry.path !== 'string' || !['dir', 'file', 'missing', 'link'].includes(entry.kind)
+        || entry.content !== undefined
         || (['file', 'link'].includes(entry.kind) ? !/^[a-f0-9]{64}$/.test(entry.hash) : entry.hash !== null)
         || (entry.kind === 'link' && (typeof entry.link_target !== 'string' || entry.hash !== evidenceHash(entry.link_target)))
         || !/^[a-f0-9]{64}$/.test(entry.properties_hash) || !entry.status
@@ -1065,7 +1074,10 @@ function validateSvnStrictSnapshot(snapshot) {
 
 function svnStrictPostChanges(cwd, snapshot, opts) {
   if (!validateSvnStrictSnapshot(snapshot)) return { vcs: 'svn', ok: false, entries: [], error: 'svn-snapshot-invalid' };
+  const recordedTimeout = snapshot.coverage.strict_timeout_ms;
   const after = svnStrictSnapshot(cwd, { ...opts, strictLimits: snapshot.coverage.policy,
+    ...(recordedTimeout !== undefined && opts.strictTimeoutMs === undefined && opts.coordinationTimeoutMs === undefined
+      ? { strictTimeoutMs: recordedTimeout } : {}),
     ...(snapshot.coverage.scope === SVN_REVIEW_PROFILE ? { reviewObservation: snapshot.coverage.observation } : {}) });
   if (!after.ok) return after;
   if (after.coverage.code_dir !== snapshot.coverage.code_dir || after.baseline.fingerprint !== snapshot.baseline.fingerprint) {
@@ -1517,7 +1529,8 @@ function workingStatus(cwd, opts = {}) {
 
 module.exports = {
   SVN_REVIEW_PROFILE, deriveSvnReviewObservation, validateSvnReviewObservation, isSvnProtectedMetadata,
-  SVN_STRICT_POLICY, SVN_COORDINATION_MAX_TIMEOUT_MS, svnMaterialBaseline, validateSvnMaterialBaseline, parseSvnEvidenceXml, validateSvnStrictSnapshot,
+  SVN_STRICT_POLICY, SVN_STRICT_TIMEOUT_MS, SVN_STRICT_MAX_TIMEOUT_MS, SVN_SNAPSHOT_PREFERENCE_MAX_BYTES,
+  SVN_COORDINATION_MAX_TIMEOUT_MS, svnMaterialBaseline, validateSvnMaterialBaseline, parseSvnEvidenceXml, validateSvnStrictSnapshot,
   detectVcs,
   baselineId,
   hashPath,

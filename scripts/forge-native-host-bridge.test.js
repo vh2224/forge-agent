@@ -607,7 +607,7 @@ async function assertManifestSpoolBounds(actualOwnerMetadata=null){
  copy.filename=filename;copy.paths=Module._nodeModulePaths(path.dirname(filename));
  const context={},request={resultFile:null,route:{fixture:true}},realRequire=copy.require.bind(copy);
  copy.require=name=>name==='./forge-native-host-request'?{assertOwnerContext(value){assert.equal(value,context);return{};},assertExecutionRequest(){return request;}}:name==='./forge-unit-sidecar'?{artifactFingerprint(){return'fixture';}}:name==='./forge-attempt-recovery'?{canonicalRequest:r=>r,requestIdentity:()=>({fixture:true})}:realRequire(name);
- copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__spoolData={writeImmutable,reserve,reconcile,read,parse,persistReceipt,spoolBound};\n',filename);
+ copy._compile(raw.replace(/^#![^\n]*(?:\n|$)/,'')+'\nmodule.exports.__spoolData={writeImmutable,reserve,reconcile,read,parse,persistReceipt,spoolBound,safeError};\n',filename);
  const d=copy.exports.__spoolData,limit=copy.exports.LIMIT,root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-manifest-bound-'))),st=fs.statSync(root),row={context,enrollment:{live:false},directory:root,identity:{dev:st.dev,ino:st.ino},reservations:new Set(),dispatch:'fixture'};
  const target=path.join(root,'native-result.manifest.json'),clear=()=>{for(const name of fs.readdirSync(root))fs.unlinkSync(path.join(root,name));};request.resultFile=path.join(root,'native-result');
  try{
@@ -624,6 +624,28 @@ async function assertManifestSpoolBounds(actualOwnerMetadata=null){
   for(const role of ['context','sealed','native-evidence','native-review','native-verification','unknown'])assert.throws(()=>d.reserve(row,role,limit.input+1,target),e=>e.code==='native-host-spool-bound');
   for(const role of ['candidate','return'])assert.throws(()=>d.reserve(row,role,limit.body+1,target),e=>e.code==='native-host-spool-bound');assert.throws(()=>d.reserve(row,'checkpoint',limit.terminal+1,target),e=>e.code==='native-host-spool-bound');
   for(const size of [-1,NaN,Infinity,1.5])assert.throws(()=>d.reserve(row,'native-manifest',size,target),e=>e.code==='native-host-spool-bound');assert.throws(()=>d.reserve(row,'native-manifest',0,target,Array(5).fill(path.join(root,'stage'))),e=>e.code==='native-host-spool-bound');
+  // A refused write names its role and sizes (closed data), so the operator sees which spool file overflowed.
+  {let refused;try{d.reserve(row,'native-manifest',limit.manifest+1,target);}catch(e){refused=e;}
+   assert.deepEqual(refused.spool_diagnostic,{role:'native-manifest',bytes:limit.manifest+1,bound:limit.manifest});
+   assert.deepEqual(d.safeError(refused).spool_diagnostic,{role:'native-manifest',bytes:limit.manifest+1,bound:limit.manifest});
+   assert.equal(d.safeError(Object.assign(new Error('x'),{code:'x',spool_diagnostic:{role:'C:\secret',bytes:1,bound:2}})).spool_diagnostic,undefined);}
+  // Strict SVN census sibling: dedicated role and name, its own bound, outside the worker/evidence aggregate.
+  {const big=Buffer.alloc(limit.aggregate+1024*1024,0x20),sha256=hash(big);
+   const census=path.join(root,'native-result.svn-state.'+sha256+'.json');
+   assert.equal(limit.snapshot,256*1024*1024);assert.equal(d.spoolBound('native-snapshot'),limit.snapshot);
+   assert.throws(()=>d.reserve(row,'native-snapshot',1,target),e=>e.code==='native-host-spool-target','census role requires the census name');
+   assert.throws(()=>d.reserve(row,'native-manifest',1,census),e=>e.code==='native-host-spool-target','census name is reserved to the census role');
+   assert.throws(()=>d.reserve(row,'native-snapshot',1,census,[path.join(root,'stage')]),e=>e.code==='native-host-spool-target');
+   assert.throws(()=>d.reserve(row,'native-snapshot',limit.snapshot+1,census),e=>e.code==='native-host-spool-bound'&&e.spool_diagnostic.role==='native-snapshot');
+   d.writeImmutable(row,'native-snapshot',census,big);assert.equal(row.reservations.size,0);
+   assert.deepEqual(d.writeImmutable(row,'native-snapshot',census,big).sha256,sha256,'an identical census is idempotent');
+   assert.deepEqual(copy.exports.measureNativeSvnCensusSpool(census,limit.snapshotAggregate),
+     {file:census,kind:'file',sha256,bytes:big.length});
+   assert.throws(()=>d.writeImmutable(row,'native-manifest',census,big),e=>e.code==='native-host-spool-target');
+   assert.doesNotThrow(()=>d.writeImmutable(row,'native-manifest',target,manifest),'the census does not consume the ordinary spool aggregate');
+   {const fd=fs.openSync(path.join(root,'native-result.svn-state.'+'b'.repeat(64)+'.json'),'w');try{fs.ftruncateSync(fd,limit.snapshotAggregate-big.length-10);}finally{fs.closeSync(fd);}}
+   assert.throws(()=>d.reserve(row,'native-snapshot',1024,path.join(root,'native-result.svn-state.'+'c'.repeat(64)+'.json')),e=>e.code==='native-host-spool-aggregate');
+   clear();}
   const reservation=d.reserve(row,'native-manifest',manifest.length,target);fs.writeFileSync(target,manifest);assert.equal(d.reconcile(row,reservation),true,'failed-write reconciliation uses the manifest role bound');assert.equal(row.reservations.size,0);clear();
   fs.writeFileSync(path.join(root,'occupied'),Buffer.alloc(9*1024*1024));assert.throws(()=>d.reserve(row,'native-manifest',limit.manifest,target),e=>e.code==='native-host-spool-aggregate');clear();
   fs.writeFileSync(target,'{');assert.throws(()=>d.parse(d.read(target,limit.manifest),limit.manifest),e=>e.code==='native-host-json-invalid');clear();

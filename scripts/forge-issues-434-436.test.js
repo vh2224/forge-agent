@@ -10,8 +10,8 @@ async function fixture(fn) {
   try { const home = path.join(f.dir, 'home'); fs.mkdirSync(home); Object.assign(process.env, { HOME: home, USERPROFILE: home, FORGE_HOME: path.resolve(__dirname, '..') }); return await fn(f); }
   finally { process.env = env; f.cleanup(); }
 }
-function historical(f, { expired = false, result: buildResult } = {}) {
-  const request = require('./forge-issues-429-432.test').activityRequest(f, 'codex');
+function historical(f, { expired = false, result: buildResult, host = 'codex' } = {}) {
+  const request = require('./forge-issues-429-432.test').activityRequest(f, host);
   const bindings = structuredClone(request.verification.bindings); delete request.verification.bindings;
   if (expired) {
     const file = lease.leaseFile(f.owner, 'execute-task/T01'), held = JSON.parse(fs.readFileSync(file));
