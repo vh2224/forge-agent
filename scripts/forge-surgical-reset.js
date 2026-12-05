@@ -341,6 +341,26 @@ function sameRoot(a, b) {
   return typeof a === 'string' && key(a) === key(b);
 }
 
+function svnSnapshotPreference(cwd) {
+  const { SVN_STRICT_TIMEOUT_MS, SVN_STRICT_MAX_TIMEOUT_MS, SVN_SNAPSHOT_PREFERENCE_MAX_BYTES } = vcs;
+  const invalid = () => Object.assign(new Error('svn-snapshot-policy-invalid'), { code: 'svn-snapshot-policy-invalid' });
+  let resolved;
+  try { resolved = require('./forge-prefs').readPrefs(cwd); } catch { throw invalid(); }
+  const value = resolved.prefs?.svn_snapshot;
+  if (value === undefined) return {};
+  if (!resolved.ok || !value || typeof value !== 'object' || Array.isArray(value)
+      || Object.keys(value).some(key => !['timeout_ms', 'max_file_bytes', 'max_total_bytes'].includes(key))) throw invalid();
+  const bounded = (limit, min, max) => Number.isSafeInteger(limit) && limit >= min && limit <= max;
+  if (value.timeout_ms !== undefined && !bounded(value.timeout_ms, SVN_STRICT_TIMEOUT_MS, SVN_STRICT_MAX_TIMEOUT_MS)) throw invalid();
+  const strictLimits = {};
+  for (const [pref, limit] of [['max_file_bytes', 'maxFileBytes'], ['max_total_bytes', 'maxTotalBytes']]) {
+    if (value[pref] === undefined) continue;
+    if (!bounded(value[pref], 1, SVN_SNAPSHOT_PREFERENCE_MAX_BYTES)) throw invalid();
+    strictLimits[limit] = value[pref];
+  }
+  return { strictLimits, ...(value.timeout_ms !== undefined ? { strictTimeoutMs: value.timeout_ms } : {}) };
+}
+
 /** Capture baseline and dirty hashes as one attempt boundary. A second baseline
  * read closes the commit/update race before an external worker is spawned. */
 function captureAttemptSnapshot(cwd, options = {}) {
@@ -365,7 +385,7 @@ function captureAttemptSnapshot(cwd, options = {}) {
   const scope = options.svnReviewScope;
   const reviewObservation = vcsName === 'svn' && scope && sameRoot(scope.code_dir, cwd) ? scope.observation : null;
   const svnState = vcsName === 'svn' ? vcs.captureDirty(cwd, { maxBuffer: OPTS.maxBuffer, vcs: 'svn', strict: true,
-    ...(reviewObservation ? { reviewObservation } : {}) }) : null;
+    ...(reviewObservation ? { reviewObservation } : svnSnapshotPreference(cwd)) }) : null;
   if (svnState && !svnState.ok) throw snapshotFailure(svnState, svnState.error || 'svn-snapshot-unavailable');
   return { attempt_id: options.attemptId || null, start_sha: before, pre_dirty: preDirty, code_dir: path.resolve(cwd), vcs: vcsName,
     ...(svnState ? { svn_state: svnState } : {}) };

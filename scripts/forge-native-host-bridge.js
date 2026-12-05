@@ -5,11 +5,22 @@
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
 const crypto = require('node:crypto'), net = require('node:net'), child = require('node:child_process');
 const LIMIT = Object.freeze({ header: 2048, input: 2097152, manifest: 8388608, body: 1048576,
-  aggregate: 16777216, terminal: 65536, candidates: 8, returns: 2, evidence: 1024, checkpoints: 32 });
+  aggregate: 16777216, terminal: 65536, candidates: 8, returns: 2, evidence: 1024, checkpoints: 32,
+  snapshot: 268435456, snapshotAggregate: 536870912 });
+// Content-addressed SVN census written by the delivery manifest owner. It is
+// accounted apart from the worker/evidence spool and only under its own role.
+const SNAPSHOT_NAME = /^native-result\.svn-state\.([a-f0-9]{64})\.json$/;
 const channels = new WeakMap(), admissions = new WeakMap(), reservations = new WeakMap();
 const hostWitnesses = new WeakMap(), capabilities = new WeakMap(), observations = new WeakMap(), candidates = new WeakMap();
 const own = value => Object.freeze(value);
 function fail(code) { throw Object.assign(new Error(code), { code, stage: 'native-host-bridge' }); }
+// Closed sizing DATA for a refused spool write: role vocabulary and integers only.
+function failSpool(code, role, bytes, bound) { const spool_diagnostic = { role: typeof role === 'string' && /^[a-z][a-z-]{0,39}$/.test(role) ? role : 'invalid',
+  bytes: Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null, bound };
+  throw Object.assign(new Error(code), { code, stage: 'native-host-bridge', spool_diagnostic }); }
+function checkedSpoolDiagnostic(value) { if (!plain(value) || Object.keys(value).sort().join(',') !== 'bound,bytes,role') return null;
+  if (typeof value.role !== 'string' || !/^[a-z][a-z-]{0,39}$/.test(value.role) || !(value.bytes === null || Number.isSafeInteger(value.bytes) && value.bytes >= 0)
+    || !Number.isSafeInteger(value.bound) || value.bound < 0) return null; return { role: value.role, bytes: value.bytes, bound: value.bound }; }
 function hash(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex'); }
 function stable(v) { if (Array.isArray(v)) return v.map(stable); if (v && typeof v === 'object')
   return Object.fromEntries(Object.keys(v).sort().map(k => [k, stable(v[k])])); return v; }
@@ -45,15 +56,37 @@ function parse(bytes, max = LIMIT.input) {
   let value; try { value = JSON.parse(text); } catch { fail('native-host-json-invalid'); }
   if (!plain(value)) fail('native-host-json-object'); return value;
 }
-function binaryMeasure(file) {
+function binaryMeasure(file, max = 512 * 1024 * 1024, boundError = 'native-host-binary-bound') {
   physical(file); const fd = fs.openSync(file, 'r'), h = crypto.createHash('sha256');
-  try { const a = fs.fstatSync(fd); if (a.size > 512 * 1024 * 1024) fail('native-host-binary-bound');
+  try { const a = fs.fstatSync(fd); if (!a.isFile() || a.nlink !== 1 || a.size > max) fail(boundError);
     const chunk = Buffer.alloc(65536); let count, bytes = 0;
     while ((count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) { bytes += count; if (bytes > a.size) fail('native-host-binary-raced'); h.update(chunk.subarray(0, count)); }
     const b = fs.fstatSync(fd), c = fs.lstatSync(file);
     if (bytes !== a.size || ['dev','ino','size','mtimeMs','ctimeMs'].some(k => a[k] !== b[k] || b[k] !== c[k])) fail('native-host-binary-raced');
     physical(file);return{sha256:h.digest('hex'),identity:{dev:a.dev,ino:a.ino,size:a.size,mtimeMs:a.mtimeMs,ctimeMs:a.ctimeMs}};
   } finally { fs.closeSync(fd); }
+}
+function measureNativeSvnCensusSpool(file, remainingBytes) {
+  const name = SNAPSHOT_NAME.exec(path.basename(file));
+  if (!name) return null;
+  if (!Number.isSafeInteger(remainingBytes) || remainingBytes < 0) fail('native-host-snapshot-bound');
+  const evidence = binaryMeasure(file, Math.min(remainingBytes, LIMIT.snapshot), 'native-host-snapshot-bound');
+  if (evidence.sha256 !== name[1]) fail('native-host-snapshot-content-changed');
+  return { file, kind: 'file', sha256: evidence.sha256, bytes: evidence.identity.size };
+}
+function readNativeSvnCensusEvidence(file, expected, materialize = false) {
+  if (!Number.isSafeInteger(expected.bytes) || expected.bytes < 1 || expected.bytes > LIMIT.snapshot) fail('native-svn-state-ref-invalid');
+  try {
+    if (materialize) {
+      const bytes = read(file, expected.bytes);
+      if (bytes.length !== expected.bytes || hash(bytes) !== expected.sha256) fail('native-svn-state-changed');
+      return bytes;
+    }
+    const evidence = binaryMeasure(file, expected.bytes, 'native-svn-state-changed');
+    if (evidence.identity.size !== expected.bytes || evidence.sha256 !== expected.sha256) fail('native-svn-state-changed');
+  } catch (error) {
+    fail(error.code === 'ENOENT' ? 'native-svn-state-missing' : 'native-svn-state-changed');
+  }
 }
 function binaryPin(file,expected){const measured=binaryMeasure(file);if(measured.sha256!==sha(expected))fail('native-host-binary-changed');}
 function versionProbeEnv(){const env={};for(const key of ['PATH','Path','HOME','TMPDIR','LANG','LC_ALL','LC_CTYPE','SystemRoot','SYSTEMROOT','ComSpec','COMSPEC','PATHEXT','APPDATA','LOCALAPPDATA','USERPROFILE','TEMP','TMP'])if(typeof process.env[key]==='string')env[key]=process.env[key];return env;}
@@ -182,35 +215,59 @@ function ownedTarget(row,target) {
   try { physical(target); } catch(error) { if(error.code!=='ENOENT') throw error; }
   return target;
 }
-function spoolBytes(row) {
+function spoolBytes(row,snapshot=false) {
   let total=0; for (const name of fs.readdirSync(row.directory)) { const file=path.join(row.directory,name);
     if(process.platform!=='win32'&&file===endpoint(row.directory)){const stat=fs.lstatSync(file);if(!stat.isSocket()||stat.isSymbolicLink())fail('native-host-channel-socket');continue;}
+    if(SNAPSHOT_NAME.test(name)!==snapshot)continue;
     physical(file);total+=fs.statSync(file).size; }
   return total;
 }
 // The owner-produced manifest embeds protected metadata; it is not a worker body.
-function spoolBound(role) { return ['native-manifest','native-receipt'].includes(role)?LIMIT.manifest:['candidate','return'].includes(role)?LIMIT.body:role==='checkpoint'?LIMIT.terminal:LIMIT.input; }
+function spoolBound(role) { if(role==='native-snapshot')return LIMIT.snapshot; return ['native-manifest','native-receipt'].includes(role)?LIMIT.manifest:['candidate','return'].includes(role)?LIMIT.body:role==='checkpoint'?LIMIT.terminal:LIMIT.input; }
+function assertSpoolTarget(row, role, target) {
+  ownedTarget(row, target);
+  const name = SNAPSHOT_NAME.exec(path.basename(target));
+  if (Boolean(name) !== (role === 'native-snapshot') || name && path.resolve(target) !== path.join(row.directory, name[0]))
+    fail('native-host-spool-target');
+  return name?.[1];
+}
 function reserve(row,role,bytes,target,stagingTargets=[]) {
-  currentChannel(row); ownedTarget(row,target);
-  const bound = spoolBound(role);
-  if (!Number.isSafeInteger(bytes)||bytes<0||bytes>bound||!Array.isArray(stagingTargets)||stagingTargets.length>4) fail('native-host-spool-bound');
-  for(const p of stagingTargets) ownedTarget(row,p);
+  currentChannel(row); assertSpoolTarget(row,role,target);
+  const bound = spoolBound(role), snapshot = role==='native-snapshot';
+  if (!Number.isSafeInteger(bytes)||bytes<0||bytes>bound||!Array.isArray(stagingTargets)||stagingTargets.length>4) failSpool('native-host-spool-bound',role,bytes,bound);
+  if (snapshot&&stagingTargets.length) fail('native-host-spool-target');
+  for(const p of stagingTargets) { ownedTarget(row,p); if(SNAPSHOT_NAME.test(path.basename(p))) fail('native-host-spool-target'); }
   if([...row.reservations].some(h=>{const r=reservations.get(h);return [r.target,...r.staging].some(p=>[target,...stagingTargets].includes(p));})) fail('native-host-spool-reservation-conflict');
-  const reserved=[...row.reservations].reduce((n,h)=>n+reservations.get(h).peak,0),peak=bytes*(1+stagingTargets.length);
-  const allowance=role==='checkpoint-terminal'?LIMIT.aggregate:LIMIT.aggregate-LIMIT.terminal;
-  if(spoolBytes(row)+reserved+peak>allowance) fail('native-host-spool-aggregate');
+  const reserved=[...row.reservations].reduce((n,h)=>{const r=reservations.get(h);return (r.role==='native-snapshot')===snapshot?n+r.peak:n;},0),peak=bytes*(1+stagingTargets.length);
+  const allowance=snapshot?LIMIT.snapshotAggregate:role==='checkpoint-terminal'?LIMIT.aggregate:LIMIT.aggregate-LIMIT.terminal;
+  if(spoolBytes(row,snapshot)+reserved+peak>allowance) failSpool('native-host-spool-aggregate',role,bytes,allowance);
   const handle=own({}); reservations.set(handle,{row,role,bytes,target,staging:[...stagingTargets],peak});row.reservations.add(handle);return handle;
 }
 function reservationOf(row,handle) {const r=reservations.get(handle);if(!r||r.row!==row||!row.reservations.has(handle))fail('native-host-reservation-required');return r;}
-function commit(row,handle) { currentChannel(row);const r=reservationOf(row,handle);if(read(r.target,r.bytes).length!==r.bytes)fail('native-host-spool-write-size');
+function commit(row,handle) { currentChannel(row);const r=reservationOf(row,handle);
+  const bytes=r.role==='native-snapshot'?measureNativeSvnCensusSpool(r.target,r.bytes).bytes:read(r.target,r.bytes).length;
+  if(bytes!==r.bytes)fail('native-host-spool-write-size');
   for(const p of r.staging)if(fs.existsSync(p))fail('native-host-staging-not-settled');row.reservations.delete(handle);reservations.delete(handle);return true; }
-function reconcile(row,handle) { currentChannel(row);const r=reservationOf(row,handle);for(const p of [r.target,...r.staging])if(fs.existsSync(p))read(p,spoolBound(r.role));
-  row.reservations.delete(handle);reservations.delete(handle);if(spoolBytes(row)>LIMIT.aggregate)fail('native-host-spool-aggregate');return true; }
+function reconcile(row,handle) { currentChannel(row);const r=reservationOf(row,handle);for(const p of [r.target,...r.staging])if(fs.existsSync(p)){
+  if (r.role==='native-snapshot') binaryMeasure(p,r.bytes,'native-host-snapshot-bound');
+  else read(p,spoolBound(r.role));
+}
+  row.reservations.delete(handle);reservations.delete(handle);if(spoolBytes(row)>LIMIT.aggregate||spoolBytes(row,true)>LIMIT.snapshotAggregate)fail('native-host-spool-aggregate');return true; }
 function writeImmutable(row,role,target,bytes) {
-  if(!Buffer.isBuffer(bytes))fail('native-host-spool-buffer');ownedTarget(row,target);
-  if(fs.existsSync(target)){if(!read(target,Math.max(bytes.length,1)).equals(bytes))fail('native-host-immutable-conflict');return {file:target,sha256:hash(bytes)};}
+  if(!Buffer.isBuffer(bytes))fail('native-host-spool-buffer');
+  const expected=assertSpoolTarget(row,role,target),bound=spoolBound(role);
+  if(bytes.length>bound)failSpool('native-host-spool-bound',role,bytes.length,bound);
+  const sha256=hash(bytes);
+  if(expected&&sha256!==expected)fail('native-host-snapshot-content-changed');
+  if(fs.existsSync(target)){
+    if(expected){currentChannel(row);const prior=measureNativeSvnCensusSpool(target,bytes.length);
+      if(prior.bytes!==bytes.length||prior.sha256!==sha256)fail('native-host-immutable-conflict');
+      if(spoolBytes(row,true)>LIMIT.snapshotAggregate)failSpool('native-host-spool-aggregate',role,bytes.length,LIMIT.snapshotAggregate);
+    }else if(!read(target,Math.max(bytes.length,1)).equals(bytes))fail('native-host-immutable-conflict');
+    return {file:target,sha256};
+  }
   const h=reserve(row,role,bytes.length,target);try{if(row.enrollment.live&&(role==='sealed'||role==='agent-input-pointer'))writeFreshLiveFile(target,bytes,role);else fs.writeFileSync(target,bytes,{flag:'wx',mode:0o600});commit(row,h);}catch(error){if(row.reservations.has(h))reconcile(row,h);throw error;}
-  return {file:target,sha256:hash(bytes)};
+  return {file:target,sha256};
 }
 function assertOwnedChannel(channel,context) {const row=channels.get(channel);if(!row||row.context!==context)fail('native-host-owned-channel-required');currentChannel(row);
   return own({attempt_id:row.attempt,dispatch_id:row.dispatch,directory:row.directory,result_file:path.join(row.directory,'native-result'),
@@ -365,8 +422,8 @@ function checkedIPCDiagnostic(value){
   return Object.fromEntries(fields.map(k=>[k,descriptors[k].value]));
  }catch{return null;}
 }
-function safeError(error) {let sourceError=null,osDiagnostic=null,unverifiedRefusal=null,ipcDiagnostic=null;try{if(Object.getOwnPropertyDescriptor(error,'code')?.value==='native-host-live-ipc-cap')ipcDiagnostic=checkedIPCDiagnostic(Object.getOwnPropertyDescriptor(error,'ipc_diagnostic')?.value);}catch{}try{unverifiedRefusal=checkedUnverifiedRefusal(Object.getOwnPropertyDescriptor(error,'unverified_refusal')?.value);}catch{}try{sourceError=sourceErrorDiagnostic(error);}catch{}try{osDiagnostic=safeOSDiagnostic(error.os_diagnostic)||childProcessErrorDiagnostic(error);}catch{}return {code:String(error.code||'native-host-owner-failed').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,160),
-  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{}),...(error.code==='native-host-original-bootstrap-required'?{guidance:'Carrier ausente não comprova defeito de settings. Verifique o registro com forge-doctor --check native-hooks; reparo explícito restrito: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. Não há reparo automático nem autoridade por este diagnóstico.'}:{}),...(error.code==='native-host-foreground-unavailable'?{guidance:'Abra uma nova sessão do Claude Code com CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 no ambiente ou no campo env de settings.json.'}:{})};}
+function safeError(error) {let spoolDiagnostic=null;try{spoolDiagnostic=checkedSpoolDiagnostic(Object.getOwnPropertyDescriptor(error,'spool_diagnostic')?.value);}catch{}let sourceError=null,osDiagnostic=null,unverifiedRefusal=null,ipcDiagnostic=null;try{if(Object.getOwnPropertyDescriptor(error,'code')?.value==='native-host-live-ipc-cap')ipcDiagnostic=checkedIPCDiagnostic(Object.getOwnPropertyDescriptor(error,'ipc_diagnostic')?.value);}catch{}try{unverifiedRefusal=checkedUnverifiedRefusal(Object.getOwnPropertyDescriptor(error,'unverified_refusal')?.value);}catch{}try{sourceError=sourceErrorDiagnostic(error);}catch{}try{osDiagnostic=safeOSDiagnostic(error.os_diagnostic)||childProcessErrorDiagnostic(error);}catch{}return {code:String(error.code||'native-host-owner-failed').replace(/[^A-Za-z0-9_.-]/g,'').slice(0,160),
+  stage:typeof error.stage==='string'?error.stage:'native-host-bridge',provider_called:unverifiedRefusal?'unknown':[true,false].includes(error.provider_called)?error.provider_called:'unknown',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{}),...(sourceError?{source_error:sourceError}:{}),...(spoolDiagnostic?{spool_diagnostic:spoolDiagnostic}:{}),...(unverifiedRefusal?{unverified_refusal:unverifiedRefusal}:{}),...(ipcDiagnostic?{ipc_diagnostic:ipcDiagnostic}:{}),...(error.code==='native-host-original-bootstrap-required'?{guidance:'Carrier ausente não comprova defeito de settings. Verifique o registro com forge-doctor --check native-hooks; reparo explícito restrito: node "<FORGE_SCRIPTS_DIR>/merge-settings.js" "<CLAUDE_RUNTIME_HOME>/settings.json" --hooks-only. Não há reparo automático nem autoridade por este diagnóstico.'}:{}),...(error.code==='native-host-foreground-unavailable'?{guidance:'Abra uma nova sessão do Claude Code com CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 no ambiente ou no campo env de settings.json.'}:{})};}
 function tellParent(message) {if(process.connected&&typeof process.send==='function')process.send(message,()=>{});}
 function reply(socket,value) {const bytes=json(value);if(bytes.length>LIMIT.header)fail('native-host-ack-bound');socket.write(bytes);}
 // Local-only bounded timing DATA. Never read by an admission/authority decision.
@@ -1424,5 +1481,5 @@ function fixtureCompletionReply(row,socket,result,releaseAdmission){
  waitForCompletion(row,socket).then(facts=>{let bytes=Buffer.alloc(0),done=false;socket.on('data',chunk=>{if(done)return;bytes=Buffer.concat([bytes,chunk]);if(bytes.length>LIMIT.header){done=true;socket.destroy();return;}const at=bytes.indexOf(10);if(at<0)return;done=true;try{const ack=parse(bytes.subarray(0,at),LIMIT.header);closed(ack,['kind','ready_sha256'],'native-host-fixture-ready-receipt');if(ack.kind!=='fixture-ready-received'||ack.ready_sha256!==nativeDigest(currentReadyFacts(row)))fail('native-host-fixture-ready-receipt');row.readyReceiptObserved=true;socket.end();releaseAdmission();closeAfterReadyReceipt(row);}catch{socket.destroy();}});reply(socket,{protocol_version:1,ack:'retained',phase:row.phase,ready:true,completion_receipt:facts,sha256:result?.sha256||null});},error=>{if(error.code==='native-host-ready-observer-lost')return;reply(socket,{protocol_version:1,ack:'retained',phase:row.phase,ready:false,error:safeError(error),sha256:result?.sha256||null});releaseAdmission();socket.end();});
 }
 
-module.exports={deferCurrentHostFileLock,assertFileLockDeferral,agentInputOutputLimit,runOriginalReplayPublication,prepareTransportBudget,validateInitialPrepareCommand,assertOriginalPreparePost,collectOriginalHookBootstrap,assertOriginalHookResumeBootstrap,relayCurrentHostHook,assertLiveRelayReference,assertLiveControlCommand,main,LIMIT,relayHookObservation,assertOwnedChannel,assertNativeAdmission,assertHostObservation,assertIngressCapability,assertHostObservationAndIngress,assertObservation,assertCandidate};
+module.exports={deferCurrentHostFileLock,assertFileLockDeferral,agentInputOutputLimit,runOriginalReplayPublication,prepareTransportBudget,validateInitialPrepareCommand,assertOriginalPreparePost,collectOriginalHookBootstrap,assertOriginalHookResumeBootstrap,relayCurrentHostHook,assertLiveRelayReference,assertLiveControlCommand,main,LIMIT,relayHookObservation,assertOwnedChannel,assertNativeAdmission,assertHostObservation,assertIngressCapability,assertHostObservationAndIngress,assertObservation,assertCandidate,measureNativeSvnCensusSpool,readNativeSvnCensusEvidence};
 if(require.main===module)main().catch(error=>{process.stderr.write(JSON.stringify(safeError(error))+'\n');process.exitCode=1;});

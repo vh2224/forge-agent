@@ -845,6 +845,43 @@ test('strict SVN fails closed on count, bytes, depth and read/access failure; li
   } finally { fs.openSync = original; }
 }));
 
+test('strict SVN applies the resolved byte budgets and still hashes ignored content', () => strictSvnFixture(({ lab, svn, write }) => {
+  svn('propset', 'svn:ignore', 'cache', '.');
+  svn('commit', '-m', 'ignore cache');
+  write('cache/a.bin', 'alpha');
+  const reset = require('./forge-surgical-reset');
+  const prefs = path.join(lab.wc, '.gsd', 'forge-prefs.jsonc');
+  fs.mkdirSync(path.dirname(prefs), { recursive: true });
+  const configure = value => fs.writeFileSync(prefs, JSON.stringify({ svn_snapshot: value }));
+  configure({ max_file_bytes: 4096, max_total_bytes: 1 });
+  assert.throws(() => reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }), { code: 'svn-snapshot-limit' });
+  configure({ timeout_ms: 120000, max_file_bytes: 4096, max_total_bytes: 8192 });
+  const initial = reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }).svn_state;
+  assert(vcs.validateSvnStrictSnapshot(initial));
+  assert.strictEqual(initial.coverage.policy.maxFileBytes, 4096);
+  assert.strictEqual(initial.coverage.policy.maxTotalBytes, 8192);
+  assert.strictEqual(initial.coverage.strict_timeout_ms, 120000);
+  const ignored = initial.entries.find(row => row.path === 'cache/a.bin');
+  assert.strictEqual(ignored.hash, require('node:crypto').createHash('sha256').update('alpha').digest('hex'));
+  write('cache/a.bin', 'bravo');
+  const next = vcs.postChanges(lab.wc, initial, { vcs: 'svn', strict: true });
+  assert(next.ok, next.error);
+  assert.deepStrictEqual(next.entries, [{ path: 'cache/a.bin', status: 'M' }]);
+  assert.strictEqual(next.coverage.policy.maxTotalBytes, 8192);
+  const partial = structuredClone(initial);
+  partial.coverage.ignored_content = 'metadata';
+  assert.strictEqual(vcs.validateSvnStrictSnapshot(partial), false);
+  for (const value of [null, [], 'metadata', { ignored_content: 'metadata' }, { timeout_ms: 1000 },
+    { timeout_ms: 600001 }, { max_file_bytes: 0 }, { max_total_bytes: 68719476737 }]) {
+    configure(value);
+    assert.throws(() => reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }), { code: 'svn-snapshot-policy-invalid' });
+  }
+  fs.writeFileSync(prefs, '{}');
+  const defaults = reset.captureAttemptSnapshot(lab.wc, { vcsName: 'svn' }).svn_state.coverage;
+  assert.deepStrictEqual(defaults.policy, vcs.SVN_STRICT_POLICY);
+  assert.strictEqual(defaults.strict_timeout_ms, undefined);
+}));
+
 test('strict SVN rejects oversized inventory before content reads or SVN commands', () => strictSvnFixture(({ lab, write }) => {
   write('a.txt', '1234'); write('z/cache.bin', '5678');
   const originalOpen = fs.openSync;
@@ -894,7 +931,7 @@ test('strict SVN bounds each command by remaining time and preserves timeout cau
   assert.strictEqual(timeout.diagnostic.stage, 'svnversion');
 }));
 
-test('strict SVN extends only the owner coordination deadline and keeps the command cap', () => strictSvnFixture(({ lab, write }) => {
+test('strict SVN carries an extended whole-tree deadline and preserves the owner coordination cap', () => strictSvnFixture(({ lab, write }) => {
   write('a.txt', 'content');
   let clock = 0;
   const timeouts = [];
@@ -907,13 +944,28 @@ test('strict SVN extends only the owner coordination deadline and keeps the comm
   const standard = vcs.captureDirty(lab.wc, opts);
   assert.strictEqual(standard.error, 'svn-snapshot-timeout');
   assert.strictEqual(standard.diagnostic.budget_ms, 60000);
-  const outOfScope = vcs.captureDirty(lab.wc, { ...opts, strictTimeoutMs: 120000 });
+  const outOfScope = vcs.captureDirty(lab.wc, { ...opts, strictTimeoutMs: vcs.SVN_STRICT_MAX_TIMEOUT_MS + 1 });
   assert.strictEqual(outOfScope.error, 'svn-snapshot-policy-invalid');
+  clock = 0;
+  const full = vcs.captureDirty(lab.wc, { ...opts, strictTimeoutMs: 120000 });
+  assert(full.ok, full.error);
+  assert.strictEqual(full.coverage.strict_timeout_ms, 120000);
+  assert(clock > 60000);
+  clock = 0;
+  const compared = vcs.postChanges(lab.wc, full, opts);
+  assert(compared.ok, compared.error);
+  assert.deepStrictEqual(compared.entries, []);
+  assert.strictEqual(compared.coverage.strict_timeout_ms, 120000);
+  assert(clock > 60000);
+  assert(!vcs.validateSvnStrictSnapshot({ ...full, coverage: { ...full.coverage, strict_timeout_ms: 600001 } }));
+  clock = 0;
+  assert.strictEqual(vcs.postChanges(lab.wc, full, { ...opts, strictTimeoutMs: 60000 }).error, 'svn-snapshot-timeout');
   clock = 0;
   timeouts.length = 0;
   const extended = vcs.captureDirty(lab.wc, { ...opts, captureMode: true, coordinationTimeoutMs: 120000 });
   assert(extended.ok, extended.error);
   assert(vcs.validateSvnStrictSnapshot(extended));
+  assert.strictEqual(extended.coverage.strict_timeout_ms, undefined);
   assert(clock > 60000);
   assert(timeouts.every(timeout => timeout > 0 && timeout <= 15000));
 }));

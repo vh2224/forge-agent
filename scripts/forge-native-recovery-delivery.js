@@ -127,6 +127,12 @@ function createDocumentaryContinuation({originalManifestFile,originalResultFile,
     ||hash(fs.readFileSync(request.planFile))!==original.plan_sha256
     ||request.milestoneId!==original.request.milestoneId||request.sliceId!==original.request.sliceId
     ||request.taskId!==original.request.taskId)fail('documentary-continuation-identity');
+  const originalCensus=svnCensusReferences(original.prepared.snapshots,original.request.resultFile);
+  if(originalCensus.length&&path.resolve(originalManifestFile)!==path.resolve(original.request.resultFile+'.manifest.json'))
+    fail('documentary-original-binding');
+  for(const ref of originalCensus)for(const root of [request.contextRoot,...request.execution_contract.code_roots.map(row=>row.path)])
+    api('forge-xllm').validateResultFileTarget(ref.file,root);
+  assertSvnCensusReferences(originalCensus);
   const plan=fs.readFileSync(request.planFile,'utf8'), loc=api('forge-unit-sidecar').locations(request);
   const inventory=api('forge-delivery').inventoryPlan(plan,request.planFile,loc.rules[loc.delivery.input].unit);
   const writes=roots.validatePlan(plan,request.execution_contract).writes;
@@ -172,7 +178,8 @@ function createDocumentaryContinuation({originalManifestFile,originalResultFile,
   if(resumed&&(path.resolve(continuationManifestFile)!==path.resolve(request.resultFile+'.manifest.json')
     ||roots.digest(wireProjection(resumed.request))!==roots.digest(wireProjection(request))
     ||roots.digest(resumed.documentary_continuation)!==roots.digest(evidence)
-    ||roots.digest(resumed.prepared.snapshots)!==roots.digest(original.prepared.snapshots)))fail('documentary-resume-binding');
+    ||roots.digest(resumed.prepared.snapshots.map(snapshotCensusBinding))!==roots.digest(original.prepared.snapshots.map(snapshotCensusBinding))))
+    fail('documentary-resume-binding');
   const assertRestored=()=>{
     for(const snapshot of original.prepared.snapshots){
       const root=request.execution_contract.code_roots.find(row=>row.id===snapshot.root_id);
@@ -555,6 +562,63 @@ function writeAttemptSpool(request,handle,role,file,bytes,options){
   const admission=api('forge-native-host-bridge').assertNativeAdmission(handle,request);
   return admission.writeImmutable(role,file,Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes));
 }
+// A strict SVN census inventories and hashes every path (183k rows, ~60 MB in a
+// real working copy), which no bounded manifest can carry. The manifest keeps
+// {sha256, bytes} of the exact census bytes; the census lives in an immutable,
+// content-addressed sibling of the result file. Legacy embedded snapshots stay valid.
+const svnCensusLimits=api('forge-native-host-bridge').LIMIT;
+const SVN_STATE_MAX_BYTES=svnCensusLimits.snapshot;
+function svnStateFile(resultFile,sha256){return resultFile+'.svn-state.'+sha256+'.json';}
+function externalizeSvnStates(snapshots,resultFile){
+  const pending=new Map();let total=0;
+  const out=snapshots.map(snapshot=>{
+    if(!Object.hasOwn(snapshot,'svn_state'))return snapshot;
+    const bytes=Buffer.from(JSON.stringify(snapshot.svn_state));
+    if(bytes.length>SVN_STATE_MAX_BYTES)fail('native-svn-state-bound');
+    const sha256=hash(bytes),{svn_state,...rest}=snapshot;
+    if(!pending.has(sha256)){
+      total+=bytes.length;
+      if(total>svnCensusLimits.snapshotAggregate)fail('native-svn-state-aggregate');
+      pending.set(sha256,{file:svnStateFile(resultFile,sha256),bytes});
+    }
+    return {...rest,svn_state_ref:{sha256,bytes:bytes.length}};
+  });
+  return {snapshots:out,pending:[...pending.values()]};
+}
+function svnStateRef(snapshot){
+  const ref=snapshot?.svn_state_ref;
+  if(!ref||typeof ref!=='object'||Array.isArray(ref)||Object.keys(ref).sort().join(',')!=='bytes,sha256'
+    ||typeof ref.sha256!=='string'||!/^[a-f0-9]{64}$/.test(ref.sha256)||!Number.isSafeInteger(ref.bytes)||ref.bytes<1||ref.bytes>SVN_STATE_MAX_BYTES
+    ||Object.hasOwn(snapshot,'svn_state'))fail('native-svn-state-ref-invalid');
+  return ref;
+}
+function snapshotCensusBinding(snapshot){
+  if(!Object.hasOwn(snapshot,'svn_state'))return snapshot;
+  const {svn_state,...rest}=snapshot,bytes=Buffer.from(JSON.stringify(svn_state));
+  return {...rest,svn_state_ref:{sha256:hash(bytes),bytes:bytes.length}};
+}
+// Returns the exact census bound by a manifest snapshot, embedded or external.
+function readSnapshotSvnState(resultFile,snapshot){
+  if(!Object.hasOwn(snapshot||{},'svn_state_ref'))return snapshot?.svn_state;
+  const ref=svnStateRef(snapshot),file=svnStateFile(resultFile,ref.sha256);
+  const bytes=api('forge-native-host-bridge').readNativeSvnCensusEvidence(file,ref,true);
+  try{return JSON.parse(bytes);}catch{fail('native-svn-state-changed');}
+}
+function svnCensusReferences(snapshots,resultFile){
+  const references=new Map();let total=0;
+  for(const snapshot of snapshots){
+    if(!Object.hasOwn(snapshot,'svn_state_ref'))continue;
+    const ref=svnStateRef(snapshot),previous=references.get(ref.sha256);
+    if(previous){if(previous.bytes!==ref.bytes)fail('native-svn-state-ref-invalid');continue;}
+    total+=ref.bytes;
+    if(total>svnCensusLimits.snapshotAggregate)fail('native-svn-state-aggregate');
+    references.set(ref.sha256,{...ref,file:svnStateFile(resultFile,ref.sha256)});
+  }
+  return [...references.values()];
+}
+function assertSvnCensusReferences(references){
+  for(const ref of references)api('forge-native-host-bridge').readNativeSvnCensusEvidence(ref.file,ref);
+}
 function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linkedEntryOptions,savedManifest,persistDeliveryReceipt,leaseRenewal,documentaryContinuation,coveragePolicy,supplementalCoverage,verificationContinuation,artifactAdvisoryReview,onPhase,onCheck,nativeHostAdmission}={}){
   if(typeof assertBoundary!=='function'||typeof assertAuthority!=='function')fail('live-controller-boundary-required');
   if(nativeHostAdmission!==undefined)api('forge-native-host-bridge').assertNativeAdmission(nativeHostAdmission,request);
@@ -581,10 +645,12 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   const checked=roots.validatePlan(plan,r.execution_contract);
   const standalone=r.scope==='standalone-task';
   const taskPreparation=standalone?execution.prepare({...r,nativeInvocation},r.contextRoot || r.cwd,r.cwd):null;
+  let svnStatePending=[];
   const prepared=savedManifest?.prepared || {execution_contract:r.execution_contract,claims:checked.writes,
     snapshots:taskPreparation?.snapshots || r.execution_contract.code_roots.map(root=>({...api('forge-surgical-reset').captureAttemptSnapshot(root.path),root_id:root.id})),
     protected_owner:execution.protectedSnapshot(r.contextRoot),
     protected_roots:r.execution_contract.code_roots.map(root=>({root_id:root.id,path:root.path,snapshot:execution.protectedSnapshot(root.path)}))};
+  if(!savedManifest){const external=externalizeSvnStates(prepared.snapshots,r.resultFile);prepared.snapshots=external.snapshots;svnStatePending=external.pending;}
   const planHash=hash(plan),contextHash=hash(context);
   const inputs = savedManifest?.inputs || (taskPreparation ? Object.keys(taskPreparation.inputs).map(file=>['Task input',file]) : inputSections(r)).map(([label,file]) => ({label,file,sha256:hash(readInput(file))}));
   const {identity:verificationIdentity,seal}=verificationPolicy(r,plan);
@@ -658,8 +724,11 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   if(policy&&!supplement)manifest.coverage_policy=policy;
   if(savedManifest && roots.digest(manifest)!==roots.digest(savedManifest))fail('milestone-manifest-changed');
   const manifestFile=r.resultFile+'.manifest.json', receiptFile=r.resultFile+'.receipt.json';
-  for(const file of [manifestFile,receiptFile])for(const root of [r.contextRoot,...r.execution_contract.code_roots.map(row=>row.path)])
+  const svnReferences=svnCensusReferences(prepared.snapshots,r.resultFile);
+  for(const file of [manifestFile,receiptFile,...svnReferences.map(ref=>ref.file)])for(const root of [r.contextRoot,...r.execution_contract.code_roots.map(row=>row.path)])
     api('forge-xllm').validateResultFileTarget(file,root);
+  const assertSvnStateRefs=()=>assertSvnCensusReferences(svnReferences);
+  if(savedManifest)assertSvnStateRefs();
   const attemptByRecord=new WeakMap();
   const mintAttempt=(record,pointer,bytes)=>{
     if(record.phase!=='ready')return;
@@ -698,6 +767,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   };
   const persist=record=>{
     if(typeof persistDeliveryReceipt!=='function')fail('milestone-receipt-persistence-required');
+    if(record.phase==='ready')assertSvnStateRefs();
     const bytes=JSON.stringify(record), sha256=hash(bytes), file=receiptFile+'.'+sha256+'.json';
     for(const root of [r.contextRoot,...r.execution_contract.code_roots.map(row=>row.path)])api('forge-xllm').validateResultFileTarget(file,root);
     try {writeAttemptSpool(request,nativeHostAdmission,'native-receipt',file,bytes,{flag:'wx'});}catch(error){
@@ -726,6 +796,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   };
   let refusedClosure=null;
   const open=()=>{if(refusedClosure)fail('native-refusal-closed');};
+  const guardPublication=()=>{guard(true);assertSvnStateRefs();};
   return {
     reviewDocumentary({returnedReceiptFile,attestReview,attestStoppedWriter}={}){
       guard(true);
@@ -795,10 +866,18 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
     manifest(){return structuredClone(manifest);},
     start(){
       open();guard();
+      // The census precedes the manifest: a published manifest never names a missing census.
+      for(const row of svnStatePending){
+        try {writeAttemptSpool(request,nativeHostAdmission,'native-snapshot',row.file,row.bytes,{flag:'wx',mode:0o600});}catch(error){
+          if(error.code!=='EEXIST')throw error;
+        }
+      }
+      assertSvnStateRefs();
       const bytes=JSON.stringify(manifest);
       try {writeAttemptSpool(request,nativeHostAdmission,'native-manifest',manifestFile,bytes,{flag:'wx'});}catch(error){
         if(error.code!=='EEXIST'||fs.readFileSync(manifestFile,'utf8')!==bytes)throw error;
       }
+      svnStatePending=[];
       phase('executing');
       return {manifest_file:manifestFile,manifest_sha256:hash(bytes),receipt_file:receiptFile};
     },
@@ -930,14 +1009,14 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
         milestone_delivery:{...(standalone?{scope:'standalone-task'}:{}),plan_sha256:planHash,protected_owner:prepared.protected_owner,protected_roots:prepared.protected_roots,code_state:execution.replayState(r.cwd,r.execution_contract)}};
       phase('publishing');
       persist(record);
-      side.materialize(verified.publicationRequest,record,()=>guard(true),undefined,renewal?{leaseRenewal}:undefined);
+      side.materialize(verified.publicationRequest,record,guardPublication,undefined,renewal?{leaseRenewal}:undefined);
       for(const artifact of artifacts)if(fs.readFileSync(path.join(r.contextRoot,artifact.path),'utf8')!==artifact.content)fail('publication-readback-mismatch');
       phase('completed');
       return mintPublished(record);
     },
     replayReady(record){
       if(nativeHostAdmission!==undefined)api('forge-native-host-bridge').assertNativeAdmission(nativeHostAdmission,request).assertTerminalAdmission();
-      open();guard(true);
+      open();guardPublication();
       if(Boolean(record.verification_continuation)!==Boolean(verificationExtra)
         ||verificationExtra&&roots.digest(record.verification_continuation)!==roots.digest(verificationExtra.evidence))fail('verification-continuation-replay-authority-required');
       if(verificationExtra){
@@ -1000,7 +1079,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
             loc.allowed,loc.required,Infinity,loc.rules))fail('milestone-ready-receipt-invalid');
       execution.verifyResult(r.cwd,prepared,record.result);
       phase('publishing');
-      side.materialize(r,record,()=>guard(true),undefined,renewal?{leaseRenewal}:undefined);
+      side.materialize(r,record,guardPublication,undefined,renewal?{leaseRenewal}:undefined);
       phase('completed');
       return mintPublished(record);
     },
@@ -1098,4 +1177,4 @@ async function replay({request,recovery,runtime,nativeOptions}) {
   const verified=successor(()=>session.verify(effectiveResult)),published=successor(()=>session.publish(effectiveResult));
   return {action:'replay',provider_called:false,result:{verified,published}};
 }
-module.exports={prepare,replay,getPublicationWitness,assertOriginalPublicationWitness,getPublicationAttemptWitness,assertOriginalPublicationAttemptWitness,requireExplicitVerify,criterionBindings,resultContract,packagePrompt,readInput,INPUT_MAX_BYTES,createLeaseRenewalReconciliation,reconcileLeaseRenewalSurface,createDocumentaryContinuation,createVerificationContinuation,isGlobalEvidenceLine,isObservedTestLine};
+module.exports={prepare,replay,readSnapshotSvnState,SVN_STATE_MAX_BYTES,getPublicationWitness,assertOriginalPublicationWitness,getPublicationAttemptWitness,assertOriginalPublicationAttemptWitness,requireExplicitVerify,criterionBindings,resultContract,packagePrompt,readInput,INPUT_MAX_BYTES,createLeaseRenewalReconciliation,reconcileLeaseRenewalSurface,createDocumentaryContinuation,createVerificationContinuation,isGlobalEvidenceLine,isObservedTestLine};

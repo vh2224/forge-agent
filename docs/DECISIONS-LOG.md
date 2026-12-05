@@ -1241,6 +1241,28 @@ Accept a bounded `timeoutMs` in the Sidecar recovery snapshot limits and carry i
 
 The owner fixtures compare different time budgets and preserve original metadata when bound evidence changes. The VCS fixture exercises the distinction between the ordinary and extended deadlines with an injected clock and real SVN commands.
 
+## 2026-12-04 — Budget full SVN snapshots for larger working copies (#593)
+
+The reporting working copy contained about 15 GB of data, much of it ignored build cache. The ordinary 8 GiB total budget refused it before dispatch. The before/after checks use content hashes to establish whether writes stayed within the claim, including when an ignored path is explicitly claimed.
+
+Use the root's resolved `svn_snapshot` preferences to set time and byte budgets for an ordinary whole-tree SVN snapshot. The default remains 60 seconds, 512 MiB per file and 8 GiB total. The configured ceiling is 600 seconds and 64 GiB for each byte limit. Every measured file, including ignored files, keeps its content hash.
+
+The comparison reuses the snapshot's byte limits and recorded extended deadline unless given an explicit deadline. The profile for scoped review-fix and the fenced owner coordination API retain their own limits. A larger budget can increase the time spent at each checkpoint, and an over-budget tree still refuses the snapshot. The altered path has been tested with an isolated SVN fixture and controlled time, with no measurement of the reporting working copy.
+
+## 2026-12-04 — Render SVN primary roots as shared in the native host bridge
+
+The Claude native host bridge refused every task whose primary code root was SVN (`native-host-render-isolation-unsupported`), because it always rendered worktree isolation with the observed git branch. SVN has no branch or worktree isolation, and forge-isolation already runs SVN roots shared. The only remaining route for those projects was the CLI sidecar, which requires a separately registered account.
+
+For an SVN primary root, render `shared` isolation with CODE_DIR equal to the primary checkout and no branch. This matches the sidecar prompt for the same unit. Git roots keep worktree isolation with the observed branch. Other VCS values and a missing primary root still refuse. The snapshot, delivery and read-only guard paths already handle SVN.
+
+## 2026-12-04 — Bind the strict SVN census outside the Native manifest
+
+A real SVN working copy produced a strict census of 183,497 hashed entries, about 61 MiB of JSON. The Native delivery manifest embedded it, and the owner bridge refused the write with `native-host-spool-bound` against the 8 MiB manifest bound. The refusal named neither the role nor the size.
+
+Keep the manifest bounded. `prepared.snapshots[].svn_state` becomes `svn_state_ref: {sha256, bytes}`, which binds the exact census bytes. The bytes live in the immutable, content-addressed sibling `<resultFile>.svn-state.<sha256>.json`. The owner writes and verifies them before publishing the manifest. The bridge admits only the exact Native result sibling under the dedicated `native-snapshot` role, with the same check on an identical write. The 256 MiB per-file bound and separate 512 MiB aggregate apply to the distinct censuses proposed before writing and to the bridge spool. The attempt verifies the protected path, size and digest at start, resume and publication. It refuses `native-svn-state-missing`, `native-svn-state-changed` or `native-svn-state-ref-invalid` when that evidence fails. Manifests with an embedded census remain readable through `readSnapshotSvnState`. Spool size refusals carry the role, byte count and bound.
+
+The orphan and post-reboot readers use the same bounded digest measurement for the Native census files. A complete census can be measured before the manifest exists. The observation covers only custody of the bytes and preserves the surrounding recovery controls. Reset uses its own repository state. The fixtures cover a census above the 8 MiB manifest limit, rereading at resume and replay, a missing or changed census, legacy embedded reads, and recovery with a census above the 16 MiB ordinary spool limit.
+
 ## 2026-12-05 — Seal the Agent foreground argument instead of requiring the environment proof (#603)
 
 The Native bridge admitted the worker `Agent` only when the Claude Code process had `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, because Claude Code 2.1.333 exposed no `run_in_background` parameter to seal. The requirement was undocumented and was checked only after the owner window was held, so a session opened without it locked up and needed a reboot to recover.
