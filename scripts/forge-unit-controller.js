@@ -2542,22 +2542,34 @@ function pendingInvokedReentry(cwd, milestone, inspectingOperation) {
   };
   // A begin committed before the reentry fence existed carries no pin. It still
   // discharged the obligation when the recipient actor itself owned it and a later
-  // verified single-target interruption, anchored in the retained run history,
+  // verified single-target interruption, retained by the run or its archive,
   // names exactly that begin and generation with the recipient as previous owner.
   // Current code always pins a reentry, so an unpinned begin after the boundary
   // can only come from that history; any other begin keeps the fence.
   // The interruption that created the obligation can never witness itself: its
   // targets[0] names the interrupted BEGIN (prior generation), never the reentry.
+  const successorMatches = (basis, row, actor) => singleInterruption(basis)
+    && basis.previous_session_sha256 === actor.session_sha256 && basis.previous_host_runtime === actor.host_runtime
+    && basis.targets[0].begin_key === row.idempotency_key && basis.targets[0].generation === row.lease_generation
+    && basis.targets[0].begin_checksum === recordChecksum(row);
+  const settledLegacySuccessor = (row, actor) => settledSuccessors.some(basis => successorMatches(basis, row, actor))
+    || records.some(terminal => {
+      const interruption = terminal.owner_interruption;
+      if (terminal.action !== 'expired-safe' || interruption?.role !== 'original'
+          || interruption.target_begin !== row.idempotency_key || terminal.lease_generation !== row.lease_generation
+          || position(terminal) <= position(row)) return false;
+      const basis = readRecordJson(interruptionFile(cwd, interruption.operation_id));
+      if (!successorMatches(basis, row, actor)) return false;
+      const witness = storedOwnerInterruptionWitness(cwd, basis);
+      return Boolean(witness?.terminals.some(pin => pin.key === terminal.idempotency_key && pin.sha256 === sha(terminal)));
+    });
   const legacyReentry = (row, prior, target, boundary) => row.action === 'begin' && !row.batch && !row.linked_entry
     && !row.resumed_pause && !row.decomposition_entry && !Object.hasOwn(row, 'interruption_reentry')
     && !Object.hasOwn(row.event || {}, 'interruption_reentry_sha256')
     && row.unit.key === prior.unit.key && row.after.state.active_slice === target.slice
     && row.lease_generation !== prior.lease_generation && row.host_runtime === target.actor.host_runtime
     && position(row) > boundary
-    && settledSuccessors.some(basis => basis.previous_session_sha256 === target.actor.session_sha256
-      && basis.previous_host_runtime === target.actor.host_runtime
-      && basis.targets[0].begin_key === row.idempotency_key && basis.targets[0].generation === row.lease_generation
-      && basis.targets[0].begin_checksum === recordChecksum(row));
+    && settledLegacySuccessor(row, target.actor);
   const pending = [];
   for (const terminal of interruptions) {
     const operation = terminal.owner_interruption.operation_id;

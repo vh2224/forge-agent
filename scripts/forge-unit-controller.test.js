@@ -2127,6 +2127,10 @@ function testLegacyInvokedReentryDischarged() {
       assert.strictEqual(resumed.unit.key, legacy.unit.key);
       const begun = controller.lookupRecord(f.cwd, 'transaction', resumed.details.transaction.idempotency_key);
       assert.strictEqual(Object.hasOwn(begun, 'interruption_reentry'), false, 'no pin is demanded after discharge');
+      f.runs.remove(f.cwd, f.seed.milestone);
+      assert.strictEqual(f.runs.get(f.cwd, f.seed.milestone), null);
+      assert.strictEqual(controller.hasPendingInvokedReentry(f.cwd, f.seed.milestone), false,
+        'canonical archival preserves proof of the exact successor and discharges the legacy boundary');
     } finally { cleanup(f.cwd); }
   } finally { if (oldSession === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = oldSession; }
 }
