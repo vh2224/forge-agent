@@ -1020,7 +1020,98 @@ const originalLoad=Module._load;Module._load=function(request,parent,isMain){if(
  }finally{for(const k of Object.keys(process.env))if(!(k in saved))delete process.env[k];Object.assign(process.env,saved);assert.equal(fs.realpathSync.native(lab),lab);assert.equal(path.dirname(lab),base);assert.equal(fs.readFileSync(path.join(lab,'OWNED'),'utf8'),marker);if(fixtureComplete)fs.rmSync(lab,{recursive:true,force:true});else console.error(JSON.stringify({kind:'locator-fixture-retained',directory:lab,owned_marker_verified:true}));}
 }
 
-async function main({partialPublication=false,manifestOnly=false,osFailureOnly=false}={}){
+function fixtureManifestBound(bridgeFile,input,observationFile,limit){
+ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module');
+ assert.deepEqual(process.argv.slice(1),[bridgeFile,'owner','--input',input,'--host-observation',observationFile]);
+ const fixture=path.dirname(input);
+ assert.equal(path.dirname(observationFile),fixture);
+ const marker=JSON.parse(fs.readFileSync(path.join(fixture,'FIXTURE-ORIGIN.json'),'utf8'));
+ assert.equal(marker.kind,'forge-native463-isolated-fixture');assert.equal(marker.root,fixture);
+ const original=Module._extensions['.js'];
+ Module._extensions['.js']=function(module,filename){
+  if(filename!==bridgeFile)return original(module,filename);
+  Module._extensions['.js']=original;
+  const source=fs.readFileSync(filename,'utf8'),selector="function spoolBound(role) { if(role==='native-snapshot')return LIMIT.snapshot;";
+  assert.equal(source.split(selector).length,2);
+  module._compile(source.replace(selector,`${selector} if(role==='native-manifest')return ${limit};`),filename);
+ };
+}
+
+async function assertOversizeManifestOwnerExit(f,input,observationFile,preload){
+ const execution=require('./forge-task-execution'),lease=require('./forge-unit-lease'),windows=require('./forge-owner-transport-window');
+ const controller=require('./forge-unit-controller'),runs=require('./forge-runs');
+ const leaseFile=lease.leaseFile(f.owner,'execute-task/T01'),before=lease.readLease(leaseFile).record;
+ const beginSHA=controller.recordChecksum(controller.lookupRecord(f.owner,'transaction',f.key));
+ const claimSHA=digest(runs.get(f.owner,f.milestone).write_claim);
+ const roots=[f.owner,...f.contract.code_roots.map(row=>row.path)];
+ for(const root of roots){
+  const directory=path.join(root,'.gsd','fixture-census','a'.repeat(35),'b'.repeat(35),'c'.repeat(35));
+  fs.mkdirSync(directory,{recursive:true});
+  for(let index=0;index<80;index++)fs.writeFileSync(path.join(directory,'fixture-'+String(index).padStart(5,'0')+'.txt'),'fixture\n',{flag:'wx'});
+ }
+ const protectedSnapshots=roots.map(root=>execution.protectedSnapshot(root));
+ const bytes=protectedSnapshots.map(snapshot=>Buffer.byteLength(JSON.stringify(snapshot)));
+ const limit=32768;
+ assert(bytes.reduce((total,next)=>total+next,0)>limit&&bytes.every(size=>size<limit));
+ const bridgeFile=require.resolve('./forge-native-host-bridge');
+ const manifestPreload=path.join(path.dirname(input),'manifest-bound-preload.cjs');
+ put(manifestPreload,`(${fixtureManifestBound.toString()})(${[bridgeFile,input,observationFile,limit].map(value=>JSON.stringify(value)).join(',')});\n`);
+ const env={...process.env};
+ for(const key of Object.keys(env))if(['NODE_OPTIONS','NODE_PATH'].includes(key.toUpperCase()))delete env[key];
+ console.log(JSON.stringify({fixture:'owner-manifest-limit',phase:'fork',roots:bytes.length,protected_bytes:bytes,manifest_limit:limit}));
+ const stderrFile=path.join(path.dirname(input),'manifest-owner-stderr');
+ const stderr=fs.openSync(stderrFile,'wx',0o600);
+ let proc;
+ try{
+  proc=cp.fork(bridgeFile,['owner','--input',input,'--host-observation',observationFile],
+   {execArgv:['--require',preload,'--require',manifestPreload],env,stdio:['ignore','ignore',stderr,'ipc'],windowsHide:true});
+ }finally{fs.closeSync(stderr);}
+ let refusal=null,prepared=false;
+ proc.on('message',message=>{
+  if(message?.kind==='prepared'){prepared=true;proc.kill();}
+  if(message?.kind==='refused'){
+   refusal=message;
+   console.log(JSON.stringify({fixture:'owner-manifest-limit',phase:'refused',code:refusal.error?.code,status:refusal.error?.owner_window?.status??'unverified'}));
+   if(refusal.error?.owner_window?.status!=='closed')proc.kill();
+   else if(proc.connected)proc.disconnect();
+  }
+ });
+ let deadline;
+ const result=await new Promise((resolve,reject)=>{
+  proc.once('error',reject);
+  proc.once('exit',(code,signal)=>resolve({code,signal}));
+  deadline=setTimeout(()=>{proc.kill();reject(Object.assign(new Error('fixture owner exit deadline'),{code:'fixture-owner-exit-deadline'}));},240000);
+ }).finally(()=>clearTimeout(deadline));
+ const code=refusal?.error?.code||'no-refusal';
+ assert.deepEqual(result,{code:0,signal:null},code);
+ assert.equal(fs.statSync(stderrFile).size,0);assert.equal(prepared,false);
+ assert.equal(code,'native-host-spool-bound');
+ assert.equal(refusal.error.provider_called,false);
+ assert.equal(refusal.error.spool_diagnostic.role,'native-manifest');
+ assert.equal(refusal.error.spool_diagnostic.bound,limit);
+ assert(refusal.error.spool_diagnostic.bytes>limit);
+ assert.equal(refusal.error.owner_window.status,'closed');
+ assert.equal(refusal.error.owner_window.possible_native_writers,0);
+ assert.match(refusal.error.owner_window.reference,/^native-manifest-size-refused:pre-seal:[a-f0-9]{64}$/);
+ assert.equal(windows.observed(f.owner),null);
+ const after=lease.readLease(leaseFile).record;
+ assert.equal(after.generation,before.generation);
+ assert.equal(after.owner_token,before.owner_token);
+ assert.equal(after.request_id,before.request_id);
+ assert.equal(controller.recordChecksum(controller.lookupRecord(f.owner,'transaction',f.key)),beginSHA);
+ assert.equal(digest(runs.get(f.owner,f.milestone).write_claim),claimSHA);
+ const leaseRelative=path.relative(f.owner,leaseFile).split(path.sep).join('/');
+ protectedSnapshots[0][leaseRelative]=hash(fs.readFileSync(leaseFile));
+ for(let index=0;index<roots.length;index++)execution.assertProtected(roots[index],protectedSnapshots[index]);
+ const names=fs.readdirSync(refusal.directory);
+ assert(!names.some(name=>['sealed-invocation.json','agent-input-pointer.json','native-result'].includes(name)||name.startsWith('native-result.manifest')||name.startsWith('native-result.receipt')));
+ const checkpoints=names.filter(name=>/^checkpoint-/.test(name)).sort();
+ const final=JSON.parse(fs.readFileSync(path.join(refusal.directory,checkpoints.at(-1))));
+ assert.equal(final.phase,'failed');assert.deepEqual(final.details.owner_window,refusal.error.owner_window);
+ console.log('PASS original owner process exited after bounded manifest refusal and verified pre-seal coordination release; disposable fixture only');
+}
+
+async function main({partialPublication=false,manifestOnly=false,osFailureOnly=false,unsealedFailure=false}={}){
  if(!osFailureOnly){
   if(!partialPublication&&!manifestOnly)await assertManifestSpoolBounds();
   await assertOwnerLocatorHookPhases();
@@ -1035,7 +1126,7 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
   // fixture parent short even when the CI worker's TMPDIR is deeply nested.
   const old={...process.env},tempParent=process.platform==='win32'?os.tmpdir():fs.realpathSync.native('/tmp');
   const privateTmp=fs.realpathSync.native(fs.mkdtempSync(path.join(tempParent,process.platform==='win32'?'forge-native463-test-':'fn-')));
-  let f=null,ownerReference=null,hostClose=null;
+  let f=null,ownerReference=null,hostClose=null,manifestOwnerExitVerified=false;
   try{
     // Stabilize the private temporary parent BEFORE creating the fixture root.
     process.env.TMP=privateTmp;process.env.TEMP=privateTmp;if(process.platform!=='win32')process.env.TMPDIR=privateTmp;
@@ -1070,8 +1161,8 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
       ['assertHostObservation',[{},{}]],['assertIngressCapability',[{},{}]],['assertObservation',[{},{}]],['assertCandidate',[{},{}]],['assertOriginalPreparePost',[{}, {}, 'not an authority']]])
       assert.throws(()=>bridge[name](...args),e=>/^native-host-/.test(e.code),'plain JSON cannot forge '+name);
     const marker={schema_version:1,kind:'forge-native463-isolated-fixture',root};put(path.join(root,'FIXTURE-ORIGIN.json'),marker);
-    f=require('./forge-native-host-request.test').createOwnerFixture({root,mode:partialPublication?'step':'auto'});
-    if(!partialPublication)fs.unlinkSync(f.planFile.replace('-PLAN.md','-PLAN-GATE.md')); // Full tests real auto producer; partial retains approved step path.
+    f=require('./forge-native-host-request.test').createOwnerFixture({root,mode:partialPublication||unsealedFailure?'step':'auto'});
+    if(!partialPublication&&!unsealedFailure)fs.unlinkSync(f.planFile.replace('-PLAN.md','-PLAN-GATE.md')); // Full tests real auto producer; partial retains approved step path.
     const requestApi=require('./forge-native-host-request'),isolationApi=require('./forge-isolation'),primary=f.contract.code_roots.find(row=>row.id===f.contract.primary_root_id),primaryBranch=isolationApi.gitCurrentBranch(primary.path);
     assert.equal(typeof primaryBranch,'string');assert(primaryBranch);
     const branchContext=requestApi.buildOwnerContext(f.input),renderIsolation=requestApi.assertOwnerContext(branchContext).render_isolation;
@@ -1096,6 +1187,7 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
       effort_observation:{transport:'agent-argument',value:'high',source_fingerprint:hash(fs.readFileSync(effortFile)),observation_reference:effortFile},
       agent_definition:{agent_type:'forge-executor',physical_path:agentFile,sha256:hash(fs.readFileSync(agentFile))},provenance:'fixture-origin'};
     const observationFile=path.join(root,'host-observation.json');put(observationFile,observation);
+    if(unsealedFailure){await assertOversizeManifestOwnerExit(f,input,observationFile,preload);manifestOwnerExitVerified=true;return;}
     if(osFailureOnly){await assertNativeOSFailureOwnerFixture(f,observationFile);return;}
     if(manifestOnly){await assertAutoManifestStart(f,observationFile);return;}
     const ownerDigest=()=>{const rows=[];function walk(dir){for(const name of fs.readdirSync(dir).sort()){const file=path.join(dir,name),st=fs.lstatSync(file);assert(!st.isSymbolicLink());if(st.isDirectory())walk(file);else rows.push([path.relative(f.owner,file),hash(fs.readFileSync(file))]);}}walk(f.owner);return digest(rows);};
@@ -1228,7 +1320,8 @@ async function main({partialPublication=false,manifestOnly=false,osFailureOnly=f
   }finally{
     // The prepare CLI relinquishes its child handle. Endpoint disappearance is not
     // that child's close event. Retain the lab rather than infer OS join or delete it.
-    console.log('RETAIN private bridge evidence; owner OS process close not observed by this test; host child close '+String(hostClose?.closed===true));
+    const ownerExit=manifestOwnerExitVerified?'manifest owner exit and coordination release verified':'owner OS process close not observed by this test';
+    console.log('RETAIN private bridge evidence; '+ownerExit+'; host child close '+String(hostClose?.closed===true));
     for(const k of Object.keys(process.env))if(!Object.hasOwn(old,k))delete process.env[k];Object.assign(process.env,old);
   }
 }
@@ -1270,6 +1363,7 @@ if(require.main===module){
   else if(kind==='--manifest-spool-only')assertManifestSpoolBounds().then(()=>main({manifestOnly:true})).catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
   else if(kind==='--owner-locator-phases-only')assertOwnerLocatorHookPhases().catch(e=>{const d=fixtureOSDiagnostic(e),s=fixtureTestSourceError(e);console.error(JSON.stringify({code:typeof e.code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(e.code)?e.code:'owner-locator-fixture-failed',...(d?{os_diagnostic:d}:{}),...(s?{test_source_error:s}:{})}));process.exitCode=1;});
   else if(kind==='--channel-acl-failure-only')assertAgentMaterializationData().then(()=>assertChannelACLAndPrimaryFailure()).catch(e=>{const osDiagnostic=fixtureOSDiagnostic(e);console.error(JSON.stringify({code:typeof e.code==='string'&&/^[A-Za-z0-9_.-]{1,160}$/.test(e.code)?e.code:'channel-acl-fixture-failed',...(osDiagnostic?{os_diagnostic:osDiagnostic}:{})}));process.exitCode=1;});
+  else if(kind==='--owner-unsealed-failure-fixture')main({osFailureOnly:true,unsealedFailure:true}).catch(e=>{console.error(e.code||'canonical-owner-unsealed-fixture-failed');process.exitCode=1;});
   else if(kind==='--owner-os-failure-fixture')main({osFailureOnly:true}).catch(e=>{console.error(e.code||'canonical-owner-failure-fixture-failed');process.exitCode=1;});
   else if(kind==='--agent-materialization-data-only')assertAgentMaterializationData().catch(e=>{console.error(e.code||e.message);process.exitCode=1;});
   else if(kind==='--prepare-budget-only')assertPrepareBudgetRegressions();

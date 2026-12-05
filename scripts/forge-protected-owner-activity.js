@@ -353,6 +353,9 @@ function createNativeFileLockLedger(owner, request, actor, writes, assertCurrent
     project(before) {
       const result={...before};for(const [key,chain]of chains){const value=before[key]??null;if(!chain.includes(value))refusal('baseline-unbound');const after=chain.at(-1);if(after===null)delete result[key];else result[key]=after;}return result;
     },
+    assertUnused() {
+      if (seen.size || locks.size || chains.size) refusal('unexpected-activity');
+    },
     releaseAll() {
       for(const state of locks.values()){if(state.unresolved)refusal('prior-operation-unsettled');if(state.acquired)mutate(state,()=>api.releaseFileLockDetailed(owner,state.file,runId,state.token,state.generation),true);}
     },
@@ -736,24 +739,55 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
       return true;
     },
   });
+  // Only the original Bridge manifest refusal can prove a pre-seal stop. The
+  // close callback consumes it and fences the profile under the owner lock.
+  function receiptPresent() {
+    const base = path.basename(r.resultFile) + '.receipt.json';
+    return fs.readdirSync(path.dirname(r.resultFile)).some(name => name === base || name.startsWith(base + '.'));
+  }
+  let preSealClosureStatus = null;
+  function releaseUnsealed(error) {
+    if (!ownerBefore || joinedCustody || publicationAttemptWitness || publicationAttempt || publicationWitness || publication
+        || settling || settled || coordinationClosed || leaseClosed) return null;
+    try {
+      return enter(() => {
+        const bridge = require('./forge-native-host-bridge');
+        const { reference } = windows.close(ownerWindow, challenge => {
+          assertLive();
+          fileLocks.assertUnused();
+          assertOwnerSurface();
+          if (receiptPresent()) fail('native-owner-receipt-changed');
+          sameActorClaim();
+          const proof = bridge.consumePreSealManifestRefusal(error, { profileHandle, request: r, challenge });
+          return { challenge_sha256: roots.digest(challenge), joined: true, possible_writers: 0, reference: proof.reference };
+        });
+        coordinationClosed = true;
+        try { leaseClosed = leaseWindow.close()?.ok === true; } catch {}
+        if (leaseClosed) scopes.delete(scope);
+        preSealClosureStatus = leaseClosed ? 'closed' : 'closed-lease-unsettled';
+        return bridge.recordPreSealManifestClosure(error, { status: preSealClosureStatus, reason_code: error.code,
+          reference, possible_native_writers: 0, provider_called: false });
+      });
+    } catch { return null; }
+  }
   scopes.add(scope);
-  let value, failure;
-  try { value = await enter(() => { ownerBefore = execution.protectedSnapshot(owner);return action(scope); }); }
-  catch (error) { failure = error; }
   try {
     // A failed action may have retained a ready receipt. Keep its exact live
     // custody/window for real replay; only retrySettlement after its readback can
     // close it. Failure never becomes no-spawn/join or a synthetic publication.
-    if (failure) throw failure;
+    const value = await enter(() => { ownerBefore = execution.protectedSnapshot(owner);return action(scope); });
     if (value?.published === true && !publicationWitness) fail('native-owner-publication-witness-required');
     await scope.retrySettlement();
+    return value;
   } catch (error) {
-    if (!failure) failure = error;
-    failure.owner_window = { status: coordinationClosed ? 'closed-lease-unsettled' : 'held',
-      reason_code: error.code || 'protected-owner-writer-unproven', possible_native_writers: joinedCustody ? 'observed-joined' : 'unknown' };
+    const released = releaseUnsealed(error);
+    try {
+      error.owner_window = released || { status: preSealClosureStatus || (coordinationClosed ? 'closed-lease-unsettled' : 'held'),
+        reason_code: error.code || 'protected-owner-writer-unproven', possible_native_writers: joinedCustody ? 'observed-joined' : 'unknown' };
+      if (released) error.provider_called = false;
+    } catch { /* Diagnostic publication never replaces the primary failure. */ }
+    throw error;
   }
-  if (failure) throw failure;
-  return value;
 }
 
 // No caller callback, snapshot authority or retained read view crosses this operation.

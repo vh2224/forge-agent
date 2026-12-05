@@ -11,6 +11,7 @@ const roots = require('./forge-code-roots');
 // Only the original owner callback below can create this live witness. A saved
 // digest, JSON message, selector or host observation cannot reconstruct it.
 const originalCallbackWitnesses = new WeakMap();
+const unstartedDeliveryRefusals = new WeakMap();
 function assertOriginalCallbackWitness(handle, { request } = {}) {
   const record = originalCallbackWitnesses.get(handle);
   const refuse = () => { throw Object.assign(new Error('native-host-original-callback-required'),
@@ -23,6 +24,12 @@ function assertOriginalCallbackWitness(handle, { request } = {}) {
   return Object.freeze({ ...record.facts });
 }
 function fail(code) { throw Object.assign(new Error(code), { code, provider_called: false }); }
+function assertUnstartedDeliveryRefusal(error, { request, admission }) {
+  const saved = unstartedDeliveryRefusals.get(error);
+  if (!saved || !admission || admission !== saved.admission || roots.digest(request) !== saved.requestSha)
+    fail('native-host-unstarted-delivery-refusal-required');
+  saved.assertCurrent();
+}
 function prepare(options) { return delivery.prepare(options); }
 const originalPublicationResults = new WeakMap();
 function getPublicationWitness(actualResult, { request } = {}) {
@@ -140,7 +147,15 @@ async function runFresh(options) {
     if (manifest.inputs.some(row => crypto.createHash('sha256').update(delivery.readInput(row.file)).digest('hex') !== row.sha256))
       fail('fresh-native-packaged-input-changed');
   };
-  const started = session.start();
+  let started;
+  try { started = session.start(); }
+  catch (error) {
+    if (options.nativeHostAdmission && error instanceof Error) {
+      unstartedDeliveryRefusals.set(error, { admission: options.nativeHostAdmission,
+        requestSha: roots.digest(request), assertCurrent: () => assertUnchanged(binding) });
+    }
+    throw error;
+  }
   let returnedFile = null;
   const outcome = await native.invokeNative({ ...effectiveInvocation,
     ...(options.nativeHostAdmission === undefined ? {} : { nativeHostAdmission: options.nativeHostAdmission, nativeHostRequest: request }),
@@ -210,4 +225,4 @@ async function runFresh(options) {
     throw error;
   }
 }
-module.exports = { prepare, run, assertOriginalCallbackWitness, getPublicationWitness, assertOriginalPublicationWitness, getPublicationAttemptWitness, assertOriginalPublicationAttemptWitness };
+module.exports = { prepare, run, assertOriginalCallbackWitness, assertUnstartedDeliveryRefusal, getPublicationWitness, assertOriginalPublicationWitness, getPublicationAttemptWitness, assertOriginalPublicationAttemptWitness };
