@@ -119,8 +119,19 @@ function prepareRecovery({owner,request}){
 function assertMeasurementWitness(handle,{owner,binding}){const e=witnesses.get(handle);check(e&&e.owner===owner&&['measuring','prepared','consuming'].includes(e.phase)&&digest(binding)===digest(e.seen.binding),'native-boot-witness-required');return{host_pid:e.anchor.payload.host_pid,host_started:e.anchor.payload.host_started};}
 function measureBootChannel(handle,{owner,binding,metadata}){
  const e=witnesses.get(handle);assertMeasurementWitness(handle,{owner,binding});check(e&&metadata.generation===e.metadata.generation,'native-boot-witness-required');
- const directory=roots.realDirectory(binding.native_host_relay.directory),limit=require('./forge-native-host-bridge').LIMIT,names=fs.readdirSync(directory).sort(),reader=require('./forge-owner-window-recovery').readEvidence;check(names.length<=limit.evidence+limit.checkpoints+limit.candidates+limit.returns+16,'native-boot-channel-bound');let total=0;
- const channels=names.map(name=>{const file=path.join(directory,name),st=fs.lstatSync(file);if(process.platform!=='win32'&&name==='owner.sock'&&st.isSocket()&&!st.isSymbolicLink())return{file,kind:'socket',identity_sha256:digest({dev:st.dev,ino:st.ino})};check(st.isFile()&&!st.isSymbolicLink()&&st.nlink===1,'native-boot-channel-link');const bytes=reader(file,limit.aggregate);total+=bytes.length;check(total<=limit.aggregate,'native-boot-channel-bound');return{file,kind:'file',sha256:digest(bytes),bytes:bytes.length};});
+ const directory=roots.realDirectory(binding.native_host_relay.directory),{LIMIT:limit,measureNativeSvnCensusSpool}=require('./forge-native-host-bridge'),names=fs.readdirSync(directory).sort(),reader=require('./forge-owner-window-recovery').readEvidence;
+ check(names.length<=limit.evidence+limit.checkpoints+limit.candidates+limit.returns+16,'native-boot-channel-bound');
+ let total=0,snapshotTotal=0;
+ const channels=names.map(name=>{
+  const file=path.join(directory,name),st=fs.lstatSync(file);
+  if(process.platform!=='win32'&&name==='owner.sock'&&st.isSocket()&&!st.isSymbolicLink())return{file,kind:'socket',identity_sha256:digest({dev:st.dev,ino:st.ino})};
+  check(st.isFile()&&!st.isSymbolicLink()&&st.nlink===1,'native-boot-channel-link');
+  const snapshot=measureNativeSvnCensusSpool(file,limit.snapshotAggregate-snapshotTotal);
+  if(snapshot){snapshotTotal+=snapshot.bytes;return snapshot;}
+  const bytes=reader(file,limit.aggregate);total+=bytes.length;
+  check(total<=limit.aggregate,'native-boot-channel-bound');
+  return{file,kind:'file',sha256:digest(bytes),bytes:bytes.length};
+ });
  check(digest(fs.readdirSync(directory).sort())===digest(names),'native-boot-channel-changed');
  return{directory,reference_sha256:digest(binding.native_host_relay),host_pid:e.anchor.payload.host_pid,host_started:e.anchor.payload.host_started,relay_owner_pid:metadata.holder_pid,relay_lock_generation:metadata.generation,channels,required_file_presence:Object.fromEntries(['attempt.json','agent-input-pointer.json','sealed-invocation.json'].map(name=>[name,names.includes(name)])),authority:'boot-anchor-and-epoch-only',artifacts_accepted:false};
 }
