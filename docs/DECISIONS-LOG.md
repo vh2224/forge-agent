@@ -1248,3 +1248,9 @@ The reporting working copy contained about 15 GB of data, much of it ignored bui
 Use the root's resolved `svn_snapshot` preferences to set time and byte budgets for an ordinary whole-tree SVN snapshot. The default remains 60 seconds, 512 MiB per file and 8 GiB total. The configured ceiling is 600 seconds and 64 GiB for each byte limit. Every measured file, including ignored files, keeps its content hash.
 
 The comparison reuses the snapshot's byte limits and recorded extended deadline unless given an explicit deadline. The profile for scoped review-fix and the fenced owner coordination API retain their own limits. A larger budget can increase the time spent at each checkpoint, and an over-budget tree still refuses the snapshot. The altered path has been tested with an isolated SVN fixture and controlled time, with no measurement of the reporting working copy.
+
+## 2026-12-04 — Render SVN primary roots as shared in the native host bridge
+
+The Claude native host bridge refused every task whose primary code root was SVN (`native-host-render-isolation-unsupported`), because it always rendered worktree isolation with the observed git branch. SVN has no branch or worktree isolation, and forge-isolation already runs SVN roots shared. The only remaining route for those projects was the CLI sidecar, which requires a separately registered account.
+
+For an SVN primary root, render `shared` isolation with CODE_DIR equal to the primary checkout and no branch. This matches the sidecar prompt for the same unit. Git roots keep worktree isolation with the observed branch. Other VCS values and a missing primary root still refuse. The snapshot, delivery and read-only guard paths already handle SVN.
