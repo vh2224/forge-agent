@@ -31,14 +31,15 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
   const owner = fs.realpathSync.native(r.contextRoot), contract = roots.validateContract(r.execution_contract, { owner, revalidate: true });
   const parentFile = side.artifactAttemptFiles(r).receiptFile, parentBytes = bytes(parentFile), parent = JSON.parse(parentBytes);
   const recoveryId = roots.digest(require('./forge-attempt-recovery').requestIdentity(r));
-  if (!['failed', 'executed'].includes(parent.phase) || parent.dispatch_id !== r.dispatchId || parent.fingerprint !== side.artifactFingerprint(r)
+  const historicalRequest = side.requestMatchingReceipt(parent.fingerprint, r);
+  if (!['failed', 'executed'].includes(parent.phase) || parent.dispatch_id !== r.dispatchId || !historicalRequest
       || parent.recovery_identity_sha256 !== recoveryId || !parent.before || parent.execution || parent.verification_successor) fail('verification-repair-parent-invalid');
-  if (parent.retained_request) require('./forge-request-retention').assertForReceipt(r, parent);
+  if (parent.retained_request) require('./forge-request-retention').assertForReceipt(historicalRequest, parent);
   const baseline = parent.recovery_baseline;
   if (!baseline || baseline.schema_version !== 1 || baseline.dispatch_id !== r.dispatchId || baseline.fingerprint !== parent.fingerprint
       || roots.digest(baseline.execution_contract) !== roots.digest(contract)) fail('verification-repair-baseline-invalid');
   require('./forge-attempt-recovery').validateStateTarget(baseline.state_file, r, contract);
-  const stateBytes = bytes(baseline.state_file), state = JSON.parse(stateBytes), { reconciliation, ...immutableState } = state;
+  const stateBytes = bytes(baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES), state = JSON.parse(stateBytes), { reconciliation, ...immutableState } = state;
   const plan = bytes(r.planFile), planText = plan.toString('utf8');
   if (reconciliation || roots.digest(immutableState) !== baseline.state_sha256 || state.attempt !== r.dispatchId
       || roots.digest(state.execution_contract) !== roots.digest(contract) || roots.key(baseline.input.path) !== roots.key(r.planFile)
@@ -89,10 +90,11 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
     const pending = readPendingQuestions(structuredClone(challenge));
     if (!Array.isArray(pending) || pending.some(row => row?.status !== 'resolved')) fail('verification-repair-pending-questions');
     side.validateRecoveryRequest(r); roots.validateContract(contract, { owner, revalidate: true });
-    if (!bytes(parentFile).equals(parentBytes) || !bytes(baseline.state_file).equals(stateBytes)
+    if (!bytes(parentFile).equals(parentBytes) || !bytes(baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES).equals(stateBytes)
         || outputBytes === null && fs.existsSync(r.resultFile) || outputBytes !== null && (!fs.existsSync(r.resultFile) || !bytes(r.resultFile).equals(outputBytes))
         || responseFile && !bytes(responseFile).equals(responseBytes) || inputFiles.some(row => hash(bytes(row.file)) !== row.sha256)
         || roots.digest(execution.replayState(r.cwd, contract)) !== roots.digest(codeState)) fail('verification-repair-source-changed');
+    if (parent.retained_request) require('./forge-request-retention').assertForReceipt(historicalRequest, parent);
   }
   check();
   const info = { schema_version: 1, kind: 'owner-criterion-verification-repair', reference, ...challenge,
@@ -110,7 +112,7 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
       if (roots.digest(record[key] ?? null) !== roots.digest(seed[key] ?? null)) fail('verification-repair-record-changed');
     }
   }
-  const handle = Object.freeze({}); records.set(handle, { requestHash: roots.digest(r), check, assertRecord, seal, info,
+  const handle = Object.freeze({}); records.set(handle, { requestHash: roots.digest(r), check, assertRecord, seal, info, historicalRequest,
     bindings: declared, receiptFile, resultFile, seed, used: false });
   return handle;
 }
@@ -119,6 +121,7 @@ function read(handle, request) {
   if (!held || roots.digest(require('./forge-attempt-recovery').canonicalRequest(request)) !== held.requestHash) fail('verification-successor-capability-required');
   held.check();
   return { check: held.check, assertRecord: held.assertRecord, seal: structuredClone(held.seal), info: structuredClone(held.info),
+    historicalFingerprint: held.seed.fingerprint, historicalRequest: structuredClone(held.historicalRequest),
     bindings: structuredClone(held.bindings), receiptFile: held.receiptFile, resultFile: held.resultFile,
     expectedOwner(record, expected) { held.assertRecord(record); return require('./forge-protected-owner-activity').expectedProtectedOwner(request.contextRoot, expected); },
     initialize() { held.check(); if (held.used || fs.existsSync(held.receiptFile) || fs.existsSync(held.resultFile)) fail('verification-successor-already-used');

@@ -83,6 +83,10 @@ function exceptionFor(handle, identity, now) {
 }
 function routeKey(route) { return digest({ host: route.host_runtime, worker: route.resolved_worker_engine,
   transport: route.worker_mode, model: route.model_resolved || route.model, effort: route.effort }); }
+// Recovery readers of an attempt's S0 reset-state. The state is written without a cap
+// and a large SVN working copy produces states well above 16 MB; the reader bound is
+// a sanity limit, never a reason to reconstruct or skip the original baseline.
+const RECOVERY_STATE_MAX_BYTES = 256 * 1024 * 1024;
 function canonicalRequest(request) {
   const standaloneFix=request.unitType==='review-fix'&&request.reviewFix?.boundary==='task'&&request.taskId&&!request.milestoneId&&!request.sliceId;
   const phase = request.phase || (standaloneFix?'review-fix':null) || ({ 'execute-task': 'execute', 'plan-check': 'plan-check' }[request.unitType])
@@ -1481,7 +1485,7 @@ async function cli(argv) {
   }
   fail('usage: forge-attempt-recovery.js --inspect <state.json> <receipt.json> | --preparation <request.json>');
 }
-module.exports = { canonicalRequest, callerRequestHash, bindRecoveryAuthorization, bindLinkedRequest, inspectTerminalRequest,
+module.exports = { RECOVERY_STATE_MAX_BYTES, canonicalRequest, callerRequestHash, bindRecoveryAuthorization, bindLinkedRequest, inspectTerminalRequest,
   createArchivedRequestInspector, revalidateArchivedInspection, createRecovery, migrateState, resolveCandidates, createAuthority, exceptionFor, requestIdentity, validateState, validateStateTarget, routeKey, safeDiagnostic, inspectReceipt, captureFailure, recoverAttempt, cli,
   INPUT_REQUIRED_CODE, INBOUND_INPUT_METHODS, ANSWERED_CONTINUATION_STOP };
 if (require.main === module) cli(process.argv.slice(2)).then(value => process.stdout.write(JSON.stringify(value) + '\n')).catch(error => {

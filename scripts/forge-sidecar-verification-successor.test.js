@@ -113,5 +113,6 @@ async function main(){
     assert.equal(hash(parentBytes),next.verification_successor.parent_receipt_sha256);
     assert.equal(roots.digest(r.verification),roots.digest(originalVerification));
   }finally{if(previousThread===undefined)delete process.env.CODEX_THREAD_ID;else process.env.CODEX_THREAD_ID=previousThread;xllm.runExecute=original;f.cleanup();}
+  await require('./forge-sidecar-raw-request-recovery-cases.cjs').main();
 }
 module.exports={main};if(require.main===module)main().catch(e=>{console.error(e);process.exitCode=1;});

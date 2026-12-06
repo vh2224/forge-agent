@@ -48,9 +48,17 @@ async function waitForExit(child, deadline) {
   return true;
 }
 
+function assertMilestoneDispatchOpen(request) {
+  const owner = request.contextRoot || request.cwd;
+  if (owner && request.unitType === 'execute-task'
+      && (request.scope === 'milestone' || (!request.scope && request.milestoneId))) {
+    windows.assertSidecarDispatchOpen(owner, request.dispatchId);
+  }
+}
+
 async function withExecutionActivity(request, runtime, action) {
   const r = request || {};
-  if(r.scope==='milestone'&&r.unitType==='execute-task'&&r.contextRoot)windows.assertSidecarDispatchOpen(r.contextRoot,r.dispatchId);
+  assertMilestoneDispatchOpen(r);
   if (r.scope !== 'milestone' || r.unitType !== 'execute-task' || !r.execution_contract
       || r.ownerBroker || r.memberHandle !== undefined || r.route?.worker_mode === 'native'
       || fs.existsSync(`${r.resultFile}.receipt.json`)) return action(runtime);
@@ -996,10 +1004,10 @@ function reconciliationView(request, operatorDecision, options = {}) {
   const receiptFile = sidecar.artifactAttemptFiles(r).receiptFile, receiptBytes = regular(receiptFile, 8 * 1024 * 1024);
   const receipt = JSON.parse(receiptBytes), baseline = receipt.recovery_baseline;
   if (!baseline || baseline.schema_version !== 1 || !['failed', 'executed', 'ready'].includes(receipt.phase)
-      || receipt.dispatch_id !== r.dispatchId || receipt.fingerprint !== sidecar.artifactFingerprint(r)
+      || receipt.dispatch_id !== r.dispatchId || !sidecar.requestMatchingReceipt(receipt.fingerprint, r)
       || baseline.dispatch_id !== r.dispatchId || baseline.fingerprint !== receipt.fingerprint
       || roots.digest(baseline.execution_contract) !== roots.digest(contract)) fail('owner-reconciliation-parent-invalid');
-  const stateBytes = regular(baseline.state_file, 16 * 1024 * 1024), state = JSON.parse(stateBytes);
+  const stateBytes = regular(baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES), state = JSON.parse(stateBytes);
   const { reconciliation: ignored, ...immutableState } = state;
   if (roots.digest(immutableState) !== baseline.state_sha256 || state.attempt !== r.dispatchId
       || roots.digest(state.execution_contract) !== roots.digest(contract)
@@ -1114,7 +1122,7 @@ function resumeAttemptOwnerInside(options) {
     if (!Array.isArray(pending) || pending.some(row => row?.status !== 'resolved')) fail('owner-reconciliation-pending-questions');
     if (roots.digest(record) !== roots.digest(before) || sha(regular(path.join(view.owner, recordPath))) !== sha(beforeBytes)
         || !regular(view.receiptFile, 8 * 1024 * 1024).equals(view.receiptBytes)
-        || !regular(view.baseline.state_file, 16 * 1024 * 1024).equals(view.stateBytes)
+        || !regular(view.baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES).equals(view.stateBytes)
         || sha(regular(r.planFile)) !== view.baseline.input.sha256
         || !regular(lease.leaseFile(view.owner, unit)).equals(leaseBytes)) fail('owner-reconciliation-resume-source-changed');
     roots.validateContract(view.contract, { owner: view.owner, revalidate: true });
@@ -1211,7 +1219,7 @@ function createOwnerReconciliation(options = {}) {
     roots.validateContract(view.contract, { owner: view.owner, revalidate: true });
     const receipt = regular(view.receiptFile, 8 * 1024 * 1024);
     if (!receipt.equals(view.receiptBytes)) fail('owner-reconciliation-parent-changed');
-    const stateBytes = regular(view.baseline.state_file, 16 * 1024 * 1024);
+    const stateBytes = regular(view.baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES);
     if (sha(stateBytes) !== stateHash) {
       const { reconciliation: ignored, ...immutableState } = JSON.parse(stateBytes);
       if (!acceptReset || roots.digest(immutableState) !== view.baseline.state_sha256) fail('owner-reconciliation-parent-changed');

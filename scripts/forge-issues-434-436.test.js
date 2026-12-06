@@ -10,20 +10,23 @@ async function fixture(fn) {
   try { const home = path.join(f.dir, 'home'); fs.mkdirSync(home); Object.assign(process.env, { HOME: home, USERPROFILE: home, FORGE_HOME: path.resolve(__dirname, '..') }); return await fn(f); }
   finally { process.env = env; f.cleanup(); }
 }
-function historical(f, { expired = false, result: buildResult, host = 'codex' } = {}) {
+function historical(f, { expired = false, result: buildResult, host = 'codex', legacyRequest = false } = {}) {
   const request = require('./forge-issues-429-432.test').activityRequest(f, host);
   const bindings = structuredClone(request.verification.bindings); delete request.verification.bindings;
+  if (legacyRequest) { delete request.scope; delete request.phase; }
   if (expired) {
     const file = lease.leaseFile(f.owner, 'execute-task/T01'), held = JSON.parse(fs.readFileSync(file));
     put(file, JSON.stringify({ ...held, heartbeat_at: Date.now() - 2000, expires_at: Date.now() - 1000 }));
   }
   // A synthetic historical pre-bindings attempt, not a new admitted dispatch.
   // Capture its original S0 before the fixture writer, with the actual APIs.
-  const fingerprint = side.artifactFingerprint(request), recoveryId = roots.digest(require('./forge-attempt-recovery').requestIdentity(request));
+  const recovery = require('./forge-attempt-recovery');
+  const fingerprint = side.artifactFingerprint(request), recoveryId = roots.digest(recovery.requestIdentity(recovery.canonicalRequest(request)));
   const parent = { phase: 'started', fingerprint, dispatch_id: request.dispatchId, recovery_identity_sha256: recoveryId,
     before: Object.fromEntries(side.locations(request).allowed.map(file => [file, fs.existsSync(path.join(f.owner, file)) ? roots.digest(fs.readFileSync(path.join(f.owner, file))) : null])) };
   const marker = '.gsd/milestones/M001/slices/S01/S01-PLAN.md'; parent.before[marker] = roots.digest(fs.readFileSync(path.join(f.owner, marker)));
   const parentFile = side.artifactAttemptFiles(request).receiptFile; put(parentFile, JSON.stringify(parent));
+  if (legacyRequest) parent.retained_request = require('./forge-request-retention').retain(request);
   parent.recovery_baseline = side.captureMilestoneBaseline(request, parent);
   parent.verification_seal = require('./forge-verify').normalizeExecutionVerification(request.execution_contract, fs.readFileSync(request.planFile, 'utf8'), request.verification, {},
     { dispatch_id: request.dispatchId, fingerprint, recovery_identity_sha256: recoveryId });
