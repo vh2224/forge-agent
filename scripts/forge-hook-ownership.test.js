@@ -71,6 +71,25 @@ try {
   fs.rmSync(leaseDir, { recursive: true }); fire(leased, 'owner-A');
   assert(runs.get(leased, 'M001').last_heartbeat > 1000, 'heartbeat resumes once no lease remains');
   console.log('PASS hook heartbeat is suppressed while any unit lease exists');
+
+  const racing = fixture('claude', 'owner-A'), racingBefore = state(racing);
+  const racingLease = path.join(racing, '.gsd', 'forge', 'leases', 'fixture.json');
+  const racingPreload = path.join(lab, 'lease-at-boundary.cjs');
+  fs.writeFileSync(racingPreload, `
+    const fs = require('node:fs'), path = require('node:path');
+    const controller = require(${JSON.stringify(require.resolve('./forge-unit-controller'))});
+    const boundary = controller.withOwnerBoundary;
+    controller.withOwnerBoundary = (cwd, action) => boundary(cwd, guard => {
+      const lease = ${JSON.stringify(racingLease)};
+      fs.mkdirSync(path.dirname(lease), { recursive: true });
+      fs.writeFileSync(lease, '{}');
+      return action(guard);
+    });
+  `);
+  fire(racing, 'owner-A', racingPreload);
+  assert(fs.existsSync(racingLease), 'the lease became visible at the actual heartbeat boundary');
+  assert.deepEqual(state(racing), racingBefore, 'lease census under the boundary protects the registry and alias');
+  console.log('PASS heartbeat reevaluates leases inside the controller boundary');
   const codex = fixture('codex', 'owner-C');
   const update = runs.bumpOwnedHeartbeat(codex, 'M001', { sessionId: 'owner-C', hostRuntime: 'codex' }, 9000);
   assert.equal(update.updated, true); assert.equal(runs.get(codex, 'M001').last_heartbeat, 9000);

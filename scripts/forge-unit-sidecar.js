@@ -1349,10 +1349,10 @@ function rawFingerprintCandidates(request) {
   }
   return out;
 }
-function receiptFingerprintMatches(stored, request) {
-  if (typeof stored !== 'string' || !stored) return false;
-  if (stored === artifactFingerprint(request)) return true;
-  return rawFingerprintCandidates(request).some(raw => stored === artifactFingerprint(raw));
+function requestMatchingReceipt(stored, request) {
+  if (typeof stored !== 'string' || !stored) return null;
+  if (stored === artifactFingerprint(request)) return request;
+  return rawFingerprintCandidates(request).find(raw => stored === artifactFingerprint(raw)) || null;
 }
 
 function resumedArtifactPublisher(request, root, fingerprint, operation = 'validateResumedPublisher', preProvider = true, receipt) {
@@ -1509,9 +1509,7 @@ async function replayArtifactAttempt(request) {
 }
 
 function assertMilestoneDispatchOpen(request) {
-  if (request.scope === 'milestone' && request.unitType === 'execute-task') {
-    require('./forge-owner-transport-window').assertSidecarDispatchOpen(request.contextRoot || request.cwd, request.dispatchId);
-  }
+  require('./forge-protected-owner-activity').assertMilestoneDispatchOpen(request);
 }
 function failArtifactAttempt(request, reasonCode, detail, providerCalled = 'unknown', finalEvidence) {
   assertMilestoneDispatchOpen(request);
@@ -2983,6 +2981,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     packagingRefusal = null;
     require('./forge-protected-owner-activity').assertPreflightAdmission();
     if (verificationSuccessor) fail('verification-successor-no-inference');
+    if (milestoneScopeMissing(r)) refuseMilestoneScope();
     if (r.scope !== 'standalone-task' && r.milestoneId) require('./forge-milestone-time-admission').assertTransportEntry({
       cwd: r.contextRoot || r.cwd, milestone: r.milestoneId, unit: unitLabel(r, locations(r)), now: runtime.now });
     // The same common owner guard at every actual standalone entry (first launch, retry,
@@ -3094,13 +3093,16 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   // Memory requests bind the v2 contract and its owner evidence digest; the
   // historical fingerprint is kept only to recognize pre-v2 receipts.
   const memoryContract = transport.mode === 'memory' ? memoryEvidenceContract(r, loc.sourceUnit) : null;
-  const legacyFingerprint = artifactFingerprint(r);
-  const fingerprint = memoryContract ? memoryRequestFingerprint(legacyFingerprint, memoryContract) : legacyFingerprint;
-  resumedArtifactPublisher(r, root, fingerprint);
-  let receiptFile = `${resultFile}.receipt.json`;
   if (runtime.verificationSuccessor !== undefined) {
     if (runtime.verification !== undefined) fail('verification-successor-policy-mixing');
     verificationSuccessor = require('./forge-sidecar-verification-successor').read(runtime.verificationSuccessor, r);
+  }
+  const legacyFingerprint = artifactFingerprint(r);
+  const fingerprint = verificationSuccessor?.historicalFingerprint
+    ?? (memoryContract ? memoryRequestFingerprint(legacyFingerprint, memoryContract) : legacyFingerprint);
+  resumedArtifactPublisher(r, root, fingerprint);
+  let receiptFile = `${resultFile}.receipt.json`;
+  if (verificationSuccessor) {
     resultFile = verificationSuccessor.resultFile;
     receiptFile = verificationSuccessor.receiptFile;
     verificationSuccessor.initialize();
@@ -3432,6 +3434,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       .some(key => before[key] !== after[key])) fail('provisional-response-anchor-changed');
   }
   const existing = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : null;
+  if (!existing && milestoneScopeMissing(r)) refuseMilestoneScope();
   const verificationIdentity = { dispatch_id: dispatchId, fingerprint, recovery_identity_sha256: recoveryIdentity(r) };
   const verificationApi = require('./forge-verify');
   const verifySeal = record => {
@@ -3541,7 +3544,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
         || historicalV2MemoryReceipt(existing, r, loc.sourceUnit, legacyFingerprint)))) {
       fail('dispatch-identity-conflict');
     }
-    if (existing.retained_request) require('./forge-request-retention').assertForReceipt(r, existing);
+    if (existing.retained_request) require('./forge-request-retention')
+      .assertForReceipt(verificationSuccessor?.historicalRequest || r, existing);
     // Issue 343 U3b: a cohort member's saved delivery record replays only as its retention.
     if (member && existing.milestone_delivery && ['executed','ready','residual'].includes(existing.phase)) {
       return await replayRetainedMember(existing);
@@ -4550,17 +4554,20 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
   });
 }
 
+function milestoneScopeMissing(request) {
+  return request?.unitType === 'execute-task' && request.milestoneId
+    && request.execution_contract && request.scope !== 'milestone';
+}
+function refuseMilestoneScope() {
+  throw Object.assign(new Error('execution-request-scope-required'), { code: 'execution-request-scope-required', provider_called: false });
+}
+
 async function runUnitSidecar(request, runtime = {}) {
-  // A fresh milestone execute-task must name its scope: without it the protected
-  // owner window is never opened and the receipt binds a non-canonical identity
-  // that recovery cannot recognize. Existing receipts (replay/recovery) keep their
-  // historical request unchanged.
-  if (request && request.unitType === 'execute-task' && request.milestoneId && request.execution_contract
-      && request.scope === undefined && request.recoveryStateFile === undefined && request.resultFile
+  // Only replay of an existing receipt or a validated verification-only
+  // successor can retain the caller's historical representation.
+  if (milestoneScopeMissing(request) && runtime.verificationSuccessor === undefined
       && !fs.existsSync(`${request.resultFile}.receipt.json`)) {
-    // Only an original dispatch is fenced: recovery continuations of a historical raw
-    // request carry recoveryStateFile and keep the caller's bytes for their identity.
-    throw Object.assign(new Error('execution-request-scope-required'), { code: 'execution-request-scope-required', provider_called: false });
+    refuseMilestoneScope();
   }
   // Bind before activity fingerprints/tree custody; the inside entry revalidates
   // through the same producer without replacing this genuine opaque handle.
@@ -4614,9 +4621,6 @@ async function runUnitSidecarInsideOwnerWindow(request, runtime = {}) {
   }
 }
 async function recoverUnitSidecar(request, recovery, runtime = {}) {
-  if (request.scope === 'milestone' && request.unitType === 'execute-task') {
-    require('./forge-owner-transport-window').assertNoPendingSidecarRetirement(request.contextRoot || request.cwd);
-  }
   if (runtime.ownerReconciliation !== undefined) require('./forge-protected-owner-activity')
     .assertOwnerReconciliationReady(runtime.ownerReconciliation, request);
   if (request.linked_begin_key) request = require('./forge-attempt-recovery').bindLinkedRequest(request, runtime.linkedEntryOptions);
@@ -4640,6 +4644,12 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     ? require('./forge-task-execution').withAutoPlanGateAdapter(planGate, value, action) : action();
   const asOriginal = gateSync, asSuccessorSync = gateSync, asSuccessor = gateAsync;
   const canonical = require('./forge-attempt-recovery').canonicalRequest(request);
+  if (canonical.scope === 'milestone' && canonical.unitType === 'execute-task') {
+    require('./forge-owner-transport-window').assertNoPendingSidecarRetirement(canonical.contextRoot);
+    assertMilestoneDispatchOpen(canonical);
+  }
+  const successorRequest = milestoneScopeMissing(executionRequest)
+    ? require('./forge-attempt-recovery').canonicalRequest(executionRequest) : executionRequest;
   if (recovery.transitions?.some(row => ['uninvoked-native-reservation', 'uninvoked-native-repackage'].includes(row.type))
       && (!['milestone', 'standalone-task'].includes(canonical.scope) || canonical.phase !== 'execute' || canonical.unitType !== 'execute-task')) {
     fail('ordinary-native-delivery-unsupported');
@@ -4840,7 +4850,7 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
       const routed = projectTransportOptions({ ...executionRequest, route }, executionRequest, invocation);
       asOriginal(routed, () => validateRecoveryRequest(routed, { verification: runtime.verification, nativeInvocation: invocation }));
       const ceiling = route.worker_mode === 'sidecar' ? ceilingFromRoute(route) : null;
-      const next = deliveryHelper ? finalRequest(route) : projectTransportOptions({ ...executionRequest, recoveryStateFile: recovery.stateFile, route: ceiling
+      const next = deliveryHelper ? finalRequest(route) : projectTransportOptions({ ...successorRequest, recoveryStateFile: recovery.stateFile, route: ceiling
         ? { ...route, workers_timeout: ceiling.seconds, workers_timeout_source: ceiling.source } : route,
         dispatchId: recoveryDispatchId(request.dispatchId, successorContinuation),
         resultFile: `${request.resultFile}.recovery-${successorContinuation ?? crypto.randomUUID()}.json`,
@@ -4952,7 +4962,7 @@ module.exports = { appendProtectedOwnerEvents, preflightExecutionVerification, s
   memoryTransportSchema, memoryEvidenceContract, MEMORY_QUALITY_CONTRACT, locations, milestonePlanFile, validateRecoveryRequest, readExecutionInput, EXECUTION_INPUT_MAX_BYTES, projectTransportOptions, captureMilestoneBaseline, reconcileMilestoneAttempt, validateArtifacts, inspectArtifacts, inspectDeliveryContent, executeDeliveryArtifacts, MAX_ARTIFACT_BYTES,
   MAX_ARTIFACT_PAYLOAD_BYTES, target, markChecked, createTaskMarker, verifyTaskMarker, materialize, memoryPrompt, memorySourceContext,
   publishReadyRecord, prepareReadyMemoryPublication, applyReadyMemoryPublication, nativeMemoryFingerprint, acceptNativeMemoryResult, candidateFromNativeResult, runNativeMemory,
-  routeIdentity, artifactFingerprint, receiptFingerprintMatches, artifactAttemptFiles, beginArtifactAttempt, replayArtifactAttempt, reconcileLegacyReviewFix,
+  routeIdentity, artifactFingerprint, requestMatchingReceipt, artifactAttemptFiles, beginArtifactAttempt, replayArtifactAttempt, reconcileLegacyReviewFix,
   failArtifactAttempt, acceptArtifactResult, reconcileArtifactAttempt, runUnitSidecar, recoverUnitSidecar, reviewFixUnitLabel, effortTelemetry,
   cliObservers, verificationFailureRef, verifyRetainedExecution, retainedPublication, publishRetainedMember };
 // Default CLI observers: stderr only, never through the announcer. Phase lines and

@@ -161,20 +161,24 @@ const resolveRunForSession = (cwd, sessionId, hostRuntime = 'claude') => {
 // True pre-registry legacy data needs its own already matching identity.
 // A unit lease means a worker or recovery protected window may be open, and the
 // run record plus its auto-mode.json alias are protected owner metadata there.
-// Like the controller's recordOwnerBoundaryActivity, any lease, debris or
-// unreadable lease directory suppresses the hook heartbeat (host-internal
-// subagents fire SubagentStart/Stop while the owner itself is idle).
+// Serialize the lease census and heartbeat with controller BEGIN and owner
+// publication. Host-internal subagents can fire while the owner is idle.
 const ownerLeasesQuiet = cwd => {
   try { return fs.readdirSync(path.join(cwd, '.gsd', 'forge', 'leases')).length === 0; }
-  catch (error) { return !!error && error.code === 'ENOENT'; }
+  catch (error) { return error?.code === 'ENOENT'; }
 };
 const bumpHeartbeat = (cwd, sessionId) => {
+  // An already visible lease can refuse without creating a controller lock
+  // in the owner's snapshot. Only the census under the boundary permits a write.
   if (!runs || !ownerLeasesQuiet(cwd)) return;
   const owner = { sessionId, hostRuntime: 'claude' };
   try {
-    const record = resolveRunForSession(cwd, sessionId);
-    if (record) { runs.bumpOwnedHeartbeat(cwd, record.id, owner); return; }
-    runs.bumpLegacyOwnedHeartbeat(cwd, owner);
+    require('./forge-unit-controller').withOwnerBoundary(cwd, boundary => {
+      if (!boundary.noLeases()) return;
+      const record = resolveRunForSession(cwd, sessionId);
+      if (record) { runs.bumpOwnedHeartbeat(cwd, record.id, owner); return; }
+      runs.bumpLegacyOwnedHeartbeat(cwd, owner);
+    });
   } catch { /* uncertainty never authorizes an alias or ownership write */ }
 };
 

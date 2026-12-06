@@ -48,9 +48,17 @@ async function waitForExit(child, deadline) {
   return true;
 }
 
+function assertMilestoneDispatchOpen(request) {
+  const owner = request.contextRoot || request.cwd;
+  if (owner && request.unitType === 'execute-task'
+      && (request.scope === 'milestone' || (!request.scope && request.milestoneId))) {
+    windows.assertSidecarDispatchOpen(owner, request.dispatchId);
+  }
+}
+
 async function withExecutionActivity(request, runtime, action) {
   const r = request || {};
-  if(r.scope==='milestone'&&r.unitType==='execute-task'&&r.contextRoot)windows.assertSidecarDispatchOpen(r.contextRoot,r.dispatchId);
+  assertMilestoneDispatchOpen(r);
   if (r.scope !== 'milestone' || r.unitType !== 'execute-task' || !r.execution_contract
       || r.ownerBroker || r.memberHandle !== undefined || r.route?.worker_mode === 'native'
       || fs.existsSync(`${r.resultFile}.receipt.json`)) return action(runtime);
@@ -996,7 +1004,7 @@ function reconciliationView(request, operatorDecision, options = {}) {
   const receiptFile = sidecar.artifactAttemptFiles(r).receiptFile, receiptBytes = regular(receiptFile, 8 * 1024 * 1024);
   const receipt = JSON.parse(receiptBytes), baseline = receipt.recovery_baseline;
   if (!baseline || baseline.schema_version !== 1 || !['failed', 'executed', 'ready'].includes(receipt.phase)
-      || receipt.dispatch_id !== r.dispatchId || !sidecar.receiptFingerprintMatches(receipt.fingerprint, r)
+      || receipt.dispatch_id !== r.dispatchId || !sidecar.requestMatchingReceipt(receipt.fingerprint, r)
       || baseline.dispatch_id !== r.dispatchId || baseline.fingerprint !== receipt.fingerprint
       || roots.digest(baseline.execution_contract) !== roots.digest(contract)) fail('owner-reconciliation-parent-invalid');
   const stateBytes = regular(baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES), state = JSON.parse(stateBytes);
@@ -1412,7 +1420,7 @@ async function withReconciliationHandoff(request, runtime, action) {
   try { return await handoffs.run(entry, action); }
   finally { entry.consumed = true; }
 }
-module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, expectedProtectedOwner, reconciliationDecision,
+module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, expectedProtectedOwner, reconciliationDecision, assertMilestoneDispatchOpen,
   createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff,
   codeRootAppendDecision, withOwnerReconciliationRead,
   resumeAttemptOwner, inspectAttemptResume, hookAppendProof };

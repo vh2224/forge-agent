@@ -28,7 +28,7 @@ const PINS = Object.freeze({
   }),
   files: Object.freeze({
     'scripts/forge-xllm.js': '064e2adb0f9fd0c24eac8ef0de122b096f0cb86662ac456a59d9932c77e5be49',
-    'scripts/forge-sidecar-verification-repair.js': '4df04f355ac2e891296e031dabf934c9e1fdef0b0d82d1e83a1ca45f57cb2350',
+    'scripts/forge-sidecar-verification-repair.js': 'e61088c9a6d94983eb67873982e08769a0a23767d28ff59a7a7289016687cb7b',
   }),
 });
 // Top-level keys of the execute result per transport (receipt and published),
