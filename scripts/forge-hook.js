@@ -173,10 +173,15 @@ const bumpHeartbeat = (cwd, sessionId) => {
   if (!runs || !ownerLeasesQuiet(cwd)) return;
   const owner = { sessionId, hostRuntime: 'claude' };
   try {
-    require('./forge-unit-controller').withOwnerBoundary(cwd, boundary => {
+    const record = resolveRunForSession(cwd, sessionId);
+    // Most hook events have no Forge owner. Avoid acquiring the controller
+    // lock unless a matching run or a possible pre-registry alias exists.
+    if (!record && (fs.existsSync(runs.runsDir(cwd))
+        || !fs.existsSync(path.join(cwd, '.gsd', 'forge', 'auto-mode.json')))) return;
+    loadCoreModule('forge-unit-controller.js')?.withOwnerBoundary(cwd, boundary => {
       if (!boundary.noLeases()) return;
-      const record = resolveRunForSession(cwd, sessionId);
-      if (record) { runs.bumpOwnedHeartbeat(cwd, record.id, owner); return; }
+      const current = resolveRunForSession(cwd, sessionId);
+      if (current) { runs.bumpOwnedHeartbeat(cwd, current.id, owner); return; }
       runs.bumpLegacyOwnedHeartbeat(cwd, owner);
     });
   } catch { /* uncertainty never authorizes an alias or ownership write */ }

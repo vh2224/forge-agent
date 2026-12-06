@@ -1509,7 +1509,9 @@ async function replayArtifactAttempt(request) {
 }
 
 function assertMilestoneDispatchOpen(request) {
-  require('./forge-protected-owner-activity').assertMilestoneDispatchOpen(request);
+  if (request.unitType === 'execute-task' && (request.scope === 'milestone' || (!request.scope && request.milestoneId))) {
+    require('./forge-owner-transport-window').assertSidecarDispatchOpen(request.contextRoot || request.cwd, request.dispatchId);
+  }
 }
 function failArtifactAttempt(request, reasonCode, detail, providerCalled = 'unknown', finalEvidence) {
   assertMilestoneDispatchOpen(request);
