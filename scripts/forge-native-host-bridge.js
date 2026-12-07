@@ -6,10 +6,20 @@ const fs = require('node:fs'), path = require('node:path'), os = require('node:o
 const crypto = require('node:crypto'), net = require('node:net'), child = require('node:child_process');
 const LIMIT = Object.freeze({ header: 2048, input: 2097152, manifest: 8388608, body: 1048576,
   aggregate: 16777216, terminal: 65536, candidates: 8, returns: 2, evidence: 1024, checkpoints: 32,
-  snapshot: 268435456, snapshotAggregate: 536870912 });
+  snapshot: 268435456, snapshotAggregate: 536870912,
+  verification: 16777216, verificationAggregate: 16777216 });
 // Content-addressed SVN census written by the delivery manifest owner. It is
 // accounted apart from the worker/evidence spool and only under its own role.
 const SNAPSHOT_NAME = /^native-result\.svn-state\.([a-f0-9]{64})\.json$/;
+// The complete native capture stays in owner custody even when its public sources are scoped.
+const VERIFICATION_NAME = /^forge-verification-([a-f0-9]{64})\.json$/;
+const PRIVATE_SPOOL = {
+  'native-snapshot': { name: SNAPSHOT_NAME, aggregate: LIMIT.snapshotAggregate },
+  'native-verification': { name: VERIFICATION_NAME, aggregate: LIMIT.verificationAggregate },
+};
+function privateSpoolRole(name) {
+  return Object.keys(PRIVATE_SPOOL).find(role => PRIVATE_SPOOL[role].name.test(name));
+}
 const channels = new WeakMap(), admissions = new WeakMap(), reservations = new WeakMap();
 const hostWitnesses = new WeakMap(), capabilities = new WeakMap(), observations = new WeakMap(), candidates = new WeakMap();
 const preSealManifestRefusals = new WeakMap();
@@ -218,44 +228,53 @@ function ownedTarget(row,target) {
   try { physical(target); } catch(error) { if(error.code!=='ENOENT') throw error; }
   return target;
 }
-function spoolBytes(row,snapshot=false) {
+function spoolBytes(row,privateRole) {
   let total=0; for (const name of fs.readdirSync(row.directory)) { const file=path.join(row.directory,name);
     if(process.platform!=='win32'&&file===endpoint(row.directory)){const stat=fs.lstatSync(file);if(!stat.isSocket()||stat.isSymbolicLink())fail('native-host-channel-socket');continue;}
-    if(SNAPSHOT_NAME.test(name)!==snapshot)continue;
+    if(privateSpoolRole(name)!==privateRole)continue;
     physical(file);total+=fs.statSync(file).size; }
   return total;
 }
 // The owner-produced manifest embeds protected metadata; it is not a worker body.
-function spoolBound(role) { if(role==='native-snapshot')return LIMIT.snapshot; return ['native-manifest','native-receipt'].includes(role)?LIMIT.manifest:['candidate','return'].includes(role)?LIMIT.body:role==='checkpoint'?LIMIT.terminal:LIMIT.input; }
+function spoolBound(role) { if(role==='native-snapshot')return LIMIT.snapshot; if(role==='native-verification')return LIMIT.verification; return ['native-manifest','native-receipt'].includes(role)?LIMIT.manifest:['candidate','return'].includes(role)?LIMIT.body:role==='checkpoint'?LIMIT.terminal:LIMIT.input; }
 function assertSpoolTarget(row, role, target) {
   ownedTarget(row, target);
-  const name = SNAPSHOT_NAME.exec(path.basename(target));
-  if (Boolean(name) !== (role === 'native-snapshot') || name && path.resolve(target) !== path.join(row.directory, name[0]))
+  const privateRole = Object.hasOwn(PRIVATE_SPOOL, role) ? role : undefined;
+  const basename = path.basename(target);
+  if (privateSpoolRole(basename) !== privateRole || privateRole && path.resolve(target) !== path.join(row.directory, basename))
     fail('native-host-spool-target');
-  return name?.[1];
+  return PRIVATE_SPOOL[privateRole]?.name.exec(basename)[1];
 }
 function reserve(row,role,bytes,target,stagingTargets=[]) {
   currentChannel(row); assertSpoolTarget(row,role,target);
-  const bound = spoolBound(role), snapshot = role==='native-snapshot';
+  const bound = spoolBound(role), privateRole = privateSpoolRole(path.basename(target));
   if (!Number.isSafeInteger(bytes)||bytes<0||bytes>bound||!Array.isArray(stagingTargets)||stagingTargets.length>4) failSpool('native-host-spool-bound',role,bytes,bound);
-  if (snapshot&&stagingTargets.length) fail('native-host-spool-target');
-  for(const p of stagingTargets) { ownedTarget(row,p); if(SNAPSHOT_NAME.test(path.basename(p))) fail('native-host-spool-target'); }
+  if (privateRole&&stagingTargets.length) fail('native-host-spool-target');
+  for(const p of stagingTargets) { ownedTarget(row,p); if(privateSpoolRole(path.basename(p))) fail('native-host-spool-target'); }
   if([...row.reservations].some(h=>{const r=reservations.get(h);return [r.target,...r.staging].some(p=>[target,...stagingTargets].includes(p));})) fail('native-host-spool-reservation-conflict');
-  const reserved=[...row.reservations].reduce((n,h)=>{const r=reservations.get(h);return (r.role==='native-snapshot')===snapshot?n+r.peak:n;},0),peak=bytes*(1+stagingTargets.length);
-  const allowance=snapshot?LIMIT.snapshotAggregate:role==='checkpoint-terminal'?LIMIT.aggregate:LIMIT.aggregate-LIMIT.terminal;
-  if(spoolBytes(row,snapshot)+reserved+peak>allowance) failSpool('native-host-spool-aggregate',role,bytes,allowance);
-  const handle=own({}); reservations.set(handle,{row,role,bytes,target,staging:[...stagingTargets],peak});row.reservations.add(handle);return handle;
+  const reserved=[...row.reservations].reduce((n,h)=>{const r=reservations.get(h);return r.privateRole===privateRole?n+r.peak:n;},0),peak=bytes*(1+stagingTargets.length);
+  const allowance=PRIVATE_SPOOL[privateRole]?.aggregate ?? (role==='checkpoint-terminal'?LIMIT.aggregate:LIMIT.aggregate-LIMIT.terminal);
+  if(spoolBytes(row,privateRole)+reserved+peak>allowance) failSpool('native-host-spool-aggregate',role,bytes,allowance);
+  const handle=own({}); reservations.set(handle,{row,role,privateRole,bytes,target,staging:[...stagingTargets],peak});row.reservations.add(handle);return handle;
 }
 function reservationOf(row,handle) {const r=reservations.get(handle);if(!r||r.row!==row||!row.reservations.has(handle))fail('native-host-reservation-required');return r;}
+function readVerification(file, bound) {
+  const bytes=read(file,bound);
+  if(hash(bytes)!==VERIFICATION_NAME.exec(path.basename(file))[1])fail('native-host-verification-content-changed');
+  return bytes;
+}
 function commit(row,handle) { currentChannel(row);const r=reservationOf(row,handle);
-  const bytes=r.role==='native-snapshot'?measureNativeSvnCensusSpool(r.target,r.bytes).bytes:read(r.target,r.bytes).length;
+  const bytes=r.role==='native-snapshot'?measureNativeSvnCensusSpool(r.target,r.bytes).bytes
+    :(r.role==='native-verification'?readVerification:read)(r.target,r.bytes).length;
   if(bytes!==r.bytes)fail('native-host-spool-write-size');
   for(const p of r.staging)if(fs.existsSync(p))fail('native-host-staging-not-settled');row.reservations.delete(handle);reservations.delete(handle);return true; }
 function reconcile(row,handle) { currentChannel(row);const r=reservationOf(row,handle);for(const p of [r.target,...r.staging])if(fs.existsSync(p)){
   if (r.role==='native-snapshot') binaryMeasure(p,r.bytes,'native-host-snapshot-bound');
+  else if (r.role==='native-verification') binaryMeasure(p,r.bytes,'native-host-verification-bound');
   else read(p,spoolBound(r.role));
 }
-  row.reservations.delete(handle);reservations.delete(handle);if(spoolBytes(row)>LIMIT.aggregate||spoolBytes(row,true)>LIMIT.snapshotAggregate)fail('native-host-spool-aggregate');return true; }
+  row.reservations.delete(handle);reservations.delete(handle);
+  if(spoolBytes(row)>LIMIT.aggregate||Object.keys(PRIVATE_SPOOL).some(role=>spoolBytes(row,role)>PRIVATE_SPOOL[role].aggregate))fail('native-host-spool-aggregate');return true; }
 function preSealManifestState(row) {
   currentChannel(row);
   if (!row.activity || row.activity !== api('protected-owner-activity').currentScope()
@@ -270,7 +289,7 @@ function preSealManifestState(row) {
   const names=fs.readdirSync(row.directory).sort();
   const result=path.basename(request.resultFile);
   if (request.resultFile !== path.join(row.directory,'native-result')
-      || names.some(name=>name===result || name==='sealed-invocation.json' || name==='agent-input-pointer.json'
+      || names.some(name=>name===result || name==='sealed-invocation.json' || name==='agent-input-pointer.json' || VERIFICATION_NAME.test(name)
         || name.startsWith(result+'.') && !SNAPSHOT_NAME.test(name))) fail('native-host-unstarted-delivery-evidence');
   let ordinaryRemaining=LIMIT.aggregate,snapshotRemaining=LIMIT.snapshotAggregate;
   const evidence=names.map(name=>{
@@ -331,11 +350,14 @@ function writeImmutable(row,role,target,bytes) {
     throw refusal;
   }
   const sha256=hash(bytes);
-  if(expected&&sha256!==expected)fail('native-host-snapshot-content-changed');
+  if(expected&&sha256!==expected)fail(role==='native-snapshot'?'native-host-snapshot-content-changed':'native-host-verification-content-changed');
   if(fs.existsSync(target)){
-    if(expected){currentChannel(row);const prior=measureNativeSvnCensusSpool(target,bytes.length);
+    if(role==='native-snapshot'){currentChannel(row);const prior=measureNativeSvnCensusSpool(target,bytes.length);
       if(prior.bytes!==bytes.length||prior.sha256!==sha256)fail('native-host-immutable-conflict');
-      if(spoolBytes(row,true)>LIMIT.snapshotAggregate)failSpool('native-host-spool-aggregate',role,bytes.length,LIMIT.snapshotAggregate);
+      if(spoolBytes(row,role)>LIMIT.snapshotAggregate)failSpool('native-host-spool-aggregate',role,bytes.length,LIMIT.snapshotAggregate);
+    }else if(role==='native-verification'){currentChannel(row);
+      if(!readVerification(target,Math.max(bytes.length,1)).equals(bytes))fail('native-host-immutable-conflict');
+      if(spoolBytes(row,role)>LIMIT.verificationAggregate)failSpool('native-host-spool-aggregate',role,bytes.length,LIMIT.verificationAggregate);
     }else if(!read(target,Math.max(bytes.length,1)).equals(bytes))fail('native-host-immutable-conflict');
     return {file:target,sha256};
   }

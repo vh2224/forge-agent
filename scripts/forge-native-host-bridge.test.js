@@ -647,7 +647,7 @@ async function assertManifestSpoolBounds(actualOwnerMetadata=null){
   const tampered=Buffer.from(manifest);tampered[tampered.length-2]^=1;fs.writeFileSync(target,tampered);assert.throws(()=>d.writeImmutable(row,'native-manifest',target,manifest),e=>e.code==='native-host-immutable-conflict');clear();
   for(const size of [limit.manifest-1,limit.manifest]){const bytes=Buffer.from('{"padding":"'+'x'.repeat(size-14)+'"}');assert.equal(bytes.length,size);d.writeImmutable(row,'native-manifest',target,bytes);assert.equal(d.parse(d.read(target,limit.manifest),limit.manifest).padding.length,size-14);clear();}
   assert.throws(()=>d.writeImmutable(row,'native-manifest',target,Buffer.alloc(limit.manifest+1)),e=>e.code==='native-host-spool-bound');assert(!fs.existsSync(target));
-  for(const role of ['context','sealed','native-evidence','native-review','native-verification','unknown'])assert.throws(()=>d.reserve(row,role,limit.input+1,target),e=>e.code==='native-host-spool-bound');
+  for(const role of ['context','sealed','native-evidence','native-review','unknown'])assert.throws(()=>d.reserve(row,role,limit.input+1,target),e=>e.code==='native-host-spool-bound');
   for(const role of ['candidate','return'])assert.throws(()=>d.reserve(row,role,limit.body+1,target),e=>e.code==='native-host-spool-bound');assert.throws(()=>d.reserve(row,'checkpoint',limit.terminal+1,target),e=>e.code==='native-host-spool-bound');
   for(const size of [-1,NaN,Infinity,1.5])assert.throws(()=>d.reserve(row,'native-manifest',size,target),e=>e.code==='native-host-spool-bound');assert.throws(()=>d.reserve(row,'native-manifest',0,target,Array(5).fill(path.join(root,'stage'))),e=>e.code==='native-host-spool-bound');
   // A refused write names its role and sizes (closed data), so the operator sees which spool file overflowed.
@@ -672,6 +672,41 @@ async function assertManifestSpoolBounds(actualOwnerMetadata=null){
    {const fd=fs.openSync(path.join(root,'native-result.svn-state.'+'b'.repeat(64)+'.json'),'w');try{fs.ftruncateSync(fd,limit.snapshotAggregate-big.length-10);}finally{fs.closeSync(fd);}}
    assert.throws(()=>d.reserve(row,'native-snapshot',1024,path.join(root,'native-result.svn-state.'+'c'.repeat(64)+'.json')),e=>e.code==='native-host-spool-aggregate');
    clear();}
+  // Both full source envelopes are retained in an owner-only capture (~9.2 MB in #611).
+  {
+    const capture=Buffer.alloc(9200000,0x20);
+    const verification=sha=>path.join(root,'forge-verification-'+sha+'.json');
+    const captureFile=verification(hash(capture)), other=verification('a'.repeat(64));
+    assert.equal(d.spoolBound('native-verification'),16*1024*1024);
+    assert.throws(()=>d.reserve(row,'native-verification',1,target),{code:'native-host-spool-target'});
+    assert.throws(()=>d.reserve(row,'native-evidence',1,captureFile),{code:'native-host-spool-target'});
+    assert.throws(()=>d.reserve(row,'native-verification',1,captureFile,[target]),{code:'native-host-spool-target'});
+    assert.throws(()=>d.reserve(row,'native-manifest',1,target,[captureFile]),{code:'native-host-spool-target'});
+    assert.throws(()=>d.reserve(row,'native-verification',limit.verification+1,captureFile),
+      e=>e.code==='native-host-spool-bound'&&e.spool_diagnostic.bound===limit.verification);
+    assert.throws(()=>d.writeImmutable(row,'native-verification',other,capture),{code:'native-host-verification-content-changed'});
+    const saved=d.writeImmutable(row,'native-verification',captureFile,capture);
+    assert.equal(saved.sha256,hash(capture));
+    assert.deepEqual(d.writeImmutable(row,'native-verification',captureFile,capture),saved);
+    assert.equal(row.reservations.size,0);
+    assert.throws(()=>d.reserve(row,'native-verification',capture.length,other),
+      e=>e.code==='native-host-spool-aggregate'&&e.spool_diagnostic.bound===limit.verificationAggregate);
+    d.writeImmutable(row,'native-manifest',target,Buffer.alloc(limit.manifest,0x20));
+    const fd=fs.openSync(captureFile,'r+');try{fs.writeSync(fd,Buffer.from('x'));}finally{fs.closeSync(fd);}
+    assert.throws(()=>d.writeImmutable(row,'native-verification',captureFile,capture),{code:'native-host-verification-content-changed'});
+    clear();
+    const pending=d.reserve(row,'native-verification',capture.length,captureFile);
+    fs.writeFileSync(captureFile,capture);
+    assert.equal(d.reconcile(row,pending),true);
+    assert.equal(row.reservations.size,0);
+    clear();
+    const interrupted=d.reserve(row,'native-verification',capture.length,captureFile);
+    fs.writeFileSync(captureFile,capture.subarray(0,1024));
+    assert.equal(d.reconcile(row,interrupted),true);
+    assert.equal(row.reservations.size,0);
+    assert.throws(()=>d.writeImmutable(row,'native-verification',captureFile,capture),{code:'native-host-verification-content-changed'});
+    clear();
+  }
   const reservation=d.reserve(row,'native-manifest',manifest.length,target);fs.writeFileSync(target,manifest);assert.equal(d.reconcile(row,reservation),true,'failed-write reconciliation uses the manifest role bound');assert.equal(row.reservations.size,0);clear();
   fs.writeFileSync(path.join(root,'occupied'),Buffer.alloc(9*1024*1024));assert.throws(()=>d.reserve(row,'native-manifest',limit.manifest,target),e=>e.code==='native-host-spool-aggregate');clear();
   fs.writeFileSync(target,'{');assert.throws(()=>d.parse(d.read(target,limit.manifest),limit.manifest),e=>e.code==='native-host-json-invalid');clear();
