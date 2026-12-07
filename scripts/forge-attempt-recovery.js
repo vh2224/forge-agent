@@ -53,6 +53,7 @@ function validSessionRef(ref) { return !!ref && validateSessionRef(ref).ok === t
 const exceptions = new WeakMap();
 const candidateSets = new WeakMap();
 const environmentalRepairs = new WeakSet();
+const provedInterruptedReceipts = new WeakMap();
 const linkedEntries = new WeakMap();
 const transitions = require('./forge-recovery-transition');
 function fail(code) { throw Object.assign(new Error(code), { code }); }
@@ -546,9 +547,12 @@ function createRecovery(options) {
         const effective = transition?.resolution?.effective;
         if ((effective ? digest(effective.chain) : digest(original)) !== provenance.chain_sha256
             || scope?.chain_sha256 && scope.chain_sha256 !== provenance.chain_sha256) fail('recovery-candidate-list-changed');
+        // Keep candidate order, including a recorded admission without a reservation, in multi-member chains.
+        const interruptedReceipt = original.length === 1 ? provedInterruptedReceipts.get(input) : undefined;
+        const attempted = state.attempts.filter(attempt => !hostInterruptedAttempt(attempt, interruptedReceipt));
         routes = observed.routes.filter(candidate => (effective?.chain || original).some(member => member.id === (candidate.model_resolved || candidate.model)
           && member.engine === candidate.engine)
-          && ![...state.attempts, ...(state.reservations || [])].some(a => a.route_key === routeKey(candidate)
+          && ![...attempted, ...(state.reservations || [])].some(a => a.route_key === routeKey(candidate)
             || transition && (a.destination_key || a.route && transitions.destinationKey(a.route)) === transitions.destinationKey(candidate)));
         // Stable partition: the first compatible native candidate wins; adapter
         // refusal falls through to the next candidate without provider contact.
@@ -947,8 +951,14 @@ const SUCCESSOR_STOPS = () => [...require('./forge-unit-controller').ATTEMPT_SUC
   ...require('./forge-milestone-time-admission').TRANSPORT_REFUSAL_CODES];
 function closedCode(value) { return typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,79}$/.test(value) ? value : null; }
 function triState(value) { return value === true || value === false ? value : 'unknown'; }
-// DS6/G2: other units, routes, legacy receipts and the other recovery modes are
-// refused by name and keep the current path.
+// Only the current receipt proved by the abandonment flow can reopen a destination.
+// A persisted row is evidence of the interruption but confers no authority to retry.
+function hostInterruptedAttempt(attempt, provedReceipt) {
+  return !!provedReceipt && attempt.failure_class === 'interrupted' && attempt.reason_code === 'sidecar-attempt-interrupted'
+    && attempt.layer === 'attempt-receipt' && !attempt.reservation
+    && typeof attempt.receipt === 'string' && path.resolve(attempt.receipt) === provedReceipt;
+}
+// DS6/G2: other units, routes, legacy receipts and the other recovery modes are refused by name.
 function abandonmentScope(options, request, receipt) {
   if (ABANDONMENT_EXCLUSIVE.some(key => options[key])) return 'abandon-unit-unsupported';
   if (request.scope !== 'milestone' || request.unitType !== 'execute-task' || request.phase !== 'execute' || request.reviewFix
@@ -1320,13 +1330,14 @@ async function recoverAttempt(options) {
     session.authorization(authorizedReference);
   }
   preSpawn?.assertUnchanged();
+  const nextInput = { inspection, candidateSet, correction, exception, transition: transition?.handle,
+    validateInvocation: options.validateInvocation };
   // Abandonment → read-only controller admission of a successor in the same begin.
   if (abandonmentFlow?.abandoned()) {
     const admission = abandonmentFlow.admit();
     if (admission.stop) return tag(admission.stop);
+    if (inspection.receipt?.phase === 'started') provedInterruptedReceipts.set(nextInput, path.resolve(options.receiptFile));
   }
-  const nextInput = { inspection, candidateSet, correction, exception, transition: transition?.handle,
-    validateInvocation: options.validateInvocation };
   const internalDecision = options.resumeReservation
     ? await session.resumeReservation({ ...nextInput, reservation_sha256: options.resumeReservation.sha256 })
     : await session.next(nextInput);
@@ -1352,7 +1363,9 @@ async function recoverAttempt(options) {
   if (decision.action === 'stop' && SESSION_TERMINAL_STOPS.includes(decision.reason_code)) {
     return tag({ ...decision, session_cleanup: cleanupSessions(session.inspect().attempts, options.sessionRemover || removeSession) });
   }
-  // DS5: e.g. a single-candidate chain stops at recovery-candidates-exhausted; the abandonment stays recorded.
+  // DS5: e.g. a single-candidate chain whose destination already failed stops at
+  // recovery-candidates-exhausted; the abandonment stays recorded. A proved
+  // host interruption can retry the only destination once.
   if (decision.action !== 'invoke') return tag(abandonmentFlow?.abandoned() ? { ...decision, abandonment: abandonmentFlow.summary() } : decision);
   // session persistence changes the recovery file itself; validate the original
   // bytes immediately before reservation, then bind the newly saved state too.

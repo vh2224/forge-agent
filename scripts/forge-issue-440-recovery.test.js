@@ -390,24 +390,59 @@ async function singleCandidateStarted() {
   await withFixture({ host: 'claude', chain: 1, mode: 'started' }, async f => {
     assert.equal(fs.existsSync(f.stateFile), false, 'host crash: no recovery state');
     const receipt = JSON.parse(text(f.files.receiptFile)); assert.equal(receipt.phase, 'started');
+    if (!CUSTODY) {
+      assert.equal((await recover(f)).reason_code, 'abandon-descendants-unproved');
+      return;
+    }
+    const appendEvent = abandon.appendRecoveryEvent;
+    abandon.appendRecoveryEvent = function cutBeforeReservation(input) {
+      if (input?.event === 'attempt-successor-admitted') throw new Error('fixture cut after the single-route admission');
+      return appendEvent.call(this, input);
+    };
+    try { await assert.rejects(recover(f), /fixture cut after the single-route admission/); }
+    finally { abandon.appendRecoveryEvent = appendEvent; }
+    const persisted = state(f);
+    assert.equal(persisted.reservations?.length || 0, 0);
+    assert.equal(abandon.readAbandonment({ request: f.request }).status, 'successor-admitted');
+    const withoutAbandonment = recovery.createRecovery({ unit: persisted.unit, roots_sha256: persisted.roots_sha256,
+      state: persisted });
+    const request = recovery.canonicalRequest(f.request);
+    const candidateSet = recovery.resolveCandidates({ cwd: f.owner, unitType: request.unitType,
+      scope: request.scope, phase: request.phase, milestoneId: request.milestoneId, unitId: request.taskId,
+      hostRuntime: request.route.host_runtime, planPath: request.planFile, roadmapPath: request.roadmapFile },
+    undefined, request);
+    const authority = recovery.createAuthority(reference => ({ reference, status: 'resolved', answer: 'authorize', resolved_at: Date.now() }));
+    const exception = authority.issue(REFERENCE, { unit: persisted.unit, roots_sha256: persisted.roots_sha256,
+      purpose: persisted.purpose, expires_at: Date.now() + 60000, routes: [recovery.routeKey(receipt.route)], gates_preserved: true });
+    const inspection = recovery.inspectReceipt(f.files.receiptFile, { request, processProbe: () => 'stopped' });
+    let probes = 0;
+    const legacy = await withoutAbandonment.next({ candidateSet, exception, inspection: { ...inspection, roots_reconciled: true },
+      validateInvocation: () => { probes++; return { ok: true }; } });
+    assert.equal(legacy.reason_code, 'recovery-candidates-exhausted', 'persisted interruption alone cannot authorize a retry');
+    assert.equal(probes, 0);
     const value = await recover(f);
-    if (!CUSTODY) { assert.equal(value.reason_code, 'abandon-descendants-unproved'); return; }
-    assert.equal(value.reason_code, 'recovery-candidates-exhausted', JSON.stringify(value));
+    // A host interruption is not a destination result: the single destination
+    // receives exactly one successor under the same begin, claim and route.
+    assert.equal(value.action, 'invoke', JSON.stringify(value)); assert.equal(value.result.status, 'done');
     assert.equal(value.abandonment.status, 'abandoned'); assert.equal(value.abandonment.classification_code, 'replay-refusal-interrupted-no-output');
-    assert.equal(text(path.join(f.a, 'same.txt')), 'before\n', 'claimed reset proved'); assert.equal(text(path.join(f.a, 'operator.txt')), 'operator\r\n');
+    assert.equal(value.route.model, CHAINS.claude[0], 'same destination as the interrupted attempt');
+    assert.equal(recovery.routeKey(value.route), recovery.routeKey(receipt.route));
+    assert.equal(text(path.join(f.a, 'operator.txt')), 'operator\r\n');
+    assert.equal(f.calls, 2, 'one interrupted call and one successor call');
     const current = state(f);
-    assert.equal(current.attempts.length, 1);
-    const attempt = current.attempts[0];
-    assert.equal(attempt.failure_class, 'interrupted'); assert.equal(attempt.reason_code, 'sidecar-attempt-interrupted');
-    assert.equal(attempt.provider_called, 'unknown'); assert.equal(attempt.model_observed, 'unknown');
-    assert.deepEqual(attempt.route, receipt.route, 'recorded with the receipt route');
-    assert.equal(current.abandonments.length, 1); assert.equal(current.reservations, undefined); assert.equal(f.calls, 1);
-    // Idempotent: the same stop, the abandonment is history (no new line, entry or reservation).
+    assert.equal(current.attempts[0].failure_class, 'interrupted'); assert.equal(current.attempts[0].reason_code, 'sidecar-attempt-interrupted');
+    assert.equal(current.attempts[0].provider_called, 'unknown'); assert.equal(current.attempts[0].model_observed, 'unknown');
+    assert.deepEqual(current.attempts[0].route, receipt.route, 'recorded with the receipt route');
+    assert.equal(current.abandonments.length, 1); assert.equal(current.reservations.length, 1);
+    assert.equal(current.reservations[0].route_key, recovery.routeKey(receipt.route));
+    assert.equal(successors(f).length, 1);
+    // Idempotent after the reservation: no second successor on the same destination.
     const record = fs.readFileSync(f.recordFile);
     const rerun = await recover(f);
-    assert.equal(rerun.reason_code, 'recovery-candidates-exhausted');
+    assert(['recovery-reservation-pending', 'recovery-reservation-consumed'].includes(rerun.reason_code), JSON.stringify(rerun));
+    assert.equal(f.calls, 2); assert.equal(successors(f).length, 1);
     assert(fs.readFileSync(f.recordFile).equals(record)); assert.equal(state(f).abandonments.length, 1);
-    assert.equal(state(f).replay_refusals.length, 1); assert.equal(state(f).attempts.length, 1);
+    assert.equal(state(f).replay_refusals.length, 1);
   });
 }
 
@@ -606,7 +641,7 @@ async function blockingRefusalNeverAbandons() {
 // T06-R1/R2/R5/R6: exact successor identity, missing lease stop, exact durable refusal
 // codes, and a cut between the admission and the reservation.
 async function successorBoundaries() {
-  await withFixture({ host: 'claude' }, async f => {
+  await withFixture({ host: 'claude', mode: 'started' }, async f => {
     if (!CUSTODY) { console.log('ENV successor boundaries: no native custody, named refusal elsewhere'); return; }
     const done = await abandon.abandonAttempt(abandonInput(f, { emitEvents: true }));
     assert.equal(done.status, 'abandoned', JSON.stringify(done));
@@ -664,6 +699,7 @@ async function successorBoundaries() {
     // Live resume: exactly one reservation and one successor, both the admitted identity.
     const resumed = await recover(f);
     assert.equal(resumed.action, 'invoke', JSON.stringify(resumed)); assert.equal(f.calls, 2);
+    assert.equal(resumed.route.model, CHAINS.claude[1], 'resume the already admitted untried destination');
     assert.equal(state(f).reservations.length, 1);
     assert.equal(state(f).reservations[0].abandonment.successor_dispatch_id, admittedId);
     assert.equal(resumed.abandonment.successor_admission.dispatch_id, admittedId);
@@ -747,7 +783,7 @@ const cases = [
   { name: 'T1 legacy without handle keeps reconcile and state shape', fn: legacyWithoutHandle },
   { name: 'A1 replay first: ready, signed candidate, returned custody', fn: replayFirst },
   { name: 'A5 positive host claude and host codex with idempotent rerun', fn: positiveBothHosts },
-  { name: 'A5 single candidate after host crash stops exhausted', fn: singleCandidateStarted },
+  { name: 'A5 single candidate after host crash gets one same-destination successor', fn: singleCandidateStarted },
   { name: 'A2 negatives refuse by code, then live successor', fn: negativesThenPositive },
   { name: 'A5 time refusal at transport entry is blocking', fn: timeAdmission },
   { name: 'A5 controller admission is read-only and same-generation', fn: controllerAdmission },
