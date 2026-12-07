@@ -959,6 +959,14 @@ function hostInterruptedAttempt(attempt, provedReceipt) {
     && typeof attempt.receipt === 'string' && path.resolve(attempt.receipt) === provedReceipt;
 }
 // DS6/G2: other units, routes, legacy receipts and the other recovery modes are refused by name.
+// A successor began once its result channel (receipt, result, custody) exists.
+function successorStarted(raw, dispatchId) {
+  const marker = typeof dispatchId === 'string' ? dispatchId.lastIndexOf('-recovery-') : -1;
+  if (marker < 0) return true;
+  const prefix = `${raw.resultFile}.recovery-${dispatchId.slice(marker + 10)}.json`;
+  const dir = path.dirname(prefix), base = path.basename(prefix);
+  try { return fs.readdirSync(dir).some(name => name.startsWith(base)); } catch { return true; }
+}
 function abandonmentScope(options, request, receipt) {
   if (ABANDONMENT_EXCLUSIVE.some(key => options[key])) return 'abandon-unit-unsupported';
   if (request.scope !== 'milestone' || request.unitType !== 'execute-task' || request.phase !== 'execute' || request.reviewFix
@@ -971,7 +979,7 @@ function createAbandonmentFlow({ options, request, inspection, session, clock })
   const abandon = require('./forge-attempt-abandon'), refusalSet = require('./forge-replay-refusal');
   const raw = options.request, receipt = inspection.receipt, unit = `execute-task/${request.taskId}`, owner = request.contextRoot;
   const live = { request: raw, adapter: options.abandonment, processProbe: options.processProbe, recoveryAuthorization: options.recoveryAuthorization };
-  let abandoned = null, held = null;
+  let abandoned = null, held = null, admittedReservation = null;
   const summary = () => abandoned && { status: 'abandoned', record_sha256: abandoned.record_sha256,
     classification_code: abandoned.classification_code, manifest_sha256: abandoned.manifest_sha256, roots_reset: abandoned.roots_reset };
   // Guarded owner append of T04 (window fence + owner lock); a busy fence is pending-window.
@@ -1047,6 +1055,7 @@ function createAbandonmentFlow({ options, request, inspection, session, clock })
   }
   return Object.freeze({
     abandoned: () => !!abandoned,
+    admittedReservation: () => admittedReservation,
     summary,
     // Inspection → replay of retained output (current path) → classification → abandonment.
     async prepare() {
@@ -1065,6 +1074,16 @@ function createAbandonmentFlow({ options, request, inspection, session, clock })
             return { action: 'stop', reason_code: 'abandon-record-conflict', abandonment: summarized, provider_called: false };
           }
           const consumed = current.attempts.some(row => row.reservation && digest(row.reservation) === digest(reservation));
+          // Issue 614: the admitted successor's invocation was refused before it began
+          // (no successor receipt or channel exists). Its one reservation is resumed
+          // with the same route and admitted identity; nothing new is reserved.
+          if (!consumed && status.abandoned && !successorStarted(raw, status.successor.dispatch_id)) {
+            const leases = require('./forge-unit-lease');
+            held = leases.readLease(leases.leaseFile(owner, unit)).record || null;
+            abandoned = status.abandoned; admittedReservation = reservation;
+            inspection.roots_reconciled = true;
+            return null;
+          }
           return { action: 'stop', reason_code: consumed ? 'recovery-reservation-consumed' : 'recovery-reservation-pending',
             abandonment: summarized, reservation_sha256: digest(reservation), provider_called: false };
         }
@@ -1142,6 +1161,21 @@ function createAbandonmentFlow({ options, request, inspection, session, clock })
       if (status.status !== 'successor-admitted' || status.successor?.dispatch_id !== dispatch) fail('abandon-record-conflict');
     },
   });
+}
+// Issue 614: the one admitted reservation, resumed on exactly its route.
+async function resumeAdmittedReservation(reservation, candidateSet, validateInvocation) {
+  const observed = candidateSets.get(candidateSet);
+  if (!observed) fail('recovery-candidate-provenance-required');
+  if (reservation.provenance && digest(reservation.provenance) !== digest(observed.provenance)) fail('recovery-candidate-list-changed');
+  const route = observed.routes.find(row => routeKey(row) === reservation.route_key);
+  if (!route) return { action: 'stop', reason_code: 'recovery-candidate-list-changed', provider_called: false };
+  if (typeof validateInvocation !== 'function') fail('recovery-adapter-required');
+  let verdict;
+  try { verdict = await validateInvocation(route); } catch (error) { verdict = { ok: false, reason_code: error.code || 'recovery-adapter-refused' }; }
+  if (verdict?.ok !== true || route.dispatch_allowed !== true) return { action: 'stop', reason_code: verdict?.reason_code || route.dispatch_reason_code || 'recovery-adapter-refused', provider_called: false };
+  return { action: 'invoke', route, invocation: verdict, provenance: observed.provenance, rejected: [],
+    sidecar_ceiling: route.worker_mode === 'sidecar' ? ceilingFromRoute(route) : null,
+    silence_retry: false, corrected: false, correction: null, provider_called: false };
 }
 async function recoverAttempt(options) {
   const stateApi = require('./forge-xllm-state');
@@ -1338,7 +1372,9 @@ async function recoverAttempt(options) {
     if (admission.stop) return tag(admission.stop);
     if (inspection.receipt?.phase === 'started') provedInterruptedReceipts.set(nextInput, path.resolve(options.receiptFile));
   }
-  const internalDecision = options.resumeReservation
+  const admittedReservation = abandonmentFlow?.admittedReservation();
+  const internalDecision = admittedReservation ? await resumeAdmittedReservation(admittedReservation, candidateSet, options.validateInvocation)
+    : options.resumeReservation
     ? await session.resumeReservation({ ...nextInput, reservation_sha256: options.resumeReservation.sha256 })
     : await session.next(nextInput);
   // The raw session ref stays inside this function and the invoke callback; the
@@ -1376,7 +1412,8 @@ async function recoverAttempt(options) {
     if (admitted.stop) return tag(admitted.stop);
     decision.abandonment = admitted.abandonment;
   }
-  if (!options.resumeReservation) {
+  if (admittedReservation) decision.reservation_sha256 = digest(admittedReservation);
+  else if (!options.resumeReservation) {
     assertLegacyReviewFix?.();
     const reserve = () => session.reserve(decision, correction?.request_sha256 || (abandonmentFlow
       ? session.inspect().attempts.at(-1)?.request_sha256 ?? null : state.attempts.at(-1).request_sha256),
