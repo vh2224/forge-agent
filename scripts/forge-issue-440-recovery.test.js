@@ -516,7 +516,9 @@ async function negativesThenPositive() {
     if (!CUSTODY) { assert.equal(done.reason_code, 'abandon-descendants-unproved'); return; }
     assert.equal(done.status, 'abandoned', JSON.stringify(done));
     const child = childRecover(f, 'recover');
-    assert.equal(child.reason_code, 'abandon-descendants-unproved', JSON.stringify(child)); assert.equal(child.calls, 0);
+    // Issue 614: the opt-in restart proof can prove the family stopped, but the proofs
+    // recorded by the live process still bind, so the fresh process refuses either way.
+    assert(['abandon-descendants-unproved', 'abandon-changed-after-proof'].includes(child.reason_code), JSON.stringify(child)); assert.equal(child.calls, 0);
     assert.equal(state(f).reservations, undefined); assert.equal(successors(f).length, 0);
     // The live process still owns the origin: the successor is admitted once.
     const value = await recover(f);

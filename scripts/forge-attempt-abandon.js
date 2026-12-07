@@ -94,13 +94,15 @@ function failpoint(ctx, name) {
 
 // ── Adapter: one opaque facade over the existing live capabilities ───────────
 function createAbandonmentAdapter(callbacks) {
-  const { attestWriter, attestRoot, revalidateAttribution } = callbacks || {};
+  const { attestWriter, attestRoot, revalidateAttribution, attestOwnerDelta } = callbacks || {};
+  if (attestOwnerDelta !== undefined && typeof attestOwnerDelta !== 'function') refuse('abandon-adapter-required');
   if (typeof attestWriter !== 'function' || typeof attestRoot !== 'function' || typeof revalidateAttribution !== 'function') {
     refuse('abandon-adapter-required');
   }
   const handle = Object.freeze({ kind: 'attempt-abandon-adapter' });
   adapters.set(handle, Object.freeze({ writer: transition.createWriterObservationAdapter(attestWriter),
-    revalidation: managed.createAttributionRevalidationAdapter(revalidateAttribution), attestRoot }));
+    revalidation: managed.createAttributionRevalidationAdapter(revalidateAttribution), attestRoot,
+    ...(attestOwnerDelta ? { attestOwnerDelta } : {}) }));
   return handle;
 }
 
@@ -438,8 +440,10 @@ function rootObservation(ctx, root) {
 async function proveWriter(ctx) {
   const live = adapters.get(ctx.options.adapter);
   if (!live) refuse('abandon-adapter-required');
+  // The restart proof needs the native observer assembly (cached per process).
+  try { await processTree.prepareCustody(); } catch { /* unavailable: the proof stays unknown */ }
   const proof = attempt(ctx, 'descendants', 'abandon-descendants-unproved',
-    () => processTree.proveDescendantsStopped({ recordFile: ctx.treeRecord, binding: treeBinding(ctx) }));
+    () => processTree.proveDescendantsStopped({ recordFile: ctx.treeRecord, binding: treeBinding(ctx), restart: true }));
   if (proof.status === 'alive') refuse('abandon-descendants-alive', proof.reason_code);
   if (proof.status !== 'stopped' || proof.method !== processTree.CUSTODY_METHOD) refuse('abandon-descendants-unproved', proof.reason_code);
   ctx.descendants = proof;
@@ -501,7 +505,7 @@ function proveBaseline(ctx) {
     ctx.resetStateFile = baseline.state_file; ctx.resetStateSha = sha(read.bytes);
   });
 }
-function proveDelta(ctx) {
+async function proveDelta(ctx) {
   const exec = execution(), live = adapters.get(ctx.options.adapter);
   const baseline = ctx.receipt.recovery_baseline;
   const current = eventsPrefix(ctx, exec.protectedSnapshot(ctx.owner));
@@ -510,13 +514,36 @@ function proveDelta(ctx) {
   const rows = verdict.paths.map(row => ({ ...(row.path ? { path: row.path } : { path_sha256: row.path_sha256, class: row.class }),
     status: row.status, reason_code: row.reason_code }));
   if (verdict.status === 'legacy') refuse('abandon-delta-legacy', { paths: rows.length });
-  if (verdict.status !== 'attributed') refuse('abandon-delta-unexplained', { owner: rows.filter(row => row.status !== 'attributed') });
+  if (verdict.status !== 'attributed') await attestOwnerDelta(ctx, live, baseline.protected_owner, current, rows);
   for (const root of ctx.contract.code_roots) {
     if (roots.key(root.path) === roots.key(ctx.owner)) continue;
     const saved = baseline.protected_roots.find(row => row.root_id === root.id);
     if (digest(exec.protectedSnapshot(root.path)) !== digest(saved.snapshot)) refuse('abandon-delta-unexplained', { root_id: root.id, surface: 'protected' });
   }
-  ctx.ownerDelta = { paths: rows.length, attributed: rows.length };
+  ctx.ownerDelta = { paths: rows.length, attributed: rows.length, ...(ctx.ownerAttestation ? { host_attested: ctx.ownerAttestation } : {}) };
+}
+// Issue 614: after the coordinator died, the owner keeps legitimate bookkeeping
+// (pause STATE, run/lease heartbeats, events, locks) that no managed-surface
+// journal of the dead attempt can attribute. Only a live host callback may
+// attest, path by path with exact before/current digests, that each such change
+// belongs to the owner host and not to the worker. Without the callback, or on
+// any mismatch, the delta stays unexplained exactly as before.
+async function attestOwnerDelta(ctx, live, before, current, rows) {
+  const unexplained = () => refuse('abandon-delta-unexplained', { owner: rows.filter(row => row.status !== 'attributed') });
+  if (typeof live.attestOwnerDelta !== 'function') unexplained();
+  const paths = [...new Set([...Object.keys(before), ...Object.keys(current)])].sort()
+    .filter(key => before[key] !== current[key])
+    .map(key => ({ path: key, before: before[key] ?? null, current: current[key] ?? null }));
+  if (!paths.length || paths.length > 1024 || paths.some(row => !row.path.startsWith('.gsd/'))) unexplained();
+  const challenge = deepFreeze({ schema: ABANDON_VERSION, operation: 'attest-owner-delta', nonce: crypto.randomUUID(),
+    binding_sha256: ctx.bindingSha, receipt_sha256: ctx.binding.receipt_sha256, owner_sha256: digest(roots.key(ctx.owner)),
+    descendants_sha256: ctx.descendantsSha, paths });
+  let answer = null;
+  try { answer = await live.attestOwnerDelta(clone(challenge)); } catch { answer = null; }
+  if (!answer || answer.binding_sha256 !== digest(challenge) || answer.status !== 'owner-host'
+      || typeof answer.evidence_reference !== 'string' || !answer.evidence_reference.trim() || answer.evidence_reference.length > 512
+      || /[\r\n]/.test(answer.evidence_reference)) unexplained();
+  ctx.ownerAttestation = { paths: paths.length, challenge_sha256: digest(challenge), evidence_reference: answer.evidence_reference };
 }
 
 // ── Revalidation between the proof and every mutation ───────────────────────
@@ -612,7 +639,7 @@ async function observeLive(ctx) {
   proveQuestions(ctx);
   proveAuthority(ctx);
   proveBaseline(ctx);
-  proveDelta(ctx);
+  await proveDelta(ctx);
   snapshotInputs(ctx);
   ctx.proofs = { receipt_sha256: ctx.binding.receipt_sha256, descendants_sha256: ctx.descendantsSha,
     descendants_method: ctx.descendants.method, writer_identity_sha256: sha(String(ctx.writerIdentity)),

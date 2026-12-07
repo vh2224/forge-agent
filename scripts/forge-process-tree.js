@@ -1099,6 +1099,53 @@ function readRecordFor(recordFile, binding) {
   if (!validBinding(binding) || digest(canonicalBinding(binding)) !== header.binding_sha256) fail('process-tree-binding-mismatch');
   return { read, rows, header };
 }
+// Opt-in proof (input.restart, used only by the proved abandonment) after the
+// coordinator that spawned the supervisor has died (issue 614).
+// Nothing read from disk proves anything alone: the journal lines are accepted
+// only when each one hashes to the line_sha256 the dead coordinator appended to
+// the record when it received that exact line on the supervisor's private pipe,
+// and they are re-validated as the same authenticated chain. The answer then
+// comes only from a current native kernel observation of that named Job Object
+// (KILL_ON_JOB_CLOSE, no breakaway) and of both registered identities: an absent
+// job with supervisor and root gone means the kernel terminated the family.
+function restartProof(recordFile, parsed, input = {}) {
+  const unknown = code => ({ result: { status: 'unknown', reason_code: code }, origin: null });
+  const header = parsed.header;
+  if (process.platform !== 'win32' || typeof header.nonce !== 'string' || !/^[a-f0-9]{32}$/.test(header.nonce)
+      || header.job_name !== `Local\\ForgeProcessTree-${header.nonce}` || typeof header.packet_sha256 !== 'string') return unknown('process-tree-custody-unproved');
+  const suffix = '.process-tree.jsonl';
+  if (!recordFile.endsWith(suffix)) return unknown('process-tree-record-invalid');
+  const journalFile = `${recordFile.slice(0, -suffix.length)}.process-tree.custody.jsonl`;
+  const hashes = parsed.rows.filter(row => row.kind === 'custody').map(row => row.line_sha256);
+  let read;
+  try { read = readBounded(journalFile, LIMITS.journal_bytes); } catch { return unknown('process-tree-record-invalid'); }
+  if (!read) return unknown('process-tree-custody-unproved');
+  const origin = { mode: 'custody', nonce: header.nonce, packetSha: header.packet_sha256, bindingSha: header.binding_sha256,
+    jobName: header.job_name, child: null, ctrl: [], ctrlBytes: Buffer.alloc(0) };
+  let at = 0;
+  for (const expected of hashes) {
+    const end = read.bytes.indexOf(10, at);
+    if (end < 0) return unknown('process-tree-record-invalid');
+    const bytes = read.bytes.subarray(at, end + 1); at = end + 1;
+    if (sha(bytes) !== expected) return unknown('process-tree-record-invalid');
+    let row = null;
+    try { row = JSON.parse(bytes.toString('utf8')); } catch { return unknown('process-tree-record-invalid'); }
+    const index = origin.ctrl.length;
+    if (index === 0 && row?.event === 'supervisor-started') origin.child = { pid: row.supervisor_pid };
+    if (!row || row.seq !== index || row.prev !== (index ? sha(origin.ctrl[index - 1].bytes) : ZERO) || !origin.child || !validCtrl(origin, row, index)) return unknown('process-tree-record-invalid');
+    origin.ctrl.push({ row: deepFreeze(row), bytes: Buffer.from(bytes) });
+    origin.ctrlBytes = Buffer.concat([origin.ctrlBytes, bytes]);
+  }
+  const started = ctrlEvent(origin, 'supervisor-started'), established = ctrlEvent(origin, 'custody-established');
+  const facts = { started: !!started, established: !!established, failed: !!ctrlEvent(origin, 'custody-failed'), unproved: !!ctrlEvent(origin, 'family-unproved'),
+    session: started?.session, appcontainer: started?.appcontainer, supervisor_pid: started?.supervisor_pid, root_pid: established?.root_pid,
+    job_flags: established?.job_flags, supervisorRunning: false };
+  if (!facts.started || !facts.established || facts.failed) return { result: evaluateCustody(facts, null), origin };
+  const observed = runObserver(nativeAssembly(), origin.jobName, [[started.supervisor_pid, started.supervisor_created], [established.root_pid, established.root_created]], input.timeoutMs);
+  const result = evaluateCustody(facts, observed);
+  if (observed) result.observation_ms = observed.duration_ms;
+  return { result, origin };
+}
 function proveDescendantsStopped(input = {}) {
   const { recordFile, binding } = input;
   const finish = (result, origin, read) => {
@@ -1107,7 +1154,7 @@ function proveDescendantsStopped(input = {}) {
       observation_ms: Number.isSafeInteger(result.observation_ms) ? result.observation_ms : null };
     const value = deepFreeze({ status: result.status, reason_code: result.reason_code, method: origin?.mode === 'custody' ? CUSTODY_METHOD : CENSUS_METHOD, evidence });
     const handle = Object.freeze({ kind: 'process-tree-proof' });
-    proofs.set(handle, { recordFile, binding: validBinding(binding) ? canonicalBinding(binding) : null, value });
+    proofs.set(handle, { recordFile, binding: validBinding(binding) ? canonicalBinding(binding) : null, value, restart: input.restart === true });
     return Object.freeze({ ...value, handle });
   };
   let parsed, origin = null;
@@ -1116,8 +1163,13 @@ function proveDescendantsStopped(input = {}) {
     parsed = readRecordFor(recordFile, binding);
     origin = origins.get(recordKey(recordFile)) || null;
   } catch (error) { return finish({ status: 'unknown', reason_code: error instanceof ProcessTreeError ? error.code : 'process-tree-record-invalid' }, null, null); }
-  // No live origin in THIS process (restart, forged or foreign record): unknown.
+  // No live origin in THIS process: a custody record may still be proved after
+  // the coordinator's death (restartProof); forged or foreign records stay unknown.
   if (!origin || origin.bindingSha !== parsed.header.binding_sha256 || origin.nonce !== parsed.header.nonce) {
+    if (!origin && parsed.header.mode === 'custody' && input.restart === true) {
+      const restart = restartProof(recordFile, parsed, input);
+      return finish(restart.result, restart.origin, parsed.read);
+    }
     return finish({ status: 'unknown', reason_code: parsed.header.mode === 'custody' ? 'process-tree-custody-unproved' : 'process-tree-custody-unavailable' }, null, parsed.read);
   }
   if (origin.recordBroken || !parsed.read.bytes.equals(origin.record.bytes)) return finish({ status: 'unknown', reason_code: 'process-tree-record-invalid' }, origin, parsed.read);
@@ -1143,7 +1195,7 @@ function proveDescendantsStopped(input = {}) {
 function assertDescendants(handle) {
   const held = handle && typeof handle === 'object' ? proofs.get(handle) : undefined;
   if (!held || !held.binding) fail('process-tree-record-invalid');
-  const next = proveDescendantsStopped({ recordFile: held.recordFile, binding: held.binding });
+  const next = proveDescendantsStopped({ recordFile: held.recordFile, binding: held.binding, restart: held.restart });
   const was = held.value;
   if (next.reason_code === 'process-tree-record-invalid' || next.reason_code === 'process-tree-binding-mismatch') fail(next.reason_code);
   if (next.evidence.record_sha256 !== was.evidence.record_sha256) fail('process-tree-record-invalid');
