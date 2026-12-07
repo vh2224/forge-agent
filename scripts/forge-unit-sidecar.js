@@ -740,6 +740,44 @@ function inspectArtifacts(value, allowed, required, maxPayloadBytes = Infinity, 
 function validateArtifacts(value, allowed, required, maxPayloadBytes, rules, options) {
   return inspectArtifacts(value, allowed, required, maxPayloadBytes, rules, options).ok;
 }
+
+// Completion binds every declared source to its captured hash. For large
+// exact-path SVN tasks, publish that same subset while leaving the original
+// capture available to the owner's full-workspace publication guard.
+function compactNativeSvnSources(request, planText, envelopes) {
+  const contract = request.execution_contract;
+  const [root] = contract.code_roots;
+  if (request.route?.worker_mode !== 'native' || contract.code_roots.length !== 1
+      || root.vcs !== 'svn') return envelopes;
+  const roots = require('./forge-code-roots');
+  const checked = roots.validatePlan(planText, contract);
+  const links = checked.must_haves.key_links.flatMap(link => [link.from, link.to])
+    .map(value => roots.resolvePath(contract, value, { legacy: checked.schema_version === 1 }));
+  const paths = new Set([...checked.writes, ...checked.outputs, ...checked.artifacts, ...links].map(row => row.path));
+  if (!paths.size || paths.size > 256 || [...paths].some(require('./forge-delivery-source-scope').isGlob)) return envelopes;
+
+  // Apply the same scope to both captures so replay can compare their workspaces.
+  const projected = [];
+  for (const envelope of envelopes) {
+    if (envelope.root_id !== root.id || envelope.source_inventory !== undefined
+        || envelope.workspace_projection !== undefined || !Array.isArray(envelope.workspace)
+        || envelope.workspace.length > 65536) return envelopes;
+    const seen = new Set(), workspace = [];
+    for (const row of envelope.workspace) {
+      if (typeof row?.path !== 'string' || row.path.length > 1024 || /[\\\x00-\x1f:]/.test(row.path)
+          || row.path.split('/').some(part => !part || part === '.' || part === '..') || seen.has(row.path)) return envelopes;
+      seen.add(row.path);
+      if (paths.has(row.path)) workspace.push(row);
+    }
+    if (workspace.length !== paths.size
+        || workspace.some(row => typeof row.hash !== 'string' || !/^[a-f0-9]{64}$/.test(row.hash))) return envelopes;
+    projected.push({ ...envelope, workspace,
+      workspace_projection: { kind: 'declared-paths-v1', full_count: envelope.workspace.length,
+        full_sha256: roots.digest(envelope.workspace) } });
+  }
+  return projected;
+}
+
 // options.memberView (issue 343 U3b): a cohort member's delivery consumes its minted runtime view.
 function executeDeliveryArtifacts(request, loc, result, root, cwd, captured, options = {}) {
   if (result.status !== 'done') return [];
@@ -764,12 +802,17 @@ function executeDeliveryArtifacts(request, loc, result, root, cwd, captured, opt
     if (!captured.passed) fail('execution-verification-failed');
     input.schema_version = 2;
     input.execution_contract = request.execution_contract;
-    for (const envelope of [...captured.gate.roots, ...captured.artifacts]) {
+    const envelopes = [...captured.gate.roots, ...captured.artifacts];
+    const fullContent = envelopes.map(envelope => JSON.stringify(envelope, null, 2) + '\n');
+    const published = fullContent.some(content => Buffer.byteLength(content) > MAX_ARTIFACT_BYTES)
+      ? compactNativeSvnSources(request, planText, envelopes) : envelopes;
+    for (const [index, envelope] of published.entries()) {
       const source = loc.delivery.rootSources.find(row => row.kind === envelope.kind
         && row.root_id === envelope.root_id);
       if (!source) fail('execution-delivery-source-unknown');
       sources[source.path] = envelope;
-      sourceArtifacts.push({ path: source.path, content: `${JSON.stringify(envelope, null, 2)}\n` });
+      const content = published === envelopes ? fullContent[index] : JSON.stringify(envelope, null, 2) + '\n';
+      sourceArtifacts.push({ path: source.path, content });
     }
     // Bindings are caller declarations, never inferred from a passing command.
     input.bindings = (request.verification?.bindings || []).map(binding => {

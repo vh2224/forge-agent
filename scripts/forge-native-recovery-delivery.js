@@ -371,7 +371,8 @@ function advisoryArtifactBindings(item,criterion_id,match,qualified,artifactEnve
     if(check_index<0)fail('artifact-evidence-not-executed');
     const check=verification.result.checks[check_index];
     if(check.exitCode!==0||check.skipped)fail('artifact-evidence-negative');
-    if(artifactEnvelope.revision!==verification.revision||roots.digest(artifactEnvelope.workspace)!==roots.digest(verification.workspace))fail('artifact-evidence-stale');
+    if(artifactEnvelope.revision!==verification.revision||roots.digest(artifactEnvelope.workspace)!==roots.digest(verification.workspace)
+      ||roots.digest(artifactEnvelope.workspace_projection??null)!==roots.digest(verification.workspace_projection??null))fail('artifact-evidence-stale');
     const line=evidence.stdout_line;
     if(!nonEmpty(line))fail('artifact-evidence-line-empty');
     if(isGlobalEvidenceLine(line))fail('artifact-evidence-global-summary');
