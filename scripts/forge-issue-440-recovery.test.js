@@ -390,8 +390,37 @@ async function singleCandidateStarted() {
   await withFixture({ host: 'claude', chain: 1, mode: 'started' }, async f => {
     assert.equal(fs.existsSync(f.stateFile), false, 'host crash: no recovery state');
     const receipt = JSON.parse(text(f.files.receiptFile)); assert.equal(receipt.phase, 'started');
+    if (!CUSTODY) {
+      assert.equal((await recover(f)).reason_code, 'abandon-descendants-unproved');
+      return;
+    }
+    const appendEvent = abandon.appendRecoveryEvent;
+    abandon.appendRecoveryEvent = function cutBeforeReservation(input) {
+      if (input?.event === 'attempt-successor-admitted') throw new Error('fixture cut after the single-route admission');
+      return appendEvent.call(this, input);
+    };
+    try { await assert.rejects(recover(f), /fixture cut after the single-route admission/); }
+    finally { abandon.appendRecoveryEvent = appendEvent; }
+    const persisted = state(f);
+    assert.equal(persisted.reservations?.length || 0, 0);
+    assert.equal(abandon.readAbandonment({ request: f.request }).status, 'successor-admitted');
+    const withoutAbandonment = recovery.createRecovery({ unit: persisted.unit, roots_sha256: persisted.roots_sha256,
+      state: persisted });
+    const request = recovery.canonicalRequest(f.request);
+    const candidateSet = recovery.resolveCandidates({ cwd: f.owner, unitType: request.unitType,
+      scope: request.scope, phase: request.phase, milestoneId: request.milestoneId, unitId: request.taskId,
+      hostRuntime: request.route.host_runtime, planPath: request.planFile, roadmapPath: request.roadmapFile },
+    undefined, request);
+    const authority = recovery.createAuthority(reference => ({ reference, status: 'resolved', answer: 'authorize', resolved_at: Date.now() }));
+    const exception = authority.issue(REFERENCE, { unit: persisted.unit, roots_sha256: persisted.roots_sha256,
+      purpose: persisted.purpose, expires_at: Date.now() + 60000, routes: [recovery.routeKey(receipt.route)], gates_preserved: true });
+    const inspection = recovery.inspectReceipt(f.files.receiptFile, { request, processProbe: () => 'stopped' });
+    let probes = 0;
+    const legacy = await withoutAbandonment.next({ candidateSet, exception, inspection: { ...inspection, roots_reconciled: true },
+      validateInvocation: () => { probes++; return { ok: true }; } });
+    assert.equal(legacy.reason_code, 'recovery-candidates-exhausted', 'persisted interruption alone cannot authorize a retry');
+    assert.equal(probes, 0);
     const value = await recover(f);
-    if (!CUSTODY) { assert.equal(value.reason_code, 'abandon-descendants-unproved'); return; }
     // A host interruption is not a destination result: the single destination
     // receives exactly one successor under the same begin, claim and route.
     assert.equal(value.action, 'invoke', JSON.stringify(value)); assert.equal(value.result.status, 'done');
@@ -612,7 +641,7 @@ async function blockingRefusalNeverAbandons() {
 // T06-R1/R2/R5/R6: exact successor identity, missing lease stop, exact durable refusal
 // codes, and a cut between the admission and the reservation.
 async function successorBoundaries() {
-  await withFixture({ host: 'claude' }, async f => {
+  await withFixture({ host: 'claude', mode: 'started' }, async f => {
     if (!CUSTODY) { console.log('ENV successor boundaries: no native custody, named refusal elsewhere'); return; }
     const done = await abandon.abandonAttempt(abandonInput(f, { emitEvents: true }));
     assert.equal(done.status, 'abandoned', JSON.stringify(done));
@@ -670,6 +699,7 @@ async function successorBoundaries() {
     // Live resume: exactly one reservation and one successor, both the admitted identity.
     const resumed = await recover(f);
     assert.equal(resumed.action, 'invoke', JSON.stringify(resumed)); assert.equal(f.calls, 2);
+    assert.equal(resumed.route.model, CHAINS.claude[1], 'resume the already admitted untried destination');
     assert.equal(state(f).reservations.length, 1);
     assert.equal(state(f).reservations[0].abandonment.successor_dispatch_id, admittedId);
     assert.equal(resumed.abandonment.successor_admission.dispatch_id, admittedId);
