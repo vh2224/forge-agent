@@ -392,22 +392,28 @@ async function singleCandidateStarted() {
     const receipt = JSON.parse(text(f.files.receiptFile)); assert.equal(receipt.phase, 'started');
     const value = await recover(f);
     if (!CUSTODY) { assert.equal(value.reason_code, 'abandon-descendants-unproved'); return; }
-    assert.equal(value.reason_code, 'recovery-candidates-exhausted', JSON.stringify(value));
+    // A host interruption is not a destination result: the single destination
+    // receives exactly one successor under the same begin, claim and route.
+    assert.equal(value.action, 'invoke', JSON.stringify(value)); assert.equal(value.result.status, 'done');
     assert.equal(value.abandonment.status, 'abandoned'); assert.equal(value.abandonment.classification_code, 'replay-refusal-interrupted-no-output');
-    assert.equal(text(path.join(f.a, 'same.txt')), 'before\n', 'claimed reset proved'); assert.equal(text(path.join(f.a, 'operator.txt')), 'operator\r\n');
+    assert.equal(value.route.model, CHAINS.claude[0], 'same destination as the interrupted attempt');
+    assert.equal(recovery.routeKey(value.route), recovery.routeKey(receipt.route));
+    assert.equal(text(path.join(f.a, 'operator.txt')), 'operator\r\n');
+    assert.equal(f.calls, 2, 'one interrupted call and one successor call');
     const current = state(f);
-    assert.equal(current.attempts.length, 1);
-    const attempt = current.attempts[0];
-    assert.equal(attempt.failure_class, 'interrupted'); assert.equal(attempt.reason_code, 'sidecar-attempt-interrupted');
-    assert.equal(attempt.provider_called, 'unknown'); assert.equal(attempt.model_observed, 'unknown');
-    assert.deepEqual(attempt.route, receipt.route, 'recorded with the receipt route');
-    assert.equal(current.abandonments.length, 1); assert.equal(current.reservations, undefined); assert.equal(f.calls, 1);
-    // Idempotent: the same stop, the abandonment is history (no new line, entry or reservation).
+    assert.equal(current.attempts[0].failure_class, 'interrupted'); assert.equal(current.attempts[0].reason_code, 'sidecar-attempt-interrupted');
+    assert.equal(current.attempts[0].provider_called, 'unknown'); assert.equal(current.attempts[0].model_observed, 'unknown');
+    assert.deepEqual(current.attempts[0].route, receipt.route, 'recorded with the receipt route');
+    assert.equal(current.abandonments.length, 1); assert.equal(current.reservations.length, 1);
+    assert.equal(current.reservations[0].route_key, recovery.routeKey(receipt.route));
+    assert.equal(successors(f).length, 1);
+    // Idempotent after the reservation: no second successor on the same destination.
     const record = fs.readFileSync(f.recordFile);
     const rerun = await recover(f);
-    assert.equal(rerun.reason_code, 'recovery-candidates-exhausted');
+    assert(['recovery-reservation-pending', 'recovery-reservation-consumed'].includes(rerun.reason_code), JSON.stringify(rerun));
+    assert.equal(f.calls, 2); assert.equal(successors(f).length, 1);
     assert(fs.readFileSync(f.recordFile).equals(record)); assert.equal(state(f).abandonments.length, 1);
-    assert.equal(state(f).replay_refusals.length, 1); assert.equal(state(f).attempts.length, 1);
+    assert.equal(state(f).replay_refusals.length, 1);
   });
 }
 
@@ -747,7 +753,7 @@ const cases = [
   { name: 'T1 legacy without handle keeps reconcile and state shape', fn: legacyWithoutHandle },
   { name: 'A1 replay first: ready, signed candidate, returned custody', fn: replayFirst },
   { name: 'A5 positive host claude and host codex with idempotent rerun', fn: positiveBothHosts },
-  { name: 'A5 single candidate after host crash stops exhausted', fn: singleCandidateStarted },
+  { name: 'A5 single candidate after host crash gets one same-destination successor', fn: singleCandidateStarted },
   { name: 'A2 negatives refuse by code, then live successor', fn: negativesThenPositive },
   { name: 'A5 time refusal at transport entry is blocking', fn: timeAdmission },
   { name: 'A5 controller admission is read-only and same-generation', fn: controllerAdmission },

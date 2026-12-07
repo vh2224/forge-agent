@@ -548,7 +548,7 @@ function createRecovery(options) {
             || scope?.chain_sha256 && scope.chain_sha256 !== provenance.chain_sha256) fail('recovery-candidate-list-changed');
         routes = observed.routes.filter(candidate => (effective?.chain || original).some(member => member.id === (candidate.model_resolved || candidate.model)
           && member.engine === candidate.engine)
-          && ![...state.attempts, ...(state.reservations || [])].some(a => a.route_key === routeKey(candidate)
+          && ![...state.attempts.filter(a => !hostInterruptedAttempt(a)), ...(state.reservations || [])].some(a => a.route_key === routeKey(candidate)
             || transition && (a.destination_key || a.route && transitions.destinationKey(a.route)) === transitions.destinationKey(candidate)));
         // Stable partition: the first compatible native candidate wins; adapter
         // refusal falls through to the next candidate without provider contact.
@@ -949,6 +949,15 @@ function closedCode(value) { return typeof value === 'string' && /^[a-z0-9][a-z0
 function triState(value) { return value === true || value === false ? value : 'unknown'; }
 // DS6/G2: other units, routes, legacy receipts and the other recovery modes are
 // refused by name and keep the current path.
+// A started receipt left by a host interruption (recorded only by the proved
+// abandonment flow, never by a provider outcome) is not a destination result:
+// it does not exclude its destination. Reservations still do, so the same
+// destination receives at most one successor; a successor that is interrupted
+// again carries its reservation and stays excluded.
+function hostInterruptedAttempt(attempt) {
+  return attempt?.failure_class === 'interrupted' && attempt.reason_code === 'sidecar-attempt-interrupted'
+    && attempt.layer === 'attempt-receipt' && !attempt.reservation;
+}
 function abandonmentScope(options, request, receipt) {
   if (ABANDONMENT_EXCLUSIVE.some(key => options[key])) return 'abandon-unit-unsupported';
   if (request.scope !== 'milestone' || request.unitType !== 'execute-task' || request.phase !== 'execute' || request.reviewFix
@@ -1352,7 +1361,9 @@ async function recoverAttempt(options) {
   if (decision.action === 'stop' && SESSION_TERMINAL_STOPS.includes(decision.reason_code)) {
     return tag({ ...decision, session_cleanup: cleanupSessions(session.inspect().attempts, options.sessionRemover || removeSession) });
   }
-  // DS5: e.g. a single-candidate chain stops at recovery-candidates-exhausted; the abandonment stays recorded.
+  // DS5: e.g. a single-candidate chain whose destination already failed stops at
+  // recovery-candidates-exhausted; the abandonment stays recorded. A host-interrupted
+  // started receipt does not exhaust its destination (hostInterruptedAttempt).
   if (decision.action !== 'invoke') return tag(abandonmentFlow?.abandoned() ? { ...decision, abandonment: abandonmentFlow.summary() } : decision);
   // session persistence changes the recovery file itself; validate the original
   // bytes immediately before reservation, then bind the newly saved state too.
