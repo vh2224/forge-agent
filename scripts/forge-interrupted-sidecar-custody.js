@@ -89,6 +89,11 @@ try{
 }finally{[Array]::Clear($raw,0,$raw.Length)}
 `;
 
+function fixtureDiagnostic(root, facts) {
+  if (!root) return;
+  try { fs.appendFileSync(path.join(root, 'custody-fixture-diagnostic.jsonl'), JSON.stringify(facts) + '\n'); } catch {}
+}
+
 function store(op, id, fixtureRoot, enrollment, expectedDirectory) {
   if (process.platform !== 'win32' || !KEY.test(id)) return null;
   try {
@@ -96,10 +101,22 @@ function store(op, id, fixtureRoot, enrollment, expectedDirectory) {
     const result = cp.spawnSync(exe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(STORE, 'utf16le').toString('base64')], {
       cwd: path.dirname(exe), env, input: JSON.stringify({ op, id, fixtureRoot, expectedDirectory,
         enrollment: enrollment && JSON.stringify(enrollment) }),
-      encoding: 'utf8', windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], timeout: 7000, maxBuffer: 16384,
+      encoding: 'utf8', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], timeout: 7000, maxBuffer: 16384,
     });
+    const stderr = result.stderr || '';
+    const tags = [...stderr.matchAll(/(?:^|[>\r\n])(reparse|owner|inheritance|empty-acl|acl|request|vault-location|missing|size|changed)(?=[<\r\n]|_x|$)/g)];
+    fixtureDiagnostic(fixtureRoot, { stage: 'store', op, status: result.status,
+      code: ['ETIMEDOUT', 'ENOBUFS', 'ENOENT', 'EACCES', 'EPERM'].includes(result.error?.code) ? result.error.code : null,
+      tags: [...new Set(tags.map(match => match[1]))],
+      cryptographic: /CryptographicException|ProtectedData|Key not valid/i.test(stderr),
+      permission: /UnauthorizedAccessException|Access is denied/i.test(stderr) });
     return result.error || result.status !== 0 ? null : JSON.parse(result.stdout);
-  } catch { return null; }
+  } catch (error) {
+    const code = /^native-boot-(system-runtime-unmeasured|source-runtime-overridden|system-runtime-link)$/.test(error.code)
+      ? error.code : 'unknown';
+    fixtureDiagnostic(fixtureRoot, { stage: 'store-exception', op, code });
+    return null;
+  }
 }
 
 function authenticate(key, challenge, payload, signature) {
@@ -229,11 +246,13 @@ function nativeRetainer() {
     delete process.env.FORGE_RETAINED_CUSTODY_FIXTURE;
     delete process.env.FORGE_RETAINED_CUSTODY_VAULT;
     const removeEnrollment = () => {
+    fixtureDiagnostic(fixtureRoot, { stage: 'retainer-cleanup', id_valid: KEY.test(id), nonce_valid: /^[a-f0-9]{32}$/.test(nonce) });
       if (!KEY.test(id) || !/^[a-f0-9]{32}$/.test(nonce)) return;
       const registered = store('read', id, fixtureRoot, undefined, expectedDirectory);
       if (registered?.scope_sha256 === id && registered.nonce === nonce) store('remove', id, fixtureRoot, registered, expectedDirectory);
     };
     try {
+    fixtureDiagnostic(fixtureRoot, { stage: 'retainer-start' });
       const stdio = inheritedStdio(7);
       const native = cp.spawn(POWERSHELL, SUPERVISOR_ARGS, { cwd: path.dirname(POWERSHELL), windowsHide: true,
         shell: false, env: process.env, stdio });

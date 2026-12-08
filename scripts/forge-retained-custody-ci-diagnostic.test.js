@@ -71,4 +71,8 @@ console.log(JSON.stringify({ stage: 'current-user-vault', node: process.version,
   read: !!readback, retired: !!retired, observations, metadata }));
 if (!created || !readback || !retired || !metadata?.file?.own || !metadata?.file?.protected
     || !metadata?.file?.only_current_user_allow) process.exitCode = 1;
-else { fs.rmdirSync(directory); fs.rmdirSync(lab); }
+else {
+  fs.unlinkSync(path.join(lab, 'custody-fixture-diagnostic.jsonl'));
+  fs.rmdirSync(directory);
+  fs.rmdirSync(lab);
+}

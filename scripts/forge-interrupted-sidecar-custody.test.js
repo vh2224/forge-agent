@@ -246,7 +246,14 @@ async function checkTransportStdio(lab, preparation) {
 async function stopSyntheticKeeper(lab, preparation, peer) {
   if (tree.identities([peer], preparation)?.[0].state === 'alive') process.kill(peer.pid);
   await until(() => tree.identities([peer], preparation)?.[0].state !== 'alive', 'fixture keeper gone');
-  await until(() => fs.readdirSync(path.join(lab, 'ForgeInterruptedSidecar-v1')).length === 0, 'fixture enrollment cleanup');
+  try { await until(() => fs.readdirSync(path.join(lab, 'ForgeInterruptedSidecar-v1')).length === 0, 'fixture enrollment cleanup'); }
+  catch (error) {
+    const file = path.join(lab, 'custody-fixture-diagnostic.jsonl');
+    if (fs.existsSync(file) && fs.statSync(file).size <= 8192) {
+      console.error(fs.readFileSync(file, 'utf8'));
+    }
+    throw error;
+  }
 }
 
 function sendFixtureWire(preparation, enrolled, frame, peer) {
