@@ -407,11 +407,13 @@ function criterionBindings(result,capture,unitKey,{inventory,contract,documentar
       const rowPath=api('forge-code-roots').qualified(qualified);
       const matches=(envelope?.result.rows||[]).map((row,index)=>({row,index})).filter(x=>x.row.path===rowPath);
       if(matches.length!==1)fail('artifact-row-missing-or-ambiguous');
+      const reviewed=matches[0].row.substantive===false
+        ?artifactReview?.bindings(criterion_id,item,matches[0],qualified,envelope,capture):null;
+      if(reviewed){bindings.push(...reviewed);continue;}
       if(matches[0].row.substantive===true||!item.evidence?.length){
         bindings.push({criterion_id,root_id:item.root_id,coverage:'structural',source:{kind:'artifact',row_index:matches[0].index,property:'substantive'}});continue;
       }
-      const reviewed=artifactReview?.bindings(criterion_id,item,matches[0],qualified,envelope,capture);
-      bindings.push(...(reviewed||advisoryArtifactBindings(item,criterion_id,matches[0],qualified,envelope,capture)));continue;
+      bindings.push(...advisoryArtifactBindings(item,criterion_id,matches[0],qualified,envelope,capture));continue;
     }
     const policy=coveragePolicy?.criteria.find(row=>row.criterion_id===criterion_id);
     const reviewed=documentary?.criteria.filter(row=>row.criterion_id===criterion_id);
@@ -658,7 +660,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   const verificationExtra=verificationContinuation===undefined?null:verificationContinuations.get(verificationContinuation);
   if(verificationContinuation!==undefined&&(!verificationExtra||!savedManifest||documentary||coveragePolicy||supplementalCoverage
     ||verificationExtra.request_digest!==roots.digest(wireRequest)||verificationExtra.manifest_digest!==roots.digest(savedManifest)))fail('verification-continuation-capability-required');
-  if(artifactAdvisoryReview!==undefined&&(!savedManifest||documentary||coveragePolicy||supplementalCoverage))fail('artifact-advisory-capability-required');
+  if(artifactAdvisoryReview!==undefined&&(!savedManifest||documentary||coveragePolicy||supplementalCoverage||verificationExtra))fail('artifact-advisory-capability-required');
   const artifactReview=artifactAdvisoryReview===undefined?null:api('forge-native-artifact-advisory').read(artifactAdvisoryReview,{request:wireRequest,manifest:savedManifest});
   const loc=side.locations(r),inventory=api('forge-delivery').inventoryPlan(plan,r.planFile,loc.rules[loc.delivery.input].unit);
   // Same derivation as the sidecar helpers: validated IDs only, never worker paths.
@@ -951,6 +953,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
       phase('verifying');
       const capture=verify.captureRootDelivery(r.execution_contract,plan,{...r.verification,unit:loc.rules[loc.delivery.input].unit,
         evidenceRequests:evidenceRequests(result),
+        ...(artifactReview?{retainReviewedTestLines:artifactReview.retainReviewedTestLines}:{}),
         verificationSeal:verificationExtra?.evidence.verification_seal||seal,verificationIdentity,resourceEventSink:line=>resourceEvents.push(line),
         ...(typeof onCheck==='function'?{onCheck}:{})});
       // Retain actual command results before guards or criterion binding can
@@ -1152,6 +1155,7 @@ async function replay({request,recovery,runtime,nativeOptions}) {
     ?action():api('forge-task-execution').withAutoPlanGateAdapterSync(runtime.executionPlanGate,r,action);
   const session=successor(()=>prepare({request:r,nativeInvocation:invocation,assertBoundary:runtime.assertBoundary,assertAuthority,
     supplementalCoverage:runtime.supplementalCoverage,leaseRenewal:runtime.leaseRenewal,onPhase:runtime.onPhase,onCheck:runtime.onVerificationCheck,
+    artifactAdvisoryReview:runtime.artifactAdvisoryReview,
     linkedEntryOptions:runtime.linkedEntryOptions,savedManifest:manifest,persistDeliveryReceipt:receipt=>{
       inspect();
       const lock=api('forge-lock'),lockRoot=path.join(require('os').tmpdir(),'forge-recovery-'+roots.digest(path.resolve(recovery.stateFile)));

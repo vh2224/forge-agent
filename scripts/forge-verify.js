@@ -719,10 +719,16 @@ function runVerificationCommands(options) {
     // Preserve only requested, actually observed assertion witnesses when the
     // ordinary stdout view is truncated. The raw process/output bound is intact.
     const requested = options.evidenceRequests?.[options.checkRootId]?.[command];
-    if (requested?.length && Buffer.byteLength(result.stdout || '', 'utf8') > MAX_OUTPUT_BYTES) {
+    if ((requested?.length || typeof options.retainReviewedTestLines === 'function')
+        && Buffer.byteLength(result.stdout || '', 'utf8') > MAX_OUTPUT_BYTES) {
       const observed = new Set((result.stdout || '').split(/\r?\n/));
-      check.stdout_truncated = true;
-      check.observed_stdout_lines = requested.filter(line => observed.has(line));
+      const reviewed = options.retainReviewedTestLines?.(options.checkRootId, command, [...observed]) || [];
+      if (requested?.length || reviewed.length) {
+        check.stdout_truncated = true;
+        check.observed_stdout_lines = [...new Set([...(requested || []), ...reviewed])]
+          .filter(line => observed.has(line) && line && !/[\r\n\0]/.test(line) && Buffer.byteLength(line, 'utf8') <= 2048)
+          .slice(0, 64);
+      }
     }
     if (checkSkipped) check.skipped = checkSkipped;
     if (result.cleanup) check.cleanup = result.cleanup;

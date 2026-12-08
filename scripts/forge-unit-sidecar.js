@@ -4535,8 +4535,41 @@ function createReviewFixResetState(fix, context) {
 function reviewFixItemsTotal(request) {
   return request.reviewFix && Array.isArray(request.reviewFix.items) ? request.reviewFix.items.length : 0;
 }
+function managedOwnerEventChunks(batch, before) {
+  const surfaces = require('./forge-managed-surfaces');
+  const { limits } = surfaces.getDeclaration().surfaces.find(surface => surface.id === 'owner-events');
+  let remaining = limits.max_bytes - (before?.length || 0);
+  for (const line of batch) {
+    remaining -= Buffer.byteLength(line);
+    if (remaining < 0) throw new surfaces.ManagedSurfaceError('managed-surface-size-limit');
+  }
+  const bytes = Buffer.concat(batch.map(line => Buffer.from(line)));
+  const chunks = [];
+  let start = 0, cursor = 0, lines = 0;
+  while (cursor < bytes.length) {
+    const newline = bytes.indexOf(10, cursor);
+    if (newline < 0) throw new surfaces.ManagedSurfaceError('managed-surface-append-invalid');
+    const size = newline - cursor;
+    if (size > limits.max_line_bytes || size + 1 > limits.max_append_bytes) {
+      throw new surfaces.ManagedSurfaceError('managed-surface-append-limit');
+    }
+    if (lines === limits.max_append_lines || newline + 1 - start > limits.max_append_bytes) {
+      chunks.push(bytes.subarray(start, cursor));
+      start = cursor;
+      lines = 0;
+    }
+    cursor = newline + 1;
+    lines++;
+  }
+  chunks.push(bytes.subarray(start));
+  for (const chunk of chunks) {
+    const validation = surfaces.validateTransition('owner-events', null, chunk);
+    if (!validation.ok) throw new surfaces.ManagedSurfaceError(validation.diagnostic || validation.reason_code);
+  }
+  return chunks;
+}
 // Only closed buffers of authenticated caller events enter this transaction.
-// A crash can leave up to N unanchored events (previously one); replay refuses.
+// A crash during a group can leave that group unanchored; replay refuses.
 // Pre/post snapshots are not an OS sandbox: restored transient writes are unseen.
 function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
   const batch = lines.slice();
@@ -4553,13 +4586,26 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
       && require('./forge-managed-attribution').currentAttribution(root)?.active) fail('execution-protected-metadata');
   if (!protectedOwner && !managed) fail('execution-protected-metadata');
   const eventsFile = target(root, '.gsd/forge/events.jsonl');
+  const eventPath = '.gsd/forge/events.jsonl';
   const executionApi = require('./forge-task-execution');
-  const appendManaged = () => require('./forge-managed-attribution').writeManagedSurface({
-    surface: 'owner-events', path: '.gsd/forge/events.jsonl', writer: 'scripts/forge-unit-sidecar.js#appendProtectedOwnerEvents',
-    produce: before => Buffer.concat([before || Buffer.alloc(0), ...batch.map(line => Buffer.from(line))]) });
+  const appendManaged = (before, chunk) => {
+    const after = before ? Buffer.concat([before, chunk]) : chunk;
+    require('./forge-managed-attribution').writeManagedSurface({
+      surface: 'owner-events', path: eventPath, writer: 'scripts/forge-unit-sidecar.js#appendProtectedOwnerEvents',
+      produce: observed => {
+        if (before === null ? observed !== null : !observed?.equals(before)) fail('execution-owner-event-raced');
+        return after;
+      },
+    });
+    if (!fs.readFileSync(eventsFile).equals(after)) fail('execution-owner-event-raced');
+    return after;
+  };
   return require('./forge-artifact-reconciliation').withOwnerLock(root, () => {
     if (!protectedOwner) {
-      appendManaged();
+      const surfaces = require('./forge-managed-surfaces');
+      const binding = Object.fromEntries(surfaces.ATTEMPT_FIELDS.map(key => [key, managed.attempt[key]]));
+      let before = surfaces.readSurface(root, 'owner-events', binding);
+      for (const chunk of managedOwnerEventChunks(batch, before)) before = appendManaged(before, chunk);
       return;
     }
     const expected = { ...protectedOwner };
@@ -4571,10 +4617,36 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
     }
     executionApi.assertProtected(root, expected);
     let appended = fs.readFileSync(eventsFile);
-    if (hash(appended) !== expected['.gsd/forge/events.jsonl']) fail('execution-owner-event-raced');
+    if (hash(appended) !== expected[eventPath]) fail('execution-owner-event-raced');
+    const checkpoint = bytes => {
+      const eventSha256 = hash(bytes);
+      executionApi.assertProtected(root, { ...expected, [eventPath]: eventSha256 });
+      // Keep the last saved projection if receipt publication itself fails.
+      const advanced = { ...protectedOwner, [eventPath]: eventSha256 };
+      const next = { ...record };
+      if (record.execution) next.execution = { ...record.execution, protected_owner: advanced };
+      else {
+        const baseline = record.recovery_baseline;
+        next.recovery_baseline = { ...baseline, protected_owner: advanced, protected_roots: baseline.protected_roots.map(row =>
+          path.resolve(row.path) === path.resolve(root) ? { ...row, snapshot: advanced } : row) };
+      }
+      if (record.milestone_delivery) next.milestone_delivery = {
+        ...record.milestone_delivery, protected_owner: { ...record.milestone_delivery.protected_owner, [eventPath]: eventSha256 },
+      };
+      json(receiptFile, next);
+      // Preserve shared references to the existing receipt projections.
+      if (record.execution) record.execution.protected_owner = advanced;
+      else {
+        record.recovery_baseline.protected_owner = advanced;
+        for (const row of record.recovery_baseline.protected_roots) if (path.resolve(row.path) === path.resolve(root)) row.snapshot = advanced;
+      }
+      if (record.milestone_delivery) record.milestone_delivery.protected_owner = next.milestone_delivery.protected_owner;
+    };
     if (managed) {
-      appendManaged();
-      appended = fs.readFileSync(eventsFile);
+      for (const chunk of managedOwnerEventChunks(batch, appended)) {
+        appended = appendManaged(appended, chunk);
+        checkpoint(appended);
+      }
     } else {
       for (const line of batch) {
         if (!fs.readFileSync(eventsFile).equals(appended)) fail('execution-owner-event-raced');
@@ -4582,20 +4654,8 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
         appended = Buffer.concat([appended, Buffer.from(line)]);
         if (!fs.readFileSync(eventsFile).equals(appended)) fail('execution-owner-event-raced');
       }
+      checkpoint(appended);
     }
-    executionApi.assertProtected(root, { ...expected, '.gsd/forge/events.jsonl': hash(appended) });
-    // Advance only exact caller bytes, never adopt a fresh owner snapshot.
-    const advanced = { ...protectedOwner, '.gsd/forge/events.jsonl': hash(appended) };
-    if (record.execution) record.execution.protected_owner = advanced;
-    else {
-      record.recovery_baseline.protected_owner = advanced;
-      for (const row of record.recovery_baseline.protected_roots) if (path.resolve(row.path) === path.resolve(root)) row.snapshot = advanced;
-    }
-    if (record.milestone_delivery) record.milestone_delivery.protected_owner = {
-      ...record.milestone_delivery.protected_owner, '.gsd/forge/events.jsonl': hash(appended),
-    };
-    // Saved-native failures keep their original failed/started receipt until here.
-    json(receiptFile, record);
   });
 }
 
@@ -4689,6 +4749,10 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     ? require('./forge-task-execution').withAutoPlanGateAdapter(planGate, value, action) : action();
   const asOriginal = gateSync, asSuccessorSync = gateSync, asSuccessor = gateAsync;
   const canonical = require('./forge-attempt-recovery').canonicalRequest(request);
+  if (runtime.artifactAdvisoryReview !== undefined
+    && (canonical.scope !== 'milestone' || canonical.unitType !== 'execute-task' || canonical.phase !== 'execute')) {
+    fail('artifact-advisory-replay-only');
+  }
   if (canonical.scope === 'milestone' && canonical.unitType === 'execute-task') {
     require('./forge-owner-transport-window').assertNoPendingSidecarRetirement(canonical.contextRoot);
     assertMilestoneDispatchOpen(canonical);
@@ -4815,6 +4879,7 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     const replayed = await deliveryHelper.replay({ request: executionRequest, recovery, runtime, nativeOptions });
     if (replayed) return replayed;
   }
+  if (runtime.artifactAdvisoryReview !== undefined) fail('artifact-advisory-replay-only');
   return require('./forge-attempt-recovery').recoverAttempt({ ...recovery, request,
     nativeJournalFile: runtime.nativeLifecycle?.journal?.file,
     ...(recovery.nativeRepackage ? { nativeRepackage: { ...recovery.nativeRepackage,
