@@ -1,0 +1,20 @@
+name: Windows custody vault diagnostic
+
+on:
+  push:
+    branches: [diagnostic/614-windows-custody-vault]
+
+permissions:
+  contents: read
+
+jobs:
+  vault:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Observe protected storage in an isolated fixture
+        run: node scripts/run-tests.js --match forge-retained-custody-ci-diagnostic.test.js --verbose
