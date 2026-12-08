@@ -16,7 +16,8 @@ const STORE = String.raw`
 $ErrorActionPreference='Stop'
 [Console]::Error.WriteLine('forge-fixture-script-started')
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Security
+[Console]::Error.WriteLine('forge-fixture-encoding-set')
+[void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')
 [Console]::Error.WriteLine('forge-fixture-reading-input')
 $p=[Console]::In.ReadToEnd()|ConvertFrom-Json
 [Console]::Error.WriteLine('forge-fixture-input-read')
@@ -99,7 +100,7 @@ function fixtureDiagnostic(root, facts) {
 }
 
 function diagnosticStoreStages(stderr = '') {
-  return [...new Set(stderr.match(/forge-fixture-(script-started|reading-input|input-read|reading-protected-record)/g) || [])];
+  return [...new Set(stderr.match(/forge-fixture-(script-started|encoding-set|reading-input|input-read|reading-protected-record)/g) || [])];
 }
 
 function store(op, id, fixtureRoot, enrollment, expectedDirectory) {
@@ -284,11 +285,11 @@ function nativeRetainer() {
     delete process.env.FORGE_RETAINED_CUSTODY_NONCE;
     delete process.env.FORGE_RETAINED_CUSTODY_FIXTURE;
     delete process.env.FORGE_RETAINED_CUSTODY_VAULT;
-    const removeEnrollment = async () => {
+    const removeEnrollment = () => {
     fixtureDiagnostic(fixtureRoot, { stage: 'retainer-cleanup', id_valid: KEY.test(id), nonce_valid: /^[a-f0-9]{32}$/.test(nonce) });
       if (!KEY.test(id) || !/^[a-f0-9]{32}$/.test(nonce)) return;
-      const registered = await storeFromRetainer('read', id, fixtureRoot, undefined, expectedDirectory);
-      if (registered?.scope_sha256 === id && registered.nonce === nonce) await storeFromRetainer('remove', id, fixtureRoot, registered, expectedDirectory);
+      const registered = store('read', id, fixtureRoot, undefined, expectedDirectory);
+      if (registered?.scope_sha256 === id && registered.nonce === nonce) store('remove', id, fixtureRoot, registered, expectedDirectory);
     };
     try {
     fixtureDiagnostic(fixtureRoot, { stage: 'retainer-start' });
