@@ -916,13 +916,10 @@ function publishClaudeOwnerEnvironment(data) {
 
     // ── PreCompact: backup STATE.md before context compression ──────────────
     if (phase === 'pre-compact') {
-      const stateFile  = path.join(cwd, '.gsd', 'STATE.md');
-      const backupFile = path.join(cwd, '.gsd', 'STATE.pre-compact.md');
       try {
-        if (fs.existsSync(stateFile)) {
-          fs.copyFileSync(stateFile, backupFile);
-        }
-      } catch { /* not a forge project — skip */ }
+        const owner = resolveOwnerDir(cwd, sessionId);
+        if (owner) loadCoreModule('forge-owner-transport-window.js').backupCompactState(owner, sessionId);
+      } catch { /* Hook diagnostics must not abort context compaction. */ }
       return;
     }
 
@@ -930,11 +927,13 @@ function publishClaudeOwnerEnvironment(data) {
     // M004: scoped per-session — compact-signal-{sessionId}.json
     // Legacy fallback: also writes unscoped compact-signal.json (helps pre-M004 boot)
     if (phase === 'post-compact') {
+      const owner = resolveOwnerDir(cwd, sessionId);
+      if (!owner) return;
       let recoverySignal = false;
       let runId = null;
       let worker = null;
 
-      const r = resolveRunForSession(cwd, sessionId);
+      const r = resolveRunForSession(owner, sessionId);
       if (r && r.active === true) {
         recoverySignal = true;
         runId = r.id;
@@ -943,9 +942,9 @@ function publishClaudeOwnerEnvironment(data) {
 
       if (!recoverySignal) {
         try {
-          const autoFile = path.join(cwd, '.gsd', 'forge', 'auto-mode.json');
+          const autoFile = path.join(owner, '.gsd', 'forge', 'auto-mode.json');
           const autoMode = JSON.parse(fs.readFileSync(autoFile, 'utf8'));
-          if (autoMode && autoMode.active === true) {
+          if (autoMode && autoMode.active === true && (!autoMode.session_id || autoMode.session_id === sessionId)) {
             recoverySignal = true;
             worker = autoMode.worker || null;
           }
@@ -953,18 +952,11 @@ function publishClaudeOwnerEnvironment(data) {
       }
 
       if (recoverySignal) {
-        const payload = JSON.stringify({
-          recovered_at: Date.now(),
-          milestone: runId,
-          worker,
-          session_id: sessionId || null,
-        });
-        const dir = path.join(cwd, '.gsd', 'forge');
-        try { fs.mkdirSync(dir, { recursive: true }); } catch {}
-        if (sessionId) {
-          try { fs.writeFileSync(path.join(dir, `compact-signal-${sanitizeRunId(sessionId)}.json`), payload, 'utf8'); } catch {}
-        }
-        try { fs.writeFileSync(path.join(dir, 'compact-signal.json'), payload, 'utf8'); } catch {}
+        try {
+          loadCoreModule('forge-owner-transport-window.js').recordCompactSignal(owner, {
+            recovered_at: Date.now(), milestone: runId, worker, session_id: sessionId || null,
+          });
+        } catch { /* Hook diagnostics must not abort context compaction. */ }
       }
       return;
     }

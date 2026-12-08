@@ -321,18 +321,111 @@ function preflightPaths(cwd, key, unit, milestone) {
   }
 }
 
+const STARTED_SIDECAR_STAGING = Symbol('started-sidecar-publication-staging');
+function stagedControllerDirectory(directory, optional = false) {
+  let stat;
+  try { stat = fs.lstatSync(directory); }
+  catch (cause) { if (optional && cause.code === 'ENOENT') return null; throw cause; }
+  const roots = require('./forge-code-roots');
+  if (!stat.isDirectory() || stat.isSymbolicLink() || roots.key(fs.realpathSync.native(directory)) !== roots.key(directory)) {
+    throw new ControllerError('owner-interruption-staging-path-invalid', 'publication requires a physical directory');
+  }
+  return stat;
+}
+function stagedControllerTarget(owner, file) {
+  const relative = path.relative(owner, file), parts = relative.split(path.sep);
+  if (path.isAbsolute(relative) || parts[0] !== '.gsd' || parts.length < 3 || parts.includes('..')) {
+    throw new ControllerError('owner-interruption-staging-path-invalid', 'publication target is outside the owner');
+  }
+  // The known controller targets can lack their immediate directory. All
+  // higher directories already belong to this live owner and milestone.
+  let parent = owner, stat = stagedControllerDirectory(parent);
+  for (const part of parts.slice(0, -2)) {
+    parent = path.join(parent, part);
+    stat = stagedControllerDirectory(parent);
+  }
+  parent = path.dirname(file);
+  const present = stagedControllerDirectory(parent, true);
+  if (present) stat = present;
+  let existing;
+  if (present) {
+    try { existing = fs.lstatSync(file); }
+    catch (cause) { if (cause.code !== 'ENOENT') throw cause; }
+    if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.nlink !== 1)) {
+      throw new ControllerError('owner-interruption-staging-path-invalid', 'publication target is not a regular file');
+    }
+  }
+  return { dev: stat.dev, parentPresent: Boolean(present), destination: present ? file : parent,
+    identity: sha([stat.dev, stat.ino, existing
+      ? [existing.dev, existing.ino, existing.size, existing.mtimeMs, existing.ctimeMs] : null]) };
+}
+function prepareControllerStaging(staging, file) {
+  staging.assertAuthority();
+  if (!staging.targets.has(file)) throw new ControllerError('owner-interruption-staging-path-invalid', 'unknown publication target');
+  const target = stagedControllerTarget(staging.owner, file);
+  const volumeMismatch = () => new ControllerError('owner-interruption-staging-volume-mismatch', 'publication staging and target require the same volume');
+  if (stagedControllerDirectory(staging.control).dev !== target.dev) throw volumeMismatch();
+  let directory = staging.control;
+  for (const name of ['retained-controller-staging', staging.operation]) {
+    directory = path.join(directory, name);
+    if (!stagedControllerDirectory(directory, true)) fs.mkdirSync(directory, { mode: 0o700 });
+    if (stagedControllerDirectory(directory).dev !== target.dev) throw volumeMismatch();
+  }
+  const name = `.atomic-${crypto.randomUUID()}`;
+  const container = target.parentPresent ? null : path.join(directory, name + '.dir');
+  if (container) fs.mkdirSync(container, { mode: 0o700 });
+  const temporary = container ? path.join(container, path.basename(file)) : path.join(directory, name + '.tmp');
+  return {
+    temporary, container, source: container || temporary, destination: target.destination,
+    assertReady(content) {
+      staging.assertAuthority();
+      const current = stagedControllerTarget(staging.owner, file);
+      if (current.destination !== target.destination || current.identity !== target.identity) {
+        throw new ControllerError('owner-interruption-staging-path-invalid', 'publication target changed during staging');
+      }
+      const staged = readStartedSidecarStagingFile(temporary, content);
+      if (staged.dev !== current.dev) throw volumeMismatch();
+      if (container) {
+        stagedControllerDirectory(container);
+        const files = fs.readdirSync(container);
+        if (files.length !== 1 || files[0] !== path.basename(file)) {
+          throw new ControllerError('owner-interruption-staging-path-invalid', 'publication staging has unexpected files');
+        }
+      }
+    },
+  };
+}
+function readStartedSidecarStagingFile(file, content) {
+  const visible = fs.lstatSync(file);
+  if (!visible.isFile() || visible.isSymbolicLink() || visible.nlink !== 1) {
+    throw new ControllerError('owner-interruption-staging-path-invalid', 'publication staging is not a regular file');
+  }
+  const bytes = Buffer.from(content);
+  const read = require('./forge-autonomy-sources').readBoundedStableFile(file, bytes.length);
+  if (read.error || read.stat.nlink !== 1 || read.stat.dev !== visible.dev || read.stat.ino !== visible.ino
+      || !read.buffer.equals(bytes)) {
+    throw new ControllerError('owner-interruption-staging-path-invalid', 'publication staging bytes changed');
+  }
+  return read.stat;
+}
 function writeAtomic(file, value, raw, options) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = path.join(path.dirname(file), `.atomic-${crypto.randomUUID()}.tmp`);
+  const staging = options?.[STARTED_SIDECAR_STAGING];
+  if (!staging) fs.mkdirSync(path.dirname(file), { recursive: true });
   const stored = { ...value, ...(options?.legacyRecordChecksum ? { storage_legacy_checksum: options.legacyRecordChecksum } : {}) };
   const content = raw ? String(value) : `${JSON.stringify({ ...stored, storage_checksum: sha(stored) }, null, 2)}\n`;
-  let created = false; let failure;
+  const prepared = staging ? prepareControllerStaging(staging, file) : null;
+  const temporary = prepared?.temporary || path.join(path.dirname(file), `.atomic-${crypto.randomUUID()}.tmp`);
+  let created = false, published = false; let failure;
   try {
     fail(options, 'before-write');
     const descriptor = fs.openSync(temporary, 'wx'); created = true;
-    try { fs.writeFileSync(descriptor, content, 'utf8'); } finally { fs.closeSync(descriptor); }
+    try {
+      fs.writeFileSync(descriptor, content, 'utf8');
+      if (staging) fs.fsyncSync(descriptor);
+    } finally { fs.closeSync(descriptor); }
     fail(options, 'after-write-before-rename');
-    fs.renameSync(temporary, file); created = false;
+    prepared?.assertReady(content);
+    fs.renameSync(prepared?.source || temporary, prepared?.destination || file); created = false; published = true;
     fail(options, 'after-rename');
   } catch (error) { failure = error; throw error; }
   finally {
@@ -342,6 +435,14 @@ function writeAtomic(file, value, raw, options) {
         const diagnostic = { code: error.code, path: temporary };
         if (failure) failure.cleanup = diagnostic;
         else throw new ControllerError('temporary-cleanup-failed', 'cleanup do temporário próprio falhou', diagnostic);
+      }
+    }
+    if (prepared?.container && !published) {
+      try { fs.rmdirSync(prepared.container); }
+      catch (error) {
+        if (error.code !== 'ENOENT' && !failure) {
+          throw new ControllerError('temporary-cleanup-failed', 'cannot remove private publication staging directory', { code: error.code });
+        }
       }
     }
   }
@@ -380,14 +481,16 @@ function readRecordJson(file) {
   }
 }
 const ownerActivityLocks = new Map();
-function withMutex(...args) {
+function withMutex(cwd, name, fn, publicationMutex) {
   // One existing acquisition budget covers fence first, then controller mutex.
   // 80 attempts and 79*300ms is the previous controller's backoff upper bound.
   const budget = { remaining_attempts: 80, deadline_ms: Date.now() + 79 * 300 };
-  return require('./forge-owner-transport-window').withMutation(args[0], (_guard, sharedBudget) => withMutexInsideOwnerWindow(...args, sharedBudget), budget);
+  return require('./forge-owner-transport-window').withMutation(cwd,
+    (_guard, sharedBudget) => withMutexInsideOwnerWindow(cwd, name, fn, sharedBudget, publicationMutex), budget);
 }
-function withMutexInsideOwnerWindow(cwd, name, fn, acquisitionBudget) {
-  const handle = forgeLock.acquireProcessSync(cwd, name, { retries: 80, ttlMs: 10_000, ...(acquisitionBudget ? { acquisitionBudget } : {}) });
+function withMutexInsideOwnerWindow(cwd, name, fn, acquisitionBudget, publicationMutex) {
+  const handle = publicationMutex ? forgeLock.acquirePublicationMutexSync(cwd, name, publicationMutex, { ttlMs: 10_000 })
+    : forgeLock.acquireProcessSync(cwd, name, { retries: 80, ttlMs: 10_000, ...(acquisitionBudget ? { acquisitionBudget } : {}) });
   const ownerBoundary = name === 'unit-controller-transactions', key = path.resolve(cwd);
   if (ownerBoundary) ownerActivityLocks.set(key, handle);
   try { return fn(handle); }
@@ -424,7 +527,9 @@ function noOwnerLeases(cwd, repairScope) {
 function withOwnerBoundary(cwd, callback, options) {
   resolvePrefs(cwd, options);
   if (typeof callback !== 'function') throw new ControllerError('invalid-request', 'owner boundary callback required');
-  return withMutex(cwd, 'unit-controller-transactions', () => callback({ noLeases: scope => noOwnerLeases(cwd,scope) }));
+  const typed = options?.startedSidecarObservation && require('./forge-interrupted-sidecar-recovery')
+    .publicationMutexAuthority(options.startedSidecarObservation, cwd);
+  return withMutex(cwd, 'unit-controller-transactions', () => callback({ noLeases: scope => noOwnerLeases(cwd,scope) }), typed);
 }
 
 function recordOwnerBoundaryActivity(cwd, runId, hostRuntime) {
@@ -1517,7 +1622,8 @@ function defaultStatePatch(action, unit, hostRuntime, ownerToken, now) {
 }
 function makeTransaction(cwd, input, action, unit, key, ownerToken, generation, hostRuntime, now, extra) {
   const milestone = opaque(input.milestone, 'milestone', true);
-  const before = forgeState.read(cwd, milestone);
+  const before = extra?.stateBytes === undefined ? forgeState.read(cwd, milestone)
+    : forgeState.readFromBytes(cwd, milestone, extra.stateBytes);
   if (!before) throw new ControllerError('invalid-request', `STATE ausente para ${milestone}`);
   const suppliedPatch = input.state_patch || input.statePatch || {};
   assertJsonSafe(suppliedPatch, 'state_patch');
@@ -1588,26 +1694,28 @@ function setPhase(cwd, transaction, phase, options) {
   saveTransaction(cwd, transaction, nowOf(options), options);
   fail(options, `after-${phase}`);
 }
-function publishResult(cwd, record) {
+function publishResult(cwd, record, options) {
   if (!record) return;
   withMutex(cwd, `unit-controller-result-${sha(record.idempotency_key).slice(0, 32)}`, () => {
     const existing = lookupRecord(cwd, 'result', record.idempotency_key);
     if (existing && stableStringify(existing) !== stableStringify(record)) {
       throw new ControllerError('invalid-request', 'idempotency_key já aponta para resultado diferente');
     }
-    if (!existing) saveRecord(cwd, 'result', record.idempotency_key, record);
+    if (!existing) saveRecord(cwd, 'result', record.idempotency_key, record, options);
   });
 }
 function readEvents(file) {
   if (!fs.existsSync(file)) return [];
-  const text = fs.readFileSync(file, 'utf8');
+  return parseEvents(file, fs.readFileSync(file, 'utf8'));
+}
+function parseEvents(file, text) {
   if (!text.trim()) return [];
   return text.split(/\r?\n/).filter(Boolean).map((line, index) => {
     try { return JSON.parse(line); }
     catch { throw new ControllerError('invalid-request', `evento inválido em ${file}:${index + 1}`); }
   });
 }
-function publishEvent(cwd, milestone, event) {
+function publishEvent(cwd, milestone, event, options) {
   const file = eventsFile(cwd, milestone);
   withMutex(cwd, `unit-controller-events-${sha(file).slice(0, 32)}`, () => {
     const events = readEvents(file);
@@ -1624,27 +1732,29 @@ function publishEvent(cwd, milestone, event) {
     // Re-serializing old records invalidates pinned route evidence mid-settle.
     const previous = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
     const content = previous + (previous && !previous.endsWith('\n') ? '\n' : '') + JSON.stringify(record) + '\n';
-    writeAtomic(file, content, true);
+    writeAtomic(file, content, true, options);
   });
 }
-function publishBoundary(cwd, boundary) {
+function publishBoundary(cwd, boundary, options) {
   if (!boundary) return;
   withMutex(cwd, `unit-controller-boundary-${sha(boundary.unit).slice(0, 32)}`, () => {
     const current = lookupRecord(cwd, 'boundary', boundary.unit);
     if (current && current.idempotency_key !== boundary.idempotency_key && current.handoff_ready !== true) {
       throw new ControllerError('transaction-pending', `boundary anterior ainda não está pronta para ${boundary.unit}`);
     }
-    saveRecord(cwd, 'boundary', boundary.unit, boundary);
+    saveRecord(cwd, 'boundary', boundary.unit, boundary, options);
   });
 }
-function publishState(cwd, transaction) {
+function publishState(cwd, transaction, options) {
   const current = forgeState.read(cwd, transaction.milestone);
   if (!current) throw new ControllerError('invalid-request', `STATE ausente para ${transaction.milestone}`);
   // Reapply only the owned patch.  This makes recovery preserve unrelated
   // fields written after intent while retaining the recorded logical target.
   if (transaction.after.prepared_state) {
+    const stage = options?.[STARTED_SIDECAR_STAGING]
+      ? (file, content) => writeAtomic(file, content, true, options) : undefined;
     forgeState.commitPreparedUpdate(cwd, transaction.milestone, transaction.after.state_patch,
-      transaction.after.prepared_state, { at: transaction.created_at });
+      transaction.after.prepared_state, { at: transaction.created_at }, stage);
   } else forgeState.updateFields(cwd, transaction.milestone, transaction.after.state_patch);
 }
 
@@ -1855,6 +1965,10 @@ function beginMembersInside(cwd, request, options) {
   return { ok: outcomes[0].ok === true, reason: 'batch-members', members: outcomes };
 }
 function beginInside(cwd, request, options, extra = {}) {
+  const ownerWindow = require('./forge-owner-transport-window');
+  if (ownerWindow.readRetainedSidecarRecovery(cwd, ownerWindow.currentPublicationGuard(cwd, true))) {
+    throw new ControllerError('owner-interruption-pending', 'retained sidecar publication is pending');
+  }
   const serialBoundary = extra.serialBoundary === SERIAL_BEGIN_CONTEXT;
   const input = object(request, 'request');
   if (own(input, 'workflow_binding')) throw new ControllerError('invalid-request', 'workflow binding is emitted by canonical serial entry');
@@ -2498,6 +2612,22 @@ function uninvokedSingleInterruption(basis) {
 function invokedSingleInterruption(basis) {
   return singleInterruption(basis) && basis.safety[0].invocation_status === 'invoked-unverified';
 }
+const STARTED_SIDECAR_PHASE_CLOCK = 'created-at-v1';
+function validStartedSidecarPhaseClock(policy, terminal) {
+  // Already-stored laboratory terminals predate the deterministic clock.
+  if (policy === undefined) return !terminal || !Object.hasOwn(terminal, 'started_sidecar_phase_clock');
+  if (policy !== STARTED_SIDECAR_PHASE_CLOCK) return false;
+  if (!terminal) return true;
+  const at = Date.parse(terminal.created_at);
+  return terminal.started_sidecar_phase_clock === policy
+    && Number.isFinite(at) && iso(at) === terminal.created_at && terminal.updated_at === terminal.created_at;
+}
+function validStartedSidecarAttempt(attempt) {
+  return attempt && typeof attempt.dispatch_id === 'string' && attempt.dispatch_id.length > 0 && attempt.dispatch_id.length <= 256
+    && !/[\r\n\0]/.test(attempt.dispatch_id) && Object.keys(attempt).length === 5
+    && ['receipt_sha256', 'request_sha256', 'custody_sha256', 'reconciliation_sha256']
+      .every(key => typeof attempt[key] === 'string' && /^[a-f0-9]{64}$/.test(attempt[key]));
+}
 function verifyOwnerInterruption(cwd, witness) {
   const basis = readRecordJson(interruptionFile(cwd, witness.operation_id));
   const uninvoked = uninvokedSingleInterruption(basis), invoked = invokedSingleInterruption(basis), single = uninvoked || invoked;
@@ -2510,6 +2640,7 @@ function verifyOwnerInterruption(cwd, witness) {
     const result = terminal && lookupRecord(cwd, 'result', target.terminal_key);
     const event = terminal && readEvents(eventsFile(cwd, basis.milestone)).find(row => row.idempotency_key === target.terminal_key);
     const content = event && { ...event }; if (content) delete content.sequence;
+    const started = basis.safety?.[i]?.started_sidecar_attempt;
     if (!begin || sha(begin) !== target.begin_checksum || !terminal || pin.key !== target.terminal_key
       || pin.sha256 !== sha(terminal) || terminal.phase !== 'committed' || terminal.action !== (single ? 'expired-safe' : 'fail')
       || terminal.owner_interruption?.operation_id !== witness.operation_id || terminal.owner_interruption.target_begin !== target.begin_key
@@ -2520,6 +2651,12 @@ function verifyOwnerInterruption(cwd, witness) {
       || invoked && (terminal.result?.reason_code !== 'owner-stopped-unverified-begin'
         || typeof basis.safety[0].reentry_authorization_reference !== 'string' || !basis.safety[0].reentry_authorization_reference.trim()
         || terminal.result?.output?.reentry_authorization_reference !== basis.safety[0].reentry_authorization_reference)
+      || started && (!invoked || begin.unit.type !== 'execute-task' || !validStartedSidecarAttempt(started)
+        || !validStartedSidecarPhaseClock(basis.safety[i].started_sidecar_phase_clock, terminal)
+        || basis.safety[i].receipt_sha256 !== started.receipt_sha256
+        || terminal.result?.output?.provider_called !== 'unknown'
+        || terminal.result?.output?.started_sidecar_attempt_sha256 !== sha(started))
+      || !started && Object.hasOwn(terminal.result?.output || {}, 'started_sidecar_attempt_sha256')
       || terminal.owner_digest !== begin.owner_digest || terminal.lease_generation !== begin.lease_generation
       || terminal.unit.key !== begin.unit.key || terminal.milestone !== begin.milestone
       || !terminal.boundary?.handoff_ready || terminal.result?.status !== (single ? 'cancelled' : 'failed')
@@ -2767,17 +2904,160 @@ function inspectSupersededInterruption(cwd, begin, context, basis, held, options
   return { evidence: { ...evidence, attestation_reference: attestation.reference },
     questions: merge(merge(receipt.input_pending_questions || [], receipt.pending_questions || []), receipt.result.questions || []) };
 }
-function inspectInterruptionTargets(cwd, handle, basis, options) {
+function interruptionLockEffects(cwd, handle, name) {
+  const metadata = forgeLock.ownedMetadata(handle, cwd, name);
+  const directory = forgeLock.lockPath(cwd, name);
+  const file = forgeLock.metaPath(directory);
+  const expected = sha(JSON.stringify(handle.metadata));
+  if (!forgeLock.matchesDirectoryLayout(directory, metadata.owner_token, ['metadata.json']) || fileDigest(file) !== expected) {
+    throw new ControllerError('owner-interruption-fence-lost', 'controller lock bytes differ');
+  }
+  return [
+    { path: ownerPath(cwd, directory) + '/', sha256: 'directory', required: true },
+    { path: ownerPath(cwd, path.join(directory, `owner-${metadata.owner_token}`)) + '/', sha256: 'directory', required: true },
+    { path: ownerPath(cwd, file), sha256: expected, required: true },
+  ];
+}
+function startedSidecarLockEffects(cwd, mutex, registryLockEffects, leaseGuard, unit) {
+  const effects = interruptionLockEffects(cwd, mutex, 'unit-controller-transactions').concat(registryLockEffects);
+  if (leaseGuard) {
+    const leaseLock = forgeLease.assertTerminalGuard(leaseGuard, cwd, unit).guard;
+    effects.push(...interruptionLockEffects(cwd, leaseLock, forgeLease.mutexName(unit)));
+  }
+  return effects;
+}
+
+function invokedInterruptionResult(safety) {
+  return { status: 'cancelled', reason_code: 'owner-stopped-unverified-begin', output: {
+    administrative_interruption: true, worker_result: 'unverified', artifacts_accepted: false, provider_called: 'unknown',
+    reentry_authorization_reference: safety.reentry_authorization_reference,
+    ...(safety.started_sidecar_attempt ? { started_sidecar_attempt_sha256: sha(safety.started_sidecar_attempt) } : {}),
+  } };
+}
+const INTERRUPTED_OWNER_TOKEN = 'administrative-interruption-not-an-old-owner-token';
+function startedSidecarTerminalSeed(terminal) {
+  return { ...terminal, phase: 'intent', updated_at: terminal.created_at,
+    boundary: { ...terminal.boundary, handoff_ready: false, committed_at: null } };
+}
+function startedSidecarTerminalEffects(cwd, basis, target, begin, terminal, pinnedRead) {
+  if (!basis.safety) return [];
+  if (!validStartedSidecarPhaseClock(basis.safety[0]?.started_sidecar_phase_clock, terminal)) {
+    throw new ControllerError('record-conflict', 'invalid started sidecar terminal phase timestamp');
+  }
+  const effects = [{ path: ownerPath(cwd, interruptionFile(cwd, basis.operation_id)),
+    sha256: sha(recordBytes(basis)), required: Boolean(terminal) }];
+  if (!terminal) return effects;
+  const at = Date.parse(terminal.created_at), phase = PHASES.indexOf(terminal.phase);
+  if (!Number.isFinite(at) || phase < 0) throw new ControllerError('record-conflict', 'invalid started sidecar terminal phase');
+  const expected = pinnedRead?.seed || makeTransaction(cwd, { milestone: basis.milestone, result: invokedInterruptionResult(basis.safety[0]),
+    state_patch: { active_slice: begin.after.state.active_slice, active_task: begin.unit.id, owner: null } },
+  'expired-safe', begin.unit, target.terminal_key, INTERRUPTED_OWNER_TOKEN, begin.lease_generation, begin.host_runtime, at);
+  const expectedOwner = { operation_id: basis.operation_id, target_begin: begin.idempotency_key,
+    manifest_sha256: sha(basis), role: 'original', actor: basis.actor };
+  const ready = { ...expected.boundary, handoff_ready: true, committed_at: terminal.created_at };
+  if (!terminal.owner_interruption || terminal.action !== expected.action || terminal.host_runtime !== expected.host_runtime || terminal.owner_digest !== begin.owner_digest
+    || terminal.lease_generation !== begin.lease_generation || terminal.unit.key !== begin.unit.key
+    || terminal.milestone !== basis.milestone || sha(terminal.owner_interruption) !== sha(expectedOwner)
+    || sha(terminal.after.state_patch) !== sha(expected.after.state_patch) || terminal.after.state_checksum !== expected.after.state_checksum
+    || sha(terminal.result) !== sha(expected.result) || sha(terminal.event) !== sha(expected.event)
+    || sha(terminal.boundary) !== sha(phase >= PHASES.indexOf('boundary-ready') ? ready : expected.boundary)
+    || Object.hasOwn(terminal, 'terminal_failure')) {
+    throw new ControllerError('record-conflict', 'started sidecar terminal is not the canonical disposition');
+  }
+  const state = terminal.after.prepared_state;
+  if (pinnedRead) {
+    if (!state || typeof state.content !== 'string' || sha(state.content) !== state.after_sha256
+      || pinnedRead.stateSha !== state.after_sha256 && (phase >= PHASES.indexOf('state-published') || pinnedRead.stateSha !== state.before_sha256)) {
+      throw new ControllerError('record-conflict', 'started sidecar prepared STATE image differs');
+    }
+  } else forgeState.assertPreparedUpdate(cwd, basis.milestone, expected.after.state_patch, state, { at: terminal.created_at });
+  const beforeOrAfter = (file, digest, after, first) => {
+    if (phase >= PHASES.indexOf(first)) effects.push({ path: ownerPath(cwd, file), sha256: digest, required: phase >= PHASES.indexOf(after) });
+  };
+  const txPath = recordPaths(cwd, 'transaction', target.terminal_key)[0];
+  effects.push({ path: ownerPath(cwd, txPath), sha256: sha(recordBytes(terminal)), required: true });
+  beforeOrAfter(recordPaths(cwd, 'result', target.terminal_key)[0], sha(recordBytes(expected.result)), 'result-published', 'intent');
+  const eventsPath = eventsFile(cwd, basis.milestone), events = pinnedRead?.events || readEvents(eventsPath);
+  const stored = events.filter(row => row.idempotency_key === terminal.idempotency_key);
+  const sequence = terminal.started_sidecar_event_sequence;
+  if (!Number.isInteger(sequence) || sequence !== events.length + (stored.length ? 0 : 1)
+    || stored.length && (stored.length !== 1 || events.at(-1) !== stored[0] || stored[0].sequence !== sequence)) {
+    throw new ControllerError('record-conflict', 'started sidecar terminal event sequence differs');
+  }
+  if (phase >= PHASES.indexOf('result-published')) effects.push({ path: ownerPath(cwd, eventsPath),
+    append_line: JSON.stringify({ ...expected.event, sequence }) + '\n', required: phase >= PHASES.indexOf('event-published') });
+  const boundaryPath = recordPaths(cwd, 'boundary', begin.unit.key)[0];
+  const boundary = phase >= PHASES.indexOf('lease-released') ? ready : expected.boundary;
+  // A crash after publishing the ready boundary can leave the transaction at
+  // lease-released. Its exact unready boundary is still a valid preimage here.
+  beforeOrAfter(boundaryPath, sha(recordBytes(boundary)), 'boundary-pending', 'event-published');
+  if (phase === PHASES.indexOf('lease-released')) effects.at(-1).previous_sha256 = sha(recordBytes(expected.boundary));
+  beforeOrAfter(forgeState.statePath(cwd, basis.milestone), state.after_sha256, 'state-published', 'boundary-pending');
+  beforeOrAfter(forgeLease.leaseFile(cwd, begin.unit.key), null, 'lease-released', 'lease-release-pending');
+  return effects;
+}
+
+function inspectInterruptionTargets(cwd, handle, basis, options, leaseGuard) {
   const mutex = ownerActivityLocks.get(path.resolve(cwd));
   if (!mutex || !forgeLock.assertOwned(mutex)) throw new ControllerError('owner-interruption-fence-lost', 'controller fence lost');
   const held = forgeRuns.assertOwnerInterruptionAuthority(handle, cwd);
   const required = [cwd];
-  if (held.record.write_claim && require('./forge-write-claim').isHeld(held.record.write_claim)) require('./forge-write-claim').validateHeldClaim(held.record.write_claim);
-  if (held.record.write_claim) required.push(...require('./forge-code-roots').claimGroups(held.record.write_claim).map(row => row.path));
+  const claim = held.record.write_claim, claimApi = require('./forge-write-claim');
+  const heldClaim = claim && claimApi.isHeld(claim);
+  const sidecar = options.startedSidecarObservation !== undefined;
+  if (sidecar && (!heldClaim || claim.schema_version !== 2 || typeof claim.generation !== 'string'
+    || basis.targets.length !== 1 || claim.unit !== basis.targets[0].unit)) {
+    throw new ControllerError('owner-interruption-sidecar-scope-invalid', 'started sidecar recovery requires one begin and a held write claim');
+  }
+  if (heldClaim) claimApi.validateHeldClaim(claim);
+  if (claim) {
+    const roots = sidecar ? claim.execution_contract.code_roots : require('./forge-code-roots').claimGroups(claim);
+    required.push(...roots.map(row => row.path));
+  }
   const proofs = [];
   for (let i = 0; i < basis.targets.length; i++) {
     const target = basis.targets[i], begin = lookupRecord(cwd, 'transaction', target.begin_key);
     if (!begin || sha(begin) !== target.begin_checksum) throw new ControllerError('owner-interruption-lineage-changed', 'begin changed');
+    if (sidecar) {
+      if (begin.unit.type !== 'execute-task' || begin.batch || begin.linked_entry || begin.resumed_pause
+        || begin.decomposition_entry || target.lease_sha256 === null) {
+        throw new ControllerError('owner-interruption-sidecar-scope-invalid', 'started sidecar recovery requires an ordinary execute-task begin with an observed lease');
+      }
+      for (const [kind, key] of [['boundary', begin.unit.key], ['result', target.terminal_key], ['transaction', target.terminal_key]]) {
+        const legacy = recordPaths(cwd, kind, key)[1];
+        if (legacy && fs.existsSync(legacy)) throw new ControllerError('record-conflict', 'started sidecar terminal requires canonical publication paths');
+      }
+      const terminal = lookupRecord(cwd, 'transaction', target.terminal_key);
+      const effects = startedSidecarLockEffects(cwd, mutex, held.registryLockEffects, leaseGuard, begin.unit.key);
+      const typed = basis.safety?.[i]?.started_sidecar_phase_clock === STARTED_SIDECAR_PHASE_CLOCK;
+      const persisted = typed && fs.existsSync(interruptionFile(cwd, basis.operation_id));
+      effects.push(...(persisted ? readStartedSidecarEffects(cwd, options.startedSidecarObservation)
+        : startedSidecarTerminalEffects(cwd, basis, target, begin, terminal)));
+      const observation = require('./forge-interrupted-sidecar-recovery').assertObservation(options.startedSidecarObservation, {
+        cwd, run: clone(held.record), begin: clone(begin), target: clone(target), operation_id: basis.operation_id,
+        terminal, pinned: clone(basis.safety?.[0]?.started_sidecar_attempt || null), effects,
+      });
+      const started = observation?.started_sidecar_attempt;
+      if (!validStartedSidecarAttempt(started) || typeof observation.observation_reference !== 'string'
+        || !observation.observation_reference.trim() || !Array.isArray(observation.pending_questions)) {
+        throw new ControllerError('owner-interruption-sidecar-evidence-invalid', 'exact started sidecar observation required');
+      }
+      const roots = physicalRoots(observation.roots);
+      const canonical = require('./forge-code-roots').key;
+      const paths = new Set(required.map(file => canonical(fs.realpathSync.native(file))));
+      if (roots.length !== paths.size || roots.some(root => !paths.has(canonical(root.path)))) {
+        throw new ControllerError('roots-unverified', 'started sidecar observation does not match all claim roots');
+      }
+      const phaseClock = basis.safety ? basis.safety[i].started_sidecar_phase_clock : STARTED_SIDECAR_PHASE_CLOCK;
+      proofs.push({ roots, pending_questions: require('./forge-interaction').mergePendingQuestions(observation.pending_questions, held.record.pending_questions || []),
+        invocation_status: 'invoked-unverified', observation_reference: observation.observation_reference,
+        receipt_sha256: started.receipt_sha256, started_sidecar_attempt: clone(started),
+        ...(phaseClock === undefined ? {} : { started_sidecar_phase_clock: phaseClock }),
+        reentry_authorization_reference: observation.reentry_authorization_reference,
+        historical_reason: 'sidecar-coordinator-stopped', provenance_gaps: ['provider-call-unverified'],
+        process_stopped: true, roots_reconciled: true });
+      continue;
+    }
     const context = options.inspectInterruption({ cwd, run: clone(held.record), begin: clone(begin),
       role: i === 0 ? 'original' : 'successor', operation_id: basis.operation_id });
     if (!context || context.begin_key !== target.begin_key || context.begin_checksum !== target.begin_checksum
@@ -2830,23 +3110,30 @@ function inspectInterruptionTargets(cwd, handle, basis, options) {
       || basis.safety[0].observation_reference !== proofs[0].observation_reference)) {
     throw new ControllerError('owner-interruption-evidence-changed', 'the live invocation observation changed');
   }
-  const challenge = { operation_id: basis.operation_id, record_sha256: held.expectedRecordSha256,
-    milestone: basis.milestone, actor: held.actor, targets: basis.targets.map(row => ({ begin_key: row.begin_key, begin_checksum: row.begin_checksum })),
-    roots: proofs.map(row => row.roots),
-    // The invoked lone original is not replaced by a linked entry: the same unit
-    // returns to ordinary selection, so the operator authorizes that reentry here.
-    ...(reentry ? { reentry: { unit: basis.targets[0].unit, begin_key: basis.targets[0].begin_key, slice: checkReentry(),
-      observation_reference: proofs[0].observation_reference, mode: 'ordinary-begin-same-unit', artifacts_accepted: false } } : {}),
-    ...(proofs.some(row => row.superseded_attempt) ? { superseded_attempts: proofs.map(row => row.superseded_attempt || null) } : {}) };
-  const attestation = options.attestOwnerInterruption(clone(challenge));
-  if (!attestation || attestation.challenge_sha256 !== sha(challenge) || attestation.previous_owner_stopped !== true
-    || attestation.workspace_quiescent !== true || typeof attestation.reference !== 'string' || !attestation.reference.trim()) throw new ControllerError('owner-interruption-attestation-required', 'live host must attest stopped owner and reconciled workspace');
-  if (reentry) {
-    const stored = basis.safety?.[0]?.reentry_authorization_reference;
-    if (attestation.reentry_authorized !== true || typeof attestation.reentry_reference !== 'string' || !attestation.reentry_reference.trim()
-      || stored !== undefined && stored !== attestation.reentry_reference) throw new ControllerError('owner-interruption-reentry-authorization-required', 'invoked lone original needs a live explicit reentry authorization');
+  if (sidecar) {
+    const reference = proofs[0].reentry_authorization_reference;
+    if (typeof reference !== 'string' || !reference.trim()) {
+      throw new ControllerError('owner-interruption-reentry-authorization-required', 'started sidecar recovery needs live reentry authorization');
+    }
     checkReentry();
-    proofs[0].reentry_authorization_reference = attestation.reentry_reference;
+  } else {
+    const challenge = { operation_id: basis.operation_id, record_sha256: held.expectedRecordSha256,
+      milestone: basis.milestone, actor: held.actor, targets: basis.targets.map(row => ({ begin_key: row.begin_key, begin_checksum: row.begin_checksum })),
+      roots: proofs.map(row => row.roots),
+      // A lone invoked original returns to ordinary selection with separate authorization.
+      ...(reentry ? { reentry: { unit: basis.targets[0].unit, begin_key: basis.targets[0].begin_key, slice: checkReentry(),
+        observation_reference: proofs[0].observation_reference, mode: 'ordinary-begin-same-unit', artifacts_accepted: false } } : {}),
+      ...(proofs.some(row => row.superseded_attempt) ? { superseded_attempts: proofs.map(row => row.superseded_attempt || null) } : {}) };
+    const attestation = options.attestOwnerInterruption(clone(challenge));
+    if (!attestation || attestation.challenge_sha256 !== sha(challenge) || attestation.previous_owner_stopped !== true
+      || attestation.workspace_quiescent !== true || typeof attestation.reference !== 'string' || !attestation.reference.trim()) throw new ControllerError('owner-interruption-attestation-required', 'live host must attest stopped owner and reconciled workspace');
+    if (reentry) {
+      const stored = basis.safety?.[0]?.reentry_authorization_reference;
+      if (attestation.reentry_authorized !== true || typeof attestation.reentry_reference !== 'string' || !attestation.reentry_reference.trim()
+        || stored !== undefined && stored !== attestation.reentry_reference) throw new ControllerError('owner-interruption-reentry-authorization-required', 'invoked lone original needs a live explicit reentry authorization');
+      checkReentry();
+      proofs[0].reentry_authorization_reference = attestation.reentry_reference;
+    }
   }
   // A lone original also pins its observed invocation and reentry authorization:
   // a replayed phase whose live observation drifts refuses instead of skipping the
@@ -2854,13 +3141,206 @@ function inspectInterruptionTargets(cwd, handle, basis, options) {
   const safetyIdentity = rows => rows.map(row => ({ roots: row.roots, pending_questions: row.pending_questions,
     ...(rows.length === 1 ? { invocation_status: row.invocation_status,
       reentry_authorization_reference: row.reentry_authorization_reference ?? null } : {}),
-    ...(row.superseded_attempt ? { receipt_sha256: row.receipt_sha256, superseded_attempt: row.superseded_attempt } : {}) }));
+    ...(row.superseded_attempt ? { receipt_sha256: row.receipt_sha256, superseded_attempt: row.superseded_attempt } : {}),
+    ...(row.started_sidecar_attempt ? { receipt_sha256: row.receipt_sha256, started_sidecar_attempt: row.started_sidecar_attempt,
+      started_sidecar_phase_clock: row.started_sidecar_phase_clock } : {}) }));
   if (basis.safety && sha(safetyIdentity(basis.safety)) !== sha(safetyIdentity(proofs))) {
     throw new ControllerError('owner-interruption-evidence-changed', 'interruption roots/questions/attempt evidence changed');
   }
   return proofs;
 }
 function ownerInterruptionIdentity(milestone, recordSha256, lineage) { return sha({ milestone, record_sha256: recordSha256, lineage }); }
+function startedSidecarPublicationPlan(cwd, basis, target, terminal) {
+  return { owner: cwd, milestone: basis.milestone, run_before_sha256: basis.run_before_sha256,
+    begin_key: target.begin_key, begin_checksum: target.begin_checksum, operation_id: basis.operation_id,
+    actor: clone(basis.actor), claim_sha256: basis.claim_sha256, lease_sha256: target.lease_sha256,
+    started_sidecar_attempt: clone(basis.safety[0].started_sidecar_attempt),
+    manifest_raw_sha256: sha(recordBytes(basis)), terminal_seed_sha256: sha(recordBytes(startedSidecarTerminalSeed(terminal))),
+    terminal_created_at: terminal.created_at };
+}
+function startedSidecarStaging(cwd, basis, target, authority, leaseGuard, observation) {
+  const roots = require('./forge-code-roots'), windows = require('./forge-owner-transport-window');
+  const { lock } = require('./forge-artifact-reconciliation');
+  const owner = roots.realDirectory(cwd);
+  const control = path.join(roots.realDirectory(require('os').tmpdir()), path.basename(windows.controlRoot(owner)));
+  const managedRoots = forgeRuns.assertOwnerInterruptionAuthority(authority, cwd).record.write_claim.execution_contract.code_roots;
+  if ([owner, ...managedRoots.map(root => roots.realDirectory(root.path))].some(root => roots.within(root, control))) {
+    throw new ControllerError('owner-interruption-staging-path-invalid', 'publication staging must be outside protected roots');
+  }
+  const publicationGuard = windows.currentPublicationGuard(owner, true);
+  const mutex = ownerActivityLocks.get(path.resolve(cwd));
+  const targets = new Set([
+    interruptionFile(cwd, basis.operation_id),
+    recordPaths(cwd, 'transaction', target.terminal_key)[0],
+    recordPaths(cwd, 'result', target.terminal_key)[0],
+    eventsFile(cwd, basis.milestone),
+    recordPaths(cwd, 'boundary', target.unit)[0],
+    forgeState.statePath(cwd, basis.milestone),
+  ]);
+  return { owner, control, operation: basis.operation_id, targets, assertAuthority() {
+    lock.assertGuard(owner, windows.currentPublicationGuard(owner, true) === publicationGuard ? publicationGuard : undefined);
+    if (!mutex || !forgeLock.assertOwned(mutex)) throw new ControllerError('owner-interruption-fence-lost', 'controller fence lost');
+    forgeRuns.assertOwnerInterruptionAuthority(authority, cwd, target.unit);
+    forgeLease.assertTerminalGuard(leaseGuard, cwd, target.unit);
+    const pin = require('./forge-interrupted-sidecar-recovery').assertPublicationPin(observation, cwd);
+    if (pin.operation_id !== basis.operation_id || pin.begin_checksum !== target.begin_checksum
+      || pin.manifest_raw_sha256 !== sha(recordBytes(basis))) invalidStartedSidecarPublication();
+  } };
+}
+function invalidStartedSidecarPublication() {
+  throw new ControllerError('owner-interruption-publication-pin-mismatch', 'started sidecar publication differs from its authenticated intent');
+}
+function readStartedSidecarFile(cwd, file) {
+  const relative = path.relative(cwd, file);
+  const parts = relative.split(path.sep);
+  if (path.isAbsolute(relative) || parts[0] !== '.gsd' || parts.length < 2 || parts.includes('..')) invalidStartedSidecarPublication();
+  let cursor = cwd, stat;
+  for (const [index, part] of parts.entries()) {
+    cursor = path.join(cursor, part);
+    try { stat = fs.lstatSync(cursor); }
+    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    if (stat.isSymbolicLink() || (index === parts.length - 1 ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory())) {
+      invalidStartedSidecarPublication();
+    }
+  }
+  if (stat.size > 16 * 1024 * 1024) invalidStartedSidecarPublication();
+  const read = require('./forge-autonomy-sources').readBoundedStableFile(file, stat.size);
+  if (read.error || read.stat.nlink !== 1 || read.stat.dev !== stat.dev || read.stat.ino !== stat.ino
+    || read.stat.size !== stat.size || read.stat.mtimeMs !== stat.mtimeMs || read.stat.ctimeMs !== stat.ctimeMs) {
+    invalidStartedSidecarPublication();
+  }
+  return read.buffer;
+}
+function readStartedSidecarJson(bytes, exact = false) {
+  let parsed;
+  try { parsed = JSON.parse(bytes); } catch { invalidStartedSidecarPublication(); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) invalidStartedSidecarPublication();
+  const { storage_checksum: checksum, ...record } = parsed;
+  if ((checksum !== undefined && checksum !== sha(record)) || (exact && !bytes.equals(Buffer.from(recordBytes(record))))) {
+    invalidStartedSidecarPublication();
+  }
+  return record;
+}
+function readStartedSidecarEffects(cwd, handle, committedRunBefore) {
+  cwd = fs.realpathSync.native(cwd);
+  const pin = require('./forge-interrupted-sidecar-recovery').assertPublicationPin(handle, cwd);
+  const roots = require('./forge-code-roots');
+  const at = Date.parse(pin?.terminal_created_at);
+  if (!pin || roots.key(pin.owner) !== roots.key(cwd) || forgeIds.entityKind(pin.milestone) !== 'milestone' || !forgeIds.isValid(pin.milestone)
+    || typeof pin.begin_key !== 'string' || !pin.begin_key
+    || !Number.isFinite(at) || iso(at) !== pin.terminal_created_at
+    || !['run_before_sha256', 'begin_checksum', 'operation_id', 'claim_sha256', 'lease_sha256',
+      'manifest_raw_sha256', 'terminal_seed_sha256'].every(key => /^[a-f0-9]{64}$/.test(pin[key]))
+    || !validStartedSidecarAttempt(pin.started_sidecar_attempt)) invalidStartedSidecarPublication();
+  const actor = forgeRuns.observeHostSession(pin.actor?.host_runtime, process.env.FORGE_CLAUDE_OWNER_SESSION_ID);
+  if (!actor || pin.actor.session_sha256 !== sha(actor.sessionId) || pin.operation_id !== ownerInterruptionIdentity(
+    pin.milestone, pin.run_before_sha256, { begin_key: pin.begin_key, begin_checksum: pin.begin_checksum, successors: [] })) {
+    invalidStartedSidecarPublication();
+  }
+  const read = file => readStartedSidecarFile(cwd, file);
+  const runBytes = committedRunBefore ?? read(forgeRuns.runFile(cwd, pin.milestone));
+  if (!runBytes || roots.digest(runBytes) !== pin.run_before_sha256) invalidStartedSidecarPublication();
+  const run = readStartedSidecarJson(runBytes);
+  const beginCopies = recordPaths(cwd, 'transaction', pin.begin_key).map(read).filter(Boolean);
+  if (beginCopies.length !== 1) invalidStartedSidecarPublication();
+  const begin = validateRecord(readStartedSidecarJson(beginCopies[0]), 'transaction', pin.begin_key);
+  const claim = run.write_claim;
+  if (sha(begin) !== pin.begin_checksum || begin.action !== 'begin' || begin.phase !== 'committed'
+    || begin.milestone !== pin.milestone || begin.host_runtime !== run.host_runtime || begin.unit.type !== 'execute-task'
+    || begin.batch || begin.linked_entry || begin.resumed_pause || begin.decomposition_entry
+    || run.id !== pin.milestone || run.active !== true || run.kind !== 'milestone'
+    || claim?.schema_version !== 2 || typeof claim.generation !== 'string' || claim.unit !== begin.unit.key
+    || !require('./forge-write-claim').isHeld(claim) || sha(claim) !== pin.claim_sha256) invalidStartedSidecarPublication();
+  const terminalKey = 'owner-interruption:' + sha({ operation_id: pin.operation_id, begin_key: pin.begin_key });
+  const manifest = read(interruptionFile(cwd, pin.operation_id));
+  const [terminalPath, alternate] = recordPaths(cwd, 'transaction', terminalKey);
+  if (alternate && read(alternate)) invalidStartedSidecarPublication();
+  const terminalBytes = read(terminalPath);
+  const leaseBytes = read(forgeLease.leaseFile(cwd, begin.unit.key));
+  if (!terminalBytes && (!leaseBytes || roots.digest(leaseBytes) !== pin.lease_sha256)) invalidStartedSidecarPublication();
+  if (!terminalBytes) forgeLease.assertRetainedInterruptedLease(cwd, begin.unit.key, pin, null, leaseBytes);
+  if (!manifest) {
+    if (terminalBytes) invalidStartedSidecarPublication();
+    return [];
+  }
+  if (roots.digest(manifest) !== pin.manifest_raw_sha256) invalidStartedSidecarPublication();
+  const basis = readStartedSidecarJson(manifest, true), target = basis.targets?.[0], safety = basis.safety?.[0];
+  if (basis.schema_version !== 1 || !invokedSingleInterruption(basis) || safety.started_sidecar_phase_clock !== STARTED_SIDECAR_PHASE_CLOCK
+    || basis.milestone !== pin.milestone || basis.operation_id !== pin.operation_id || basis.run_before_sha256 !== pin.run_before_sha256
+    || basis.claim_sha256 !== pin.claim_sha256 || sha(basis.actor) !== sha(pin.actor)
+    || basis.previous_host_runtime !== run.host_runtime || basis.previous_session_sha256 !== sha(run.session_id)
+    || sha(safety.started_sidecar_attempt) !== sha(pin.started_sidecar_attempt) || safety.receipt_sha256 !== pin.started_sidecar_attempt.receipt_sha256
+    || target.operation_id !== pin.operation_id || target.begin_key !== pin.begin_key || target.begin_checksum !== pin.begin_checksum
+    || target.unit !== begin.unit.key || target.generation !== begin.lease_generation || target.terminal_key !== terminalKey
+    || target.lease_sha256 !== pin.lease_sha256) invalidStartedSidecarPublication();
+  if (!terminalBytes) return startedSidecarTerminalEffects(cwd, basis, target, begin, null).map(row => ({ ...row, required: true }));
+  const terminal = validateRecord(readStartedSidecarJson(terminalBytes, true), 'transaction', terminalKey);
+  const phase = PHASES.indexOf(terminal.phase);
+  if (!terminal.boundary || terminal.created_at !== pin.terminal_created_at || phase < 0
+    || (leaseBytes ? roots.digest(leaseBytes) !== pin.lease_sha256 || phase >= PHASES.indexOf('lease-released')
+      : phase < PHASES.indexOf('lease-release-pending'))) invalidStartedSidecarPublication();
+  const seed = startedSidecarTerminalSeed(terminal);
+  if (sha(recordBytes(seed)) !== pin.terminal_seed_sha256) invalidStartedSidecarPublication();
+  forgeLease.assertRetainedInterruptedLease(cwd, begin.unit.key, pin, terminal.phase, leaseBytes);
+  const state = read(forgeState.statePath(cwd, basis.milestone));
+  const events = eventsFile(cwd, basis.milestone);
+  return startedSidecarTerminalEffects(cwd, basis, target, begin, terminal, {
+    seed, stateSha: state && roots.digest(state), events: parseEvents(events, read(events)?.toString('utf8') || ''),
+  });
+}
+function writeStartedSidecarRegistry(cwd, handle, file, content, assertCurrent) {
+  const roots = require('./forge-code-roots'), windows = require('./forge-owner-transport-window');
+  const recovery = require('./forge-interrupted-sidecar-recovery');
+  const owner = roots.realDirectory(cwd), guard = windows.currentPublicationGuard(owner, true);
+  const plan = recovery.assertPublicationPin(handle, owner);
+  const directory = windows.controlRoot(owner);
+  const targets = new Set([forgeRuns.runFile(owner, plan.milestone), path.join(owner, '.gsd', 'forge', 'auto-mode.json')]);
+  const staging = { owner, control: roots.realDirectory(directory), operation: plan.operation_id, targets, assertAuthority() {
+    require('./forge-artifact-reconciliation').lock.assertHeld(owner, guard);
+    if (recovery.assertPublicationPin(handle, owner).operation_id !== plan.operation_id) invalidStartedSidecarPublication();
+    assertCurrent();
+  } };
+  writeAtomic(file, content, true, { [STARTED_SIDECAR_STAGING]: staging });
+}
+function makeInterruptionTerminal(cwd, basis, target, begin, first, index, at) {
+  const uninvoked = uninvokedSingleInterruption(basis), invoked = invokedSingleInterruption(basis);
+  const safety = basis.safety[index], role = index === 0 ? 'original' : 'successor';
+  const typed = safety.started_sidecar_phase_clock === STARTED_SIDECAR_PHASE_CLOCK;
+  const stateBytes = typed ? readStartedSidecarFile(cwd, forgeState.statePath(cwd, basis.milestone)) : undefined;
+  const tx = uninvoked || invoked ? makeTransaction(cwd, { milestone: basis.milestone,
+    result: uninvoked ? { status: 'cancelled', reason_code: 'owner-stopped-uninvoked-begin', output: {
+      administrative_interruption: true, worker_result: 'not-invoked', artifacts_accepted: false, provider_called: false } }
+      : invokedInterruptionResult(safety),
+    state_patch: { active_slice: first.after.state.active_slice,
+      active_task: begin.unit.type === 'execute-task' ? begin.unit.id : '\u2014', owner: null } },
+  'expired-safe', begin.unit, target.terminal_key, INTERRUPTED_OWNER_TOKEN, begin.lease_generation, begin.host_runtime, at, { stateBytes })
+    : makeTransaction(cwd, { milestone: basis.milestone,
+      result: { status: 'failed', reason_code: 'owner-stopped-unverified-lineage', output: {
+        administrative_interruption: true, worker_result: 'unverified', artifacts_accepted: false, provider_called: 'unknown' } },
+      state_patch: { phase: 'blocked', active_slice: first.after.state.active_slice, active_task: '\u2014', owner: null } },
+    'fail', begin.unit, target.terminal_key, INTERRUPTED_OWNER_TOKEN, begin.lease_generation, begin.host_runtime, at);
+  // These are target namespace fields, never an adopted credential.
+  tx.owner_digest = begin.owner_digest;
+  tx.owner_interruption = { operation_id: basis.operation_id, target_begin: begin.idempotency_key,
+    manifest_sha256: sha(basis), role, actor: clone(basis.actor) };
+  if (safety.started_sidecar_attempt) {
+    if (safety.started_sidecar_phase_clock !== undefined) tx.started_sidecar_phase_clock = safety.started_sidecar_phase_clock;
+    const events = eventsFile(cwd, basis.milestone);
+    const stateOptions = { at: tx.created_at };
+    if (typed) {
+      tx.started_sidecar_event_sequence = parseEvents(events, readStartedSidecarFile(cwd, events)?.toString('utf8') || '').length + 1;
+      tx.after.prepared_state = forgeState.prepareUpdateFieldsFromBytes(cwd, tx.milestone, tx.after.state_patch,
+        stateBytes, stateOptions);
+    } else {
+      tx.started_sidecar_event_sequence = readEvents(events).length + 1;
+      tx.after.prepared_state = forgeState.prepareUpdateFields(cwd, tx.milestone, tx.after.state_patch, stateOptions);
+    }
+  }
+  if (role === 'original' && !uninvoked && !invoked) tx.terminal_failure = { kind: 'owner-interruption', begin_key: begin.idempotency_key,
+    begin_checksum: sha(begin), slice: begin.after.state.active_slice,
+    safety: { ...safety, pending_questions: ownerInterruptionQuestions(basis) } };
+  return tx;
+}
 function settleInterruptedLineage(cwd, handle, options) {
   const held = forgeRuns.assertOwnerInterruptionAuthority(handle, cwd), input = object(options.lineage, 'lineage');
   const operationId = ownerInterruptionIdentity(held.record.id, held.expectedRecordSha256, input);
@@ -2896,6 +3376,9 @@ function settleInterruptedLineage(cwd, handle, options) {
   const sessionLocks = { runId: held.record.id, sessionId: held.record.session_id, currentSessionId: held.actor.sessionId, now: options.now };
   const lockInventory = require('./forge-filelock').interruptedSessionLocks(cwd, sessionLocks);
   if (!lockInventory.ok) throw new ControllerError('owner-resume-file-lock-present', 'unreconciled file lock: ' + lockInventory.foreign.join(', '));
+  if (options.startedSidecarObservation !== undefined && lockInventory.locks.length) {
+    throw new ControllerError('owner-resume-file-lock-present', 'unreconciled file-lock state blocks the started sidecar terminal');
+  }
   const leaseFiles = roster.map(row => path.basename(forgeLease.leaseFile(cwd, row.unit.key)));
   const leaseDir = forgeLease.leasesDir(cwd);
   if (fs.existsSync(leaseDir) && (fs.lstatSync(leaseDir).isSymbolicLink() || fs.readdirSync(leaseDir).some(name => !leaseFiles.includes(name)))) throw new ControllerError('owner-resume-lease-present', 'foreign/unknown lease blocks interruption');
@@ -2925,9 +3408,12 @@ function settleInterruptedLineage(cwd, handle, options) {
   }
   const proofs = inspectInterruptionTargets(cwd, handle, basis, options);
   forgeRuns.bindOwnerInterruptionAuthority(handle, cwd, basis);
+  const typedMutex = options.startedSidecarObservation && require('./forge-interrupted-sidecar-recovery')
+    .publicationMutexAuthority(options.startedSidecarObservation, cwd);
   // Validate EVERY target before writing any intent or releasing the first lease.
   for (const target of basis.targets) {
-    const checked = forgeLease.withTerminalGuard(cwd, target.unit, guard => forgeLease.inspectInterrupted(guard, handle, cwd, target.unit));
+    const checked = forgeLease.withTerminalGuard(cwd, target.unit, guard => forgeLease.inspectInterrupted(guard, handle, cwd, target.unit),
+      { publicationMutex: typedMutex, slot: 1 });
     if (!checked.ok) throw new ControllerError('lease-owner-mismatch', checked.reason);
   }
   if (!basis.safety) basis.safety = proofs;
@@ -2937,56 +3423,76 @@ function settleInterruptedLineage(cwd, handle, options) {
     const archived = require('./forge-filelock').archiveInterruptedSessionLock(cwd, lock, sessionLocks, handle, basis.targets.at(-1).unit);
     if (!archived.ok) throw new ControllerError('owner-resume-file-lock-present', 'file lock changed during interruption: ' + lock.name);
   }
-  if (!fs.existsSync(file)) { writeAtomic(file, basis); fail(options, 'owner-interruption-after-manifest'); }
+  const typed = basis.safety[0].started_sidecar_phase_clock === STARTED_SIDECAR_PHASE_CLOCK;
+  const sidecarProof = options.startedSidecarObservation;
+  const recovery = sidecarProof === undefined ? null : require('./forge-interrupted-sidecar-recovery');
+  const pinnedPlan = recovery?.assertPublicationPin(sidecarProof, cwd, { allowUnassigned: true });
+  if (typed ? !recovery || !pinnedPlan && fs.existsSync(file) : pinnedPlan) invalidStartedSidecarPublication();
+  if (!typed && !fs.existsSync(file)) { writeAtomic(file, basis); fail(options, 'owner-interruption-after-manifest'); }
   for (let i = basis.targets.length - 1; i >= 0; i--) {
     const target = basis.targets[i], begin = roster[i];
     const output = forgeLease.withTerminalGuard(cwd, target.unit, guard => {
       let tx = lookupRecord(cwd, 'transaction', target.terminal_key);
+      const started = basis.safety[i].started_sidecar_attempt;
+      const phaseClock = started ? basis.safety[i].started_sidecar_phase_clock : undefined;
+      const writeOptions = typed ? { ...options,
+        [STARTED_SIDECAR_STAGING]: startedSidecarStaging(cwd, basis, target, handle, guard, sidecarProof),
+      } : options;
       const check = () => {
         forgeRuns.assertOwnerInterruptionAuthority(handle, cwd, target.unit);
-        inspectInterruptionTargets(cwd, handle, basis, options);
+        inspectInterruptionTargets(cwd, handle, basis, options, guard);
         const checked = forgeLease.inspectInterrupted(guard, handle, cwd, target.unit);
         if (!checked.ok) throw new ControllerError('lease-owner-mismatch', checked.reason);
       };
       check();
+      if (typed) {
+        const existingIntent = tx;
+        if (existingIntent && !pinnedPlan) invalidStartedSidecarPublication();
+        tx ||= makeInterruptionTerminal(cwd, basis, target, begin, first, i,
+          pinnedPlan ? Date.parse(pinnedPlan.terminal_created_at) : nowOf(options));
+        const plan = startedSidecarPublicationPlan(cwd, basis, target, tx);
+        if (pinnedPlan) {
+          if (sha(plan) !== sha(pinnedPlan)) invalidStartedSidecarPublication();
+        } else {
+          check();
+          const mutex = ownerActivityLocks.get(path.resolve(cwd));
+          const { registryLockEffects } = forgeRuns.assertOwnerInterruptionAuthority(handle, cwd);
+          const lockEffects = startedSidecarLockEffects(cwd, mutex, registryLockEffects, guard, target.unit);
+          recovery.sealPublication(sidecarProof, plan, { lock_effects: lockEffects });
+          if (sha(recovery.assertPublicationPin(sidecarProof, cwd)) !== sha(plan)) invalidStartedSidecarPublication();
+          fail(options, 'owner-interruption-after-publication-seal');
+        }
+        check();
+        if (!fs.existsSync(file)) {
+          readStartedSidecarEffects(cwd, sidecarProof);
+          writeAtomic(file, basis, false, writeOptions); fail(options, 'owner-interruption-after-manifest');
+        }
+        if (!existingIntent) {
+          saveTransaction(cwd, tx, Date.parse(tx.created_at), writeOptions);
+          fail(options, 'owner-interruption-after-intent');
+        }
+      }
       if (!tx) {
         // Issue 550: a lone begin whose dispatch never started produced no worker
         // output. It is released as expired-safe (not a failure needing a linked
         // entry), so the unit returns to ordinary selection with a normal begin.
-        // A lone begin invoked by the stopped owner (receiptless, unverified) is
-        // released the same way only with the live reentry authorization recorded
-        // in the manifest; nothing it wrote is accepted as delivery.
-        const uninvoked = uninvokedSingleInterruption(basis), invoked = invokedSingleInterruption(basis);
-        tx = uninvoked || invoked ? makeTransaction(cwd, { milestone: basis.milestone,
-          result: uninvoked ? { status: 'cancelled', reason_code: 'owner-stopped-uninvoked-begin', output: {
-            administrative_interruption: true, worker_result: 'not-invoked', artifacts_accepted: false, provider_called: false } }
-            : { status: 'cancelled', reason_code: 'owner-stopped-unverified-begin', output: {
-            administrative_interruption: true, worker_result: 'unverified', artifacts_accepted: false, provider_called: 'unknown',
-            reentry_authorization_reference: basis.safety[0].reentry_authorization_reference } },
-          state_patch: { active_slice: first.after.state.active_slice,
-            active_task: begin.unit.type === 'execute-task' ? begin.unit.id : '\u2014', owner: null } },
-        'expired-safe', begin.unit, target.terminal_key, 'administrative-interruption-not-an-old-owner-token',
-        begin.lease_generation, begin.host_runtime, nowOf(options))
-          : makeTransaction(cwd, { milestone: basis.milestone,
-          result: { status: 'failed', reason_code: 'owner-stopped-unverified-lineage', output: {
-            administrative_interruption: true, worker_result: 'unverified', artifacts_accepted: false, provider_called: 'unknown' } },
-          state_patch: { phase: 'blocked', active_slice: first.after.state.active_slice, active_task: '\u2014', owner: null } },
-        'fail', begin.unit, target.terminal_key, 'administrative-interruption-not-an-old-owner-token',
-        begin.lease_generation, begin.host_runtime, nowOf(options));
-        // These are TARGET namespace fields for closing the old begin, not an
-        // adopted credential. The actual actor and trust mechanism are separate.
-        tx.owner_digest = begin.owner_digest;
-        tx.owner_interruption = { operation_id: operationId, target_begin: begin.idempotency_key,
-          manifest_sha256: sha(basis), role: i === 0 ? 'original' : 'successor', actor: clone(basis.actor) };
-        if (i === 0 && !uninvoked && !invoked) tx.terminal_failure = { kind: 'owner-interruption', begin_key: begin.idempotency_key,
-          begin_checksum: sha(begin), slice: begin.after.state.active_slice,
-          safety: { ...basis.safety[i], pending_questions: ownerInterruptionQuestions(basis) } };
-        saveTransaction(cwd, tx, nowOf(options), options); fail(options, 'owner-interruption-after-intent');
+        // A lone invoked begin needs the live reentry authorization recorded in
+        // the manifest. The started sidecar variant additionally pins custody and
+        // reconciliation. No worker artifacts are accepted by this disposition.
+        tx = makeInterruptionTerminal(cwd, basis, target, begin, first, i, nowOf(options));
+        if (started) check();
+        saveTransaction(cwd, tx, nowOf(options), options);
+        fail(options, 'owner-interruption-after-intent');
       }
       if (tx.owner_interruption?.operation_id !== operationId || tx.owner_interruption.manifest_sha256 !== sha(basis)) throw new ControllerError('record-conflict', 'interruption terminal differs');
-      if (tx.phase === 'intent') { check(); publishResult(cwd, tx.result); setPhase(cwd, tx, 'result-published', options); }
-      if (tx.phase === 'result-published') { check(); publishEvent(cwd, tx.milestone, tx.event); setPhase(cwd, tx, 'event-published', options); }
-      if (tx.phase === 'event-published') { check(); publishBoundary(cwd, tx.boundary); setPhase(cwd, tx, 'boundary-pending', options); }
+      // Every started-sidecar phase can be reconstructed from the same intent
+      // after a restart, regardless of the new caller's clock.
+      const phaseOptions = phaseClock === STARTED_SIDECAR_PHASE_CLOCK
+        ? { ...writeOptions, now: () => Date.parse(tx.created_at) } : options;
+      const publisherOptions = typed ? phaseOptions : undefined;
+      if (tx.phase === 'intent') { check(); publishResult(cwd, tx.result, publisherOptions); setPhase(cwd, tx, 'result-published', phaseOptions); }
+      if (tx.phase === 'result-published') { check(); publishEvent(cwd, tx.milestone, tx.event, publisherOptions); setPhase(cwd, tx, 'event-published', phaseOptions); }
+      if (tx.phase === 'event-published') { check(); publishBoundary(cwd, tx.boundary, publisherOptions); setPhase(cwd, tx, 'boundary-pending', phaseOptions); }
       if (tx.phase === 'boundary-pending') {
         check(); const current = logicalState(forgeState.read(cwd, begin.milestone));
         for (const key of Object.keys(tx.after.state_patch)) {
@@ -2994,16 +3500,20 @@ function settleInterruptedLineage(cwd, handle, options) {
             && stableStringify(current[key]) !== stableStringify(tx.before.state[key])
             && stableStringify(current[key]) !== stableStringify(tx.after.state[key])) throw new ControllerError('state-successor-conflict', 'administrative STATE patch conflicts with current state');
         }
-        publishState(cwd, tx); setPhase(cwd, tx, 'state-published', options);
+        publishState(cwd, tx, publisherOptions); setPhase(cwd, tx, 'state-published', phaseOptions);
       }
-      if (tx.phase === 'state-published') { check(); setPhase(cwd, tx, 'lease-release-pending', options); }
-      if (tx.phase === 'lease-release-pending') { check(); const released = forgeLease.releaseInterrupted(guard, handle, cwd, target.unit);
-        if (!released.ok) throw new ControllerError('lease-owner-mismatch', released.reason); setPhase(cwd, tx, 'lease-released', options); }
-      if (tx.phase === 'lease-released') { check(); tx.boundary.handoff_ready = true; tx.boundary.committed_at = iso(nowOf(options));
-        publishBoundary(cwd, tx.boundary); setPhase(cwd, tx, 'boundary-ready', options); }
-      if (tx.phase === 'boundary-ready') { check(); setPhase(cwd, tx, 'committed', options); }
+      if (tx.phase === 'state-published') { check(); setPhase(cwd, tx, 'lease-release-pending', phaseOptions); }
+      if (tx.phase === 'lease-release-pending') {
+        check();
+        const released = forgeLease.releaseInterrupted(guard, handle, cwd, target.unit,
+          phaseClock === STARTED_SIDECAR_PHASE_CLOCK ? sidecarProof : undefined);
+        if (!released.ok) throw new ControllerError('lease-owner-mismatch', released.reason); setPhase(cwd, tx, 'lease-released', phaseOptions); }
+      if (tx.phase === 'lease-released') { check(); tx.boundary.handoff_ready = true;
+        tx.boundary.committed_at = started ? tx.created_at : iso(nowOf(options));
+        publishBoundary(cwd, tx.boundary, publisherOptions); setPhase(cwd, tx, 'boundary-ready', phaseOptions); }
+      if (tx.phase === 'boundary-ready') { check(); setPhase(cwd, tx, 'committed', phaseOptions); }
       return { ok: true };
-    });
+    }, { publicationMutex: typedMutex, slot: 2 });
     if (!output.ok) throw new ControllerError('lease-owner-mismatch', output.reason);
   }
   fail(options, 'owner-interruption-before-owner-transfer');
@@ -3924,13 +4434,16 @@ module.exports = {
   consumeFailure, reenter, failureProjection, validateLinkedEntry, validateTerminalLinkedEntry, inspectHistoricalLinkedEntry, recordChecksum, sliceClosure,
   // Issue 343 U5: the controller-terminal seam of a batch member's serial consolidation.
   prepareBatchTerminal, commitBatchTerminal,
-  settleInterruptedLineage, verifyOwnerInterruption, pendingOwnerInterruptions, ownerInterruptionIdentity,
+  settleInterruptedLineage, verifyOwnerInterruption, pendingOwnerInterruptions, ownerInterruptionIdentity, writeStartedSidecarRegistry,
   ownerInterruptionQuestions, archiveOwnerInterruptionWitnesses,
   dependencies: { forgeState, forgeRuns, forgePrefs, forgeRuntime, forgeIds, forgeLease },
 };
 // Issue 440 (S02/T06): exported non-enumerable so the pinned public inventory
 // (Object.keys of this module) stays byte-identical until its owner re-pins it.
 Object.defineProperties(module.exports, {
+  interruptionLockEffects: { value: interruptionLockEffects, enumerable: false },
+  readStartedSidecarEffects: { value: readStartedSidecarEffects, enumerable: false },
+  revalidateStartedSidecarInterruption: { value: (cwd, handle, basis, options) => inspectInterruptionTargets(cwd, handle, basis, options), enumerable: false },
   verifyInterruptedClaimBoundary: { value: verifyInterruptedClaimBoundary, enumerable: false },
   hasPendingInvokedReentry: { value: (cwd, milestone) => pendingInvokedReentry(cwd, milestone) !== null, enumerable: false },
   ATTEMPT_SUCCESSOR_CODES: { value: ATTEMPT_SUCCESSOR_CODES, enumerable: false },

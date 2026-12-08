@@ -127,21 +127,177 @@ for(const [key,value] of Object.entries({HOME:lab,USERPROFILE:lab,CODEX_HOME:pat
 const windows=require('./forge-owner-transport-window'),execution=require('./forge-task-execution'),runs=require('./forge-runs');
 const session='hook-window-fixture-'+process.pid;
 runs.add(owner,{id:'T-20261115000000-hook',kind:'task',host_runtime:'claude',session_id:session});
+const legacyState=path.join(owner,'.gsd','STATE.md'),legacyBackup=path.join(owner,'.gsd','STATE.pre-compact.md');
+const legacySignal=path.join(owner,'.gsd','forge','compact-signal.json');
+const scopedSignal=path.join(owner,'.gsd','forge',`compact-signal-${session}.json`);
+fs.writeFileSync(legacyState,'# Original STATE\n');
+const compactEnv={...process.env,FORGE_CLAUDE_OWNER_SOURCE:'claude-sessionstart-env-v1',FORGE_CLAUDE_OWNER_SESSION_ID:session};
+const compactHook=(phase, directory=owner)=>{
+ const hook=cp.spawnSync(process.execPath,[path.join(__dirname,'forge-hook.js'),phase],{cwd:directory,
+  input:JSON.stringify({cwd:directory,session_id:session}),env:compactEnv,encoding:'utf8',windowsHide:true,timeout:20000});
+ assert.equal(hook.status,0,hook.error?.message||hook.stderr);
+};
+const compactCli=(mode,identity,value,env=compactEnv)=>{
+ const args=[path.join(__dirname,'forge-owner-transport-window.js'),mode,owner,identity];
+ if(value!==undefined)args.push(value);
+ const child=cp.spawnSync(process.execPath,args,{env,encoding:'utf8',windowsHide:true,timeout:20000});
+ assert.ifError(child.error);
+ return {status:child.status,result:JSON.parse(child.stdout)};
+};
+const peek=()=>compactCli('--peek-compact',session).result;
+const ack=sha=>compactCli('--ack-compact',session,sha);
+const evidenceHook=()=>{
+ const fired=cp.spawnSync(process.execPath,[path.join(__dirname,'forge-hook.js'),'post'],{cwd:owner,input:JSON.stringify({
+  cwd:owner,session_id:session,tool_name:'Bash',tool_input:{command:'echo synthetic'},tool_response:{success:true},
+ }),encoding:'utf8',windowsHide:true,timeout:20000,env:{...compactEnv,APPDATA:path.join(lab,'appdata')}});
+ assert.equal(fired.status,0,fired.error?.message||fired.stderr);
+};
 const before=execution.protectedSnapshot(owner),cap=windows.open(owner,{kind:'artifact-preparation',task_id:'T-20261115000000-hook',dispatch_id:'hook-fixture',request_sha256:'a'.repeat(64)});
 try{
  const seen=windows.observed(owner);
- const fired=cp.spawnSync(process.execPath,[path.join(__dirname,'forge-hook.js'),'post'],{cwd:owner,input:JSON.stringify({cwd:owner,session_id:session,tool_name:'Bash',tool_input:{command:'echo synthetic'},tool_response:{success:true}}),encoding:'utf8',windowsHide:true,timeout:20000,env:{...process.env,HOME:lab,USERPROFILE:lab,APPDATA:path.join(lab,'appdata'),FORGE_HOME:path.join(lab,'home')}});
- assert.equal(fired.status,0,fired.stderr);
+ evidenceHook();
  assert.deepEqual(execution.protectedSnapshot(owner),before);
  const dir=path.join(windows.controlRoot(owner),'hook-evidence',seen.sha256),names=fs.readdirSync(dir);
  assert.equal(names.length,1);const row=JSON.parse(fs.readFileSync(path.join(dir,names[0]),'utf8').trim());assert.equal(row.tool,'Bash');
  assert.equal(windows.observed(owner).sha256,seen.sha256,'hook cannot release or change window');
  assert.throws(()=>windows.appendHookEvidence(owner,'../escape.jsonl','{}'),/hook-evidence-path-invalid/);
  assert.throws(()=>windows.appendHookEvidence(owner,names[0],'{}\n{}'),/hook-evidence-record-invalid/);
+ compactHook('pre-compact');compactHook('post-compact');
+ assert.deepEqual(execution.protectedSnapshot(owner),before,'both compact hooks leave the protected owner unchanged');
+ const privateCompaction=path.join(windows.controlRoot(owner),'hook-compaction',crypto.createHash('sha256').update(JSON.stringify(session)).digest('hex'));
+ assert.deepEqual(fs.readFileSync(path.join(privateCompaction,'STATE.pre-compact.md')),fs.readFileSync(legacyState));
+ const firstCompact=peek();
+ assert.equal(firstCompact.signal.session_id,session);
+ const wrongOwner=compactCli('--ack-compact',session+'-other',firstCompact.sha256);
+ assert.equal(wrongOwner.status,1);assert.equal(wrongOwner.result.reason_code,'compact-channel-session-unobserved');
+ assert.equal(windows.recordCompactSignal(owner,{...firstCompact.signal,worker:'newer-in-the-same-tick'}).deferred,true);
+ const secondCompact=peek();
+ assert.notEqual(secondCompact.sha256,firstCompact.sha256);
+ assert.equal(secondCompact.signal.worker,'newer-in-the-same-tick');
+ assert.deepEqual(ack(firstCompact.sha256).result,{acknowledged:false});
+ assert.equal(peek().sha256,secondCompact.sha256);
+ assert.deepEqual(ack(secondCompact.sha256).result,{acknowledged:true});
+ assert.equal(peek(),null);
+ assert.deepEqual(execution.protectedSnapshot(owner),before);
  const rogue=path.join(owner,'.gsd','rogue.txt');fs.writeFileSync(rogue,'unauthorized');
  assert.throws(()=>execution.assertProtected(owner,before),/execution-protected-metadata/);fs.unlinkSync(rogue);
  windows.close(cap,c=>({challenge_sha256:crypto.createHash('sha256').update(JSON.stringify(c)).digest('hex'),joined:true,possible_writers:0,reference:'actual hook process closed; synchronous fixture has no remaining writers'}));
  assert.equal(windows.observed(owner),null);assert(fs.existsSync(path.join(dir,names[0])),'private observation survives settlement without owner replay');
+ windows.open(owner,{kind:'artifact-preparation',task_id:'T-20261115000000-hook',dispatch_id:'hook-recover-fixture',request_sha256:'b'.repeat(64)});
+ const orphan=windows.observed(owner);
+ const joined=challenge=>({challenge_sha256:crypto.createHash('sha256').update(JSON.stringify(challenge)).digest('hex'),
+  joined:true,possible_writers:0,reference:'synchronous fixture has no remaining writers'});
+ const {lock:publication}=require('./forge-artifact-reconciliation'),guard=publication({owner});
+ try{
+  assert.throws(()=>windows.withPublicationContext(owner,{},()=>windows.recover(owner,orphan,joined)),
+   {code:'reconciliation-lock-handle-required'});
+  assert.equal(windows.observed(owner).sha256,orphan.sha256);
+  assert.equal(windows.withPublicationContext(owner,guard,()=>windows.recover(owner,orphan,joined)).recovered,true);
+  assert.equal(windows.observed(owner),null);
+  publication.assertGuard(owner,guard);
+  compactHook('pre-compact');compactHook('post-compact');
+  const fenced=peek();assert(fenced,'a live publication fence also defers without a logical window');
+  assert.equal(windows.recordCompactSignal(owner,fenced.signal,guard).deferred,true);
+  assert.throws(()=>windows.recordCompactSignal(owner,fenced.signal,{}),{code:'reconciliation-lock-handle-required'});
+  assert.deepEqual(ack(peek().sha256).result,{acknowledged:true});
+  assert.deepEqual(execution.protectedSnapshot(owner),before);
+ }finally{guard.release();}
+ const opening=require('./forge-lock').acquireSync(windows.controlRoot(owner),'owner-transport-window',
+  {allowStaleRecovery:false,retries:1});
+ try{
+  assert.throws(()=>windows.observed(owner),{code:'owner-window-unmeasured'});
+  const updatedState=Buffer.from('# STATE during window opening\n');
+  fs.writeFileSync(legacyState,updatedState);
+  try{
+   const duringOpening=execution.protectedSnapshot(owner);
+   compactHook('pre-compact');compactHook('post-compact');
+   assert.deepEqual(execution.protectedSnapshot(owner),duringOpening);
+   assert.deepEqual(fs.readFileSync(path.join(privateCompaction,'STATE.pre-compact.md')),updatedState);
+   const pending=peek();assert(pending,'the compact signal survives an incomplete window');
+   assert.equal(pending.signal.session_id,session);
+   assert.deepEqual(ack(pending.sha256).result,{acknowledged:true});
+  }finally{fs.writeFileSync(legacyState,'# Original STATE\n');}
+ }finally{opening.release();}
+ const codexEnv={...compactEnv,CODEX_THREAD_ID:session,FORGE_CLAUDE_OWNER_SOURCE:'',FORGE_CLAUDE_OWNER_SESSION_ID:''};
+ assert.deepEqual(compactCli('--peek-compact',session,undefined,codexEnv),{status:0,result:null});
+ const otherCodex=compactCli('--peek-compact',session+'-other',undefined,codexEnv);
+ assert.equal(otherCodex.status,1);assert.equal(otherCodex.result.reason_code,'compact-channel-session-unobserved');
+ const openRetainedWindow=dispatch=>windows.open(owner,{kind:'unit-execution',coordination:'observed-host-session-v1',task_id:'M001',
+  dispatch_id:dispatch,request_sha256:'a'.repeat(64),unit_key:'execute-task/T01',
+  lease_generation:'fixture-held-generation',owner_token_sha256:'b'.repeat(64),lease_deadline_at:Date.now()+60000});
+ openRetainedWindow('retained-recovery-fixture');
+ const retained=windows.observed(owner), scope={operation_id:'c'.repeat(64),binding_sha256:retained.sha256};
+ const marker=path.join(windows.controlRoot(owner),'retained-sidecar-recovery.json');
+ const foreign={...scope,operation_id:'d'.repeat(64)};
+ const mismatch={code:'retained-sidecar-recovery-marker-conflict'};
+ let markerBytes;
+ const withPublication=work=>{
+  const acquired=publication({owner});
+  try{return work(acquired);}finally{acquired.release();}
+ };
+ withPublication(acquired=>{
+  assert.throws(()=>windows.markRetainedSidecarRecovery(owner,scope,{}),{code:'reconciliation-lock-handle-required'});
+  assert.throws(()=>windows.markRetainedSidecarRecovery(owner,{...scope,binding_sha256:'f'.repeat(64)},acquired),
+   {code:'retained-sidecar-recovery-marker-window-mismatch'});
+  assert(!fs.existsSync(marker));
+  assert.deepEqual(windows.markRetainedSidecarRecovery(owner,scope,acquired),{marked:true,existing:false});
+  markerBytes=fs.readFileSync(marker);
+  assert.deepEqual(windows.readRetainedSidecarRecovery(owner,acquired),scope);
+  assert.throws(()=>windows.markRetainedSidecarRecovery(owner,foreign,acquired),mismatch);
+  assert.deepEqual(fs.readFileSync(marker),markerBytes);
+  assert.equal(windows.withPublicationContext(owner,acquired,()=>windows.recover(owner,retained,joined)).recovered,true);
+ });
+ assert.equal(windows.observed(owner),null);
+ compactHook('pre-compact');compactHook('post-compact');evidenceHook();
+ assert.deepEqual(execution.protectedSnapshot(owner),before);
+ assert(fs.readdirSync(path.join(windows.controlRoot(owner),'hook-evidence',retained.sha256)).includes(names[0]));
+ assert.deepEqual(ack(peek().sha256).result,{acknowledged:true});
+ assert.equal(windows.withMutation(owner,()=>true),true,'a hook deferral marker is not a mutation gate');
+ withPublication(acquired=>{
+  assert.deepEqual(windows.markRetainedSidecarRecovery(owner,scope,acquired),{marked:true,existing:true});
+  assert.throws(()=>windows.clearRetainedSidecarRecovery(owner,foreign,acquired),mismatch);
+  assert.deepEqual(fs.readFileSync(marker),markerBytes);
+  assert.deepEqual(windows.clearRetainedSidecarRecovery(owner,scope,acquired),{cleared:true});
+  assert.equal(windows.readRetainedSidecarRecovery(owner,acquired),null);
+  assert.throws(()=>windows.markRetainedSidecarRecovery(owner,scope,acquired),
+   {code:'retained-sidecar-recovery-marker-window-mismatch'});
+  fs.writeFileSync(marker,'{"incomplete":');
+  assert.throws(()=>windows.clearRetainedSidecarRecovery(owner,scope,acquired),{code:'retained-sidecar-recovery-marker-invalid'});
+ });
+ compactHook('pre-compact');compactHook('post-compact');evidenceHook();
+ assert.deepEqual(execution.protectedSnapshot(owner),before);
+ assert(fs.readdirSync(path.join(windows.controlRoot(owner),'hook-evidence','retained-sidecar-recovery-unmeasured')).includes(names[0]));
+ assert.deepEqual(ack(peek().sha256).result,{acknowledged:true});
+ assert.equal(fs.readFileSync(marker,'utf8'),'{"incomplete":');
+ withPublication(()=>fs.unlinkSync(marker));
+ const newCap=openRetainedWindow('retained-recovery-next-fixture');
+ const nextScope={...foreign,binding_sha256:windows.observed(owner).sha256};
+ withPublication(acquired=>{
+  assert.deepEqual(windows.markRetainedSidecarRecovery(owner,nextScope,acquired),{marked:true,existing:false});
+  assert.throws(()=>windows.clearRetainedSidecarRecovery(owner,scope,acquired),mismatch);
+  assert.deepEqual(windows.readRetainedSidecarRecovery(owner,acquired),nextScope);
+  assert.deepEqual(windows.clearRetainedSidecarRecovery(owner,nextScope,acquired),{cleared:true});
+ });
+ windows.close(newCap,joined);
+ console.log('PASS retained Sidecar marker independently defers compact and evidence hooks after original window retirement');
+ compactHook('pre-compact');compactHook('post-compact');
+ assert.deepEqual(fs.readFileSync(legacyBackup),fs.readFileSync(legacyState));
+ assert.deepEqual(fs.readFileSync(scopedSignal),fs.readFileSync(legacySignal));
+ const normal=peek();assert.equal(normal.signal.session_id,session);
+ assert.deepEqual(compactCli('--peek-compact',session,undefined,codexEnv),{status:0,result:normal});
+ assert.deepEqual(compactCli('--ack-compact',session,normal.sha256,codexEnv),{status:0,result:{acknowledged:true}});
+ assert.equal(peek(),null);
+ assert(!fs.existsSync(scopedSignal));assert(!fs.existsSync(legacySignal));
+ const legacyOwner=path.join(lab,'legacy-owner'),legacyForge=path.join(legacyOwner,'.gsd','forge');
+ fs.mkdirSync(legacyForge,{recursive:true});
+ fs.writeFileSync(path.join(legacyOwner,'.gsd','STATE.md'),'# Legacy project\n');
+ fs.writeFileSync(path.join(legacyForge,'auto-mode.json'),JSON.stringify({active:true,worker:'legacy-worker'}));
+ compactHook('post-compact',legacyOwner);
+ const legacyBytes=fs.readFileSync(path.join(legacyForge,'compact-signal.json'));
+ assert.deepEqual(fs.readFileSync(path.join(legacyForge,`compact-signal-${session}.json`)),legacyBytes);
+ const legacyPayload=JSON.parse(legacyBytes);
+ assert.deepEqual(legacyPayload,{recovered_at:legacyPayload.recovered_at,milestone:null,worker:'legacy-worker',session_id:session});
+ console.log('PASS compact hooks defer under actual fences and acknowledge exact same-session signals without losing the legacy channel');
  console.log('PASS actual PostToolUse hook defers private telemetry, preserves protected owner/join, rejects unrelated writes and invalid paths');
 
  // Routing-only transport controls. The copied Core doubles return no live

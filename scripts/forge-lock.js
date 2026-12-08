@@ -14,6 +14,21 @@ const DEFAULT_BACKOFF_MAX = 300;
 // Keep the original Error object and diagnostics untouched.
 const initialMkdirRefusals = new WeakSet();
 const ownedHandles = new WeakMap();
+const publicationAuthorities = new WeakMap();
+const publicationHandles = new WeakMap();
+const PUBLICATION_MUTEX = 'retained-publication-v1';
+const PUBLICATION_TOKEN = `${PUBLICATION_MUTEX}-`;
+const PUBLICATION_METADATA_FIELDS = ['name', 'generation', 'owner_token', 'acquired_at', 'renewed_at',
+  'ttl_ms', 'holder_pid', 'holder_run_id', 'mutex_protocol'].join(',');
+const publicationRole = name => name === 'unit-controller-transactions' ? 'controller'
+  : name === 'runs-ownership' ? 'registry'
+    : typeof name === 'string' && name.length === 59 && /^unit-lease-[a-f0-9]{48}$/.test(name) ? 'lease' : null;
+const publicationPathRole = directory => {
+  const name = path.basename(directory);
+  return publicationRole(process.platform === 'win32' ? name.toLowerCase().replace(/\.+$/, '') : name);
+};
+const isPublicationMutex = meta => meta?.mutex_protocol === PUBLICATION_MUTEX
+  || typeof meta?.owner_token === 'string' && meta.owner_token.startsWith(PUBLICATION_TOKEN);
 
 function locksDir(cwd, opts = {}) {
   if (opts.processDirectory === undefined) return path.join(cwd, '.gsd', '.locks');
@@ -62,6 +77,9 @@ function removeTree(dir) { try { fs.rmSync(dir, { recursive: true, force: true, 
 // old release callback fail before any directory is renamed, avoiding ABA.
 function stealIfStale(lockDir, ttlMs, now) {
   const meta = readMetadata(lockDir);
+  // At these process-only paths an anonymous age-based move can race a
+  // complete publication mutex taking the place of a retiring legacy lock.
+  if (isPublicationMutex(meta) || !meta?.owner_token && publicationPathRole(lockDir)) return false;
   const persistedTtl = meta && Number.isFinite(Number(meta.ttl_ms)) ? Number(meta.ttl_ms) : ttlMs;
   const age = meta && Number.isFinite(meta.renewed_at) ? now - meta.renewed_at : lockAge(lockDir, now);
   if (age === null || age <= persistedTtl) return false;
@@ -80,7 +98,7 @@ function stealIfStale(lockDir, ttlMs, now) {
 // PID remains busy. Claim the exact owner's marker before moving its directory.
 function recoverDeadProcess(lockDir) {
   const meta = readMetadata(lockDir);
-  if (!meta || !Number.isSafeInteger(meta.holder_pid) || meta.holder_pid <= 0
+  if (isPublicationMutex(meta) || !meta || !Number.isSafeInteger(meta.holder_pid) || meta.holder_pid <= 0
       || !/^[A-Za-z0-9._-]{1,160}$/.test(meta.owner_token || '') || !meta.generation) return false;
   try { process.kill(meta.holder_pid, 0); return false; }
   catch (error) { if (error.code !== 'ESRCH') return false; }
@@ -190,15 +208,249 @@ function acquireSync(cwd, name, opts) {
   error.code = 'LOCK_BUSY';
   throw error;
 }
+
+function publicationError(code) { return Object.assign(new Error(`forge-lock: ${code}`), { code }); }
+const publicationSha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const publicationIdentity = stat => Object.freeze({ device: String(stat.dev), file: String(stat.ino), birth: String(stat.birthtimeNs) });
+const samePublicationIdentity = (a, b) => a.device === b.device && a.file === b.file && a.birth === b.birth;
+
+function publicationDirectory(directory) {
+  const stat = fs.lstatSync(directory, { bigint: true });
+  if (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(directory, fs.realpathSync.native(directory))) {
+    throw publicationError('publication-mutex-unsafe-directory');
+  }
+  return stat;
+}
+
+function publicationPathExists(file) {
+  try { fs.lstatSync(file); return true; }
+  catch (error) { if (error.code !== 'ENOENT') throw error; return false; }
+}
+
+function assertPublicationRoots(state) {
+  for (const [directory, before] of state.directories) {
+    if (!samePublicationIdentity(before, publicationIdentity(publicationDirectory(directory)))) {
+      throw publicationError('publication-mutex-directory-changed');
+    }
+  }
+}
+
+function assertPublicationAuthority(state) {
+  if (state.assertCurrent() !== true) throw publicationError('publication-mutex-authority-required');
+  assertPublicationRoots(state);
+}
+
+// This is an internal adapter boundary. The live keeper/owner adapter supplies
+// assertion, pinning, and an OS-level no-replace directory move. The generic
+// lock API/CLI never constructs this capability or routes to it.
+function createPublicationMutexAuthority({ owner, escrowDirectory, unitLeaseName, assertCurrent, pin, renameNoReplace } = {}) {
+  if (!path.isAbsolute(typeof owner === 'string' ? owner : '') || !path.isAbsolute(typeof escrowDirectory === 'string' ? escrowDirectory : '')
+      || typeof unitLeaseName !== 'string' || publicationRole(unitLeaseName) !== 'lease'
+      || [assertCurrent, pin, renameNoReplace].some(callback => typeof callback !== 'function' || callback.constructor?.name === 'AsyncFunction')) {
+    throw publicationError('publication-mutex-authority-required');
+  }
+  owner = path.resolve(owner);
+  escrowDirectory = path.resolve(escrowDirectory);
+  const locks = locksDir(owner), fromOwner = path.relative(owner, escrowDirectory), fromEscrow = path.relative(escrowDirectory, owner);
+  const isOutside = relative => relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+  if (!isOutside(fromOwner) || !isOutside(fromEscrow)) throw publicationError('publication-mutex-unsafe-directory');
+  const escrow = publicationDirectory(escrowDirectory), lockRoot = publicationDirectory(locks);
+  if (escrow.dev !== lockRoot.dev) throw publicationError('publication-mutex-volume-mismatch');
+  if (process.platform !== 'win32' && ((escrow.mode & 0o077n) || escrow.uid !== BigInt(process.getuid()))) {
+    throw publicationError('publication-mutex-unsafe-directory');
+  }
+  const state = { owner, escrowDirectory, unitLeaseName, assertCurrent, pin, renameNoReplace, packages: new Map(),
+    directories: [[escrowDirectory, publicationIdentity(escrow)], [locks, publicationIdentity(lockRoot)]] };
+  assertPublicationAuthority(state);
+  const authority = Object.freeze({});
+  publicationAuthorities.set(authority, state);
+  return authority;
+}
+
+function readPublicationMetadata(directory) {
+  const file = metaPath(directory);
+  try {
+    const before = fs.lstatSync(file, { bigint: true });
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size < 1n || before.size > 4096n) {
+      throw publicationError('publication-mutex-metadata-invalid');
+    }
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const unchanged = stat => samePublicationIdentity(publicationIdentity(before), publicationIdentity(stat))
+      && stat.nlink === 1n && stat.mtimeNs === before.mtimeNs && stat.ctimeNs === before.ctimeNs && stat.size === before.size;
+    try {
+      if (!unchanged(fs.fstatSync(fd, { bigint: true }))) throw publicationError('publication-mutex-metadata-invalid');
+      const bytes = Buffer.alloc(Number(before.size));
+      const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+      if (length !== bytes.length || !unchanged(fs.lstatSync(file, { bigint: true }))) {
+        throw publicationError('publication-mutex-metadata-invalid');
+      }
+      return bytes;
+    } finally { fs.closeSync(fd); }
+  } catch { throw publicationError('publication-mutex-metadata-invalid'); }
+}
+
+function exactPublicationMutex(directory, witness) {
+  return publicationPathExists(directory) && samePublicationIdentity(witness.directory, publicationIdentity(publicationDirectory(directory)))
+    && exactPublicationLayout(directory, witness.owner_token)
+    && publicationSha(readPublicationMetadata(directory)) === witness.metadata_sha256;
+}
+
+function stablePublicationDirectory(before, after) {
+  return samePublicationIdentity(publicationIdentity(before), publicationIdentity(after))
+    && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+}
+
+function exactPublicationLayout(directory, ownerToken) {
+  const marker = `owner-${ownerToken}`, listing = fs.opendirSync(directory, { bufferSize: 3 });
+  try {
+    const first = listing.readSync()?.name, second = listing.readSync()?.name;
+    if (!(first === marker && second === 'metadata.json' || first === 'metadata.json' && second === marker)
+        || listing.readSync() !== null) return false;
+  } finally { listing.closeSync(); }
+  const markerPath = path.join(directory, marker), before = publicationDirectory(markerPath);
+  const contents = fs.opendirSync(markerPath, { bufferSize: 1 });
+  try { return contents.readSync() === null && stablePublicationDirectory(before, publicationDirectory(markerPath)); }
+  finally { contents.closeSync(); }
+}
+
+function publicationWitness(owner, role, slot, metadata, bytes, directory) {
+  const identity = { protocol: PUBLICATION_MUTEX, owner, role, slot, name: metadata.name, owner_token: metadata.owner_token,
+    marker_sha256: publicationSha(`owner-${metadata.owner_token}`), metadata_sha256: publicationSha(bytes), directory };
+  return Object.freeze({ ...identity, sha256: publicationSha(JSON.stringify(identity)) });
+}
+
+function validPublicationSlot(role, slot) { return !!role && (slot === 1 || role === 'lease' && slot === 2); }
+
+function readPublicationMutexWitness(cwd, name, slot = 1) {
+  const role = publicationRole(name);
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !validPublicationSlot(role, slot)) {
+    throw publicationError('publication-mutex-witness-invalid');
+  }
+  const owner = path.resolve(cwd), lockRoot = locksDir(owner), directory = lockPath(owner, name);
+  const measuredDirectory = file => {
+    try { return publicationDirectory(file); }
+    catch { throw publicationError('publication-mutex-layout-invalid'); }
+  };
+  const rootsBefore = [measuredDirectory(owner), measuredDirectory(lockRoot)];
+  if (fs.realpathSync.native(owner) !== owner) throw publicationError('publication-mutex-layout-invalid');
+  const rootsUnchanged = () => [owner, lockRoot].every((file, index) =>
+    samePublicationIdentity(publicationIdentity(rootsBefore[index]), publicationIdentity(measuredDirectory(file))));
+  if (!publicationPathExists(directory)) {
+    if (!rootsUnchanged()) throw publicationError('publication-mutex-package-changed');
+    return null;
+  }
+  const before = measuredDirectory(directory), bytes = readPublicationMetadata(directory);
+  let metadata;
+  try { metadata = JSON.parse(bytes); }
+  catch { throw publicationError('publication-mutex-metadata-invalid'); }
+  if (!metadata || Object.keys(metadata).join(',') !== PUBLICATION_METADATA_FIELDS || metadata.name !== name
+      || metadata.mutex_protocol !== PUBLICATION_MUTEX || !publicationTokenSuffix(metadata.generation)
+      || typeof metadata.owner_token !== 'string' || !metadata.owner_token.startsWith(PUBLICATION_TOKEN)
+      || !publicationTokenSuffix(metadata.owner_token.slice(PUBLICATION_TOKEN.length))
+      || !Number.isSafeInteger(metadata.acquired_at) || metadata.acquired_at < 0 || metadata.renewed_at !== metadata.acquired_at
+      || !Number.isFinite(metadata.ttl_ms) || metadata.ttl_ms <= 0 || !Number.isSafeInteger(metadata.holder_pid) || metadata.holder_pid < 1
+      || metadata.holder_run_id !== null || !bytes.equals(Buffer.from(JSON.stringify(metadata)))) {
+    throw publicationError('publication-mutex-metadata-invalid');
+  }
+  let layout;
+  try { layout = exactPublicationLayout(directory, metadata.owner_token); } catch { layout = false; }
+  if (!layout) throw publicationError('publication-mutex-layout-invalid');
+  const identity = publicationIdentity(before), after = measuredDirectory(directory);
+  if (!rootsUnchanged() || !stablePublicationDirectory(before, after) || !bytes.equals(readPublicationMetadata(directory))) {
+    throw publicationError('publication-mutex-package-changed');
+  }
+  return publicationWitness(owner, role, slot, metadata, bytes, identity);
+}
+
+function publicationTokenSuffix(value) { return typeof value === 'string' && value.length === 32 && /^[a-f0-9]{32}$/.test(value); }
+
+function preparePublicationMutex(state, name, role, slot, ttlMs) {
+  const prepared = path.join(state.escrowDirectory, `${role}-${slot}.prepared`);
+  const archive = path.join(state.escrowDirectory, `${role}-${slot}.retired`);
+  if (publicationPathExists(archive)) throw publicationError('publication-mutex-archive-occupied');
+  const now = Date.now(), metadata = Object.freeze({ name, generation: tokenOf(), owner_token: PUBLICATION_TOKEN + tokenOf(),
+    acquired_at: now, renewed_at: now, ttl_ms: ttlMs, holder_pid: process.pid, holder_run_id: null, mutex_protocol: PUBLICATION_MUTEX });
+  const marker = path.basename(markerPath(prepared, metadata.owner_token)), bytes = Buffer.from(JSON.stringify(metadata));
+  fs.mkdirSync(prepared, { mode: 0o700 });
+  fs.mkdirSync(path.join(prepared, marker), { mode: 0o700 });
+  fs.writeFileSync(metaPath(prepared), bytes, { mode: 0o600, flag: 'wx' });
+  const witness = publicationWitness(state.owner, role, slot, metadata, bytes, publicationIdentity(publicationDirectory(prepared)));
+  const entry = { state, prepared, archive, metadata, witness, retired: false };
+  state.packages.set(`${role}-${slot}`, entry);
+  return entry;
+}
+
+function movePublicationMutex(entry, phase, source, destination) {
+  const { state, witness } = entry;
+  assertPublicationAuthority(state);
+  if (!exactPublicationMutex(source, witness)) throw publicationError('publication-mutex-package-changed');
+  // The adapter must compare the source identity and publish without replacing
+  // even an empty destination. A check followed by a replacing rename races mkdir.
+  if (state.renameNoReplace(Object.freeze({ source, destination, phase, witness })) !== true) {
+    throw publicationError('publication-mutex-move-unconfirmed');
+  }
+  assertPublicationAuthority(state);
+  if (!exactPublicationMutex(destination, witness)) throw publicationError('publication-mutex-move-unconfirmed');
+}
+
+function acquirePublicationMutexSync(cwd, name, authority, { slot = 1, ttlMs = DEFAULT_TTL_MS } = {}) {
+  const state = publicationAuthorities.get(authority), role = publicationRole(name);
+  if (!state || path.relative(state.owner, path.resolve(cwd)) || !validPublicationSlot(role, slot)
+      || role === 'lease' && name !== state.unitLeaseName) {
+    throw publicationError('publication-mutex-authority-required');
+  }
+  positive(ttlMs, DEFAULT_TTL_MS, 'ttl');
+  assertPublicationAuthority(state);
+  const directory = lockPath(state.owner, name);
+  if (publicationPathExists(directory)) throw publicationError('LOCK_BUSY');
+  const entry = state.packages.get(`${role}-${slot}`) || preparePublicationMutex(state, name, role, slot, ttlMs);
+  if (entry.retired || publicationPathExists(entry.archive) || entry.metadata.ttl_ms !== ttlMs
+      || !exactPublicationMutex(entry.prepared, entry.witness)) {
+    throw publicationError('publication-mutex-package-changed');
+  }
+  assertPublicationAuthority(state);
+  if (state.pin(entry.witness) !== entry.witness.sha256) throw publicationError('publication-mutex-pin-unconfirmed');
+  try { movePublicationMutex(entry, 'publish', entry.prepared, directory); }
+  catch (error) { if (['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw publicationError('LOCK_BUSY'); throw error; }
+  const handle = Object.freeze({ lockDir: directory, metadata: entry.metadata, ownerToken: entry.metadata.owner_token,
+    generation: entry.metadata.generation, release: () => retirePublicationMutex(entry, directory),
+    renew: () => ({ ok: false, reason: 'owner_mismatch' }) });
+  publicationHandles.set(handle, entry);
+  return handle;
+}
+
+function retirePublicationMutex(entry, directory) {
+  try {
+    assertPublicationAuthority(entry.state);
+    if (publicationPathExists(entry.archive)) {
+      if (!exactPublicationMutex(entry.archive, entry.witness) || exactPublicationMutex(directory, entry.witness)) {
+        return { ok: false, reason: 'release_failed' };
+      }
+    } else {
+      movePublicationMutex(entry, 'release', directory, entry.archive);
+    }
+    entry.retired = true;
+    return { ok: true, reason: 'released' };
+  } catch (error) { return { ok: false, reason: 'release_failed', errno: error.code || null }; }
+}
+
 function renewHandle(handle, opts) {
   opts = opts || {}; const meta = readMetadata(handle.lockDir);
-  if (!sameOwner(meta, handle) || !fs.existsSync(markerPath(handle.lockDir, handle.ownerToken))) return { ok: false, reason: 'owner_mismatch' };
+  if (isPublicationMutex(meta) || !sameOwner(meta, handle) || !fs.existsSync(markerPath(handle.lockDir, handle.ownerToken))) return { ok: false, reason: 'owner_mismatch' };
   const renewed = { ...meta, renewed_at: nowOf(opts), ttl_ms: positive(opts.ttlMs, meta.ttl_ms || DEFAULT_TTL_MS, 'ttl') };
   try { writeAtomic(metaPath(handle.lockDir), renewed); handle.metadata = renewed; return { ok: true, reason: 'renewed', metadata: renewed }; }
   catch { return { ok: false, reason: 'already_released' }; }
 }
 function assertOwned(handle) {
-  return sameOwner(readMetadata(handle.lockDir), handle) && fs.existsSync(markerPath(handle.lockDir, handle.ownerToken));
+  const publication = publicationHandles.get(handle);
+  if (publication) {
+    try {
+      assertPublicationRoots(publication.state);
+      return !publication.retired && exactPublicationMutex(handle.lockDir, publication.witness);
+    } catch { return false; }
+  }
+  const meta = readMetadata(handle.lockDir);
+  return !isPublicationMutex(meta) && sameOwner(meta, handle) && fs.existsSync(markerPath(handle.lockDir, handle.ownerToken));
 }
 // A durable archive retains the whole lock. Check its closed layout without
 // acquiring, renewing or granting authority over that lock.
@@ -216,6 +468,11 @@ function matchesDirectoryLayout(lockDir, ownerToken, files) {
 }
 // A copied public metadata/handle object is not a locally acquired capability.
 function ownedMetadata(handle, cwd, name) {
+  const publication = publicationHandles.get(handle);
+  if (publication && (path.relative(publication.state.owner, path.resolve(cwd)) || publication.witness.name !== name || !assertOwned(handle))) {
+    throw publicationError('lock-owned-handle-required');
+  }
+  if (publication) return handle.metadata;
   const identity = handle && ownedHandles.get(handle);
   const metadata = identity && readMetadata(identity.lockDir);
   if (!identity || identity.lockDir !== lockPath(cwd, name) || !sameOwner(metadata, identity)
@@ -225,7 +482,7 @@ function ownedMetadata(handle, cwd, name) {
 }
 function releaseHandle(handle) {
   const meta = readMetadata(handle.lockDir);
-  if (!sameOwner(meta, handle)) return { ok: false, reason: 'owner_mismatch' };
+  if (isPublicationMutex(meta) || !sameOwner(meta, handle)) return { ok: false, reason: 'owner_mismatch' };
   const marker = markerPath(handle.lockDir, handle.ownerToken);
   try { fs.renameSync(marker, `${marker}.released`); } catch { return { ok: false, reason: 'owner_mismatch' }; }
   // We only remove the directory after claiming our unique marker. A new owner
@@ -262,7 +519,7 @@ function recoverIncompleteLock(cwd, name, opts = {}) {
     if (raw !== undefined) {
       let meta;
       try { meta = JSON.parse(raw); } catch { return { ok: false, reason: 'guard_metadata_present' }; }
-      if (!meta || !/^[A-Za-z0-9._-]{1,160}$/.test(meta.owner_token || '') || !meta.generation) {
+      if (isPublicationMutex(meta) || !meta || !/^[A-Za-z0-9._-]{1,160}$/.test(meta.owner_token || '') || !meta.generation) {
         return { ok: false, reason: 'guard_metadata_present' };
       }
       const marker = markerPath(dir, meta.owner_token);
@@ -287,6 +544,8 @@ function recoverIncompleteLock(cwd, name, opts = {}) {
         if (!released.isDirectory() || released.isSymbolicLink()) return { ok: false, reason: 'guard_metadata_present' };
         reason = 'guard_release_recovered';
       }
+    } else if (publicationPathRole(dir) && fs.readdirSync(dir).some(member => member.startsWith(`owner-${PUBLICATION_TOKEN}`))) {
+      return { ok: false, reason: 'guard_metadata_present' };
     }
     const evidence = `${dir}.recovery-${crypto.randomUUID()}`;
     fs.renameSync(dir, evidence);
@@ -300,3 +559,8 @@ function parseArgs(argv) { const out = {}; for (let i = 0; i < argv.length; i++)
 async function cliMain() { const args = parseArgs(process.argv.slice(2)), cwd = args.cwd || process.cwd(); try { if (args.acquire || args['try-acquire']) { const fn = args.acquire ? acquire : tryAcquireSync; const h = await fn(cwd, args.acquire || args['try-acquire'], { ttlMs: args.ttl && Number(args.ttl), holderRunId: args.holder, retries: args.retries && Number(args.retries) }); if (!h) { process.stderr.write('busy\n'); process.exitCode = 1; return; } process.stdout.write(JSON.stringify({ lockDir: h.lockDir, metadata: h.metadata }) + '\n'); } else if (args.release) { const ok = releaseSync(cwd, args.release, args.token, args.generation); process.stdout.write(ok ? 'released\n' : 'not held (token obrigatório)\n'); process.exitCode = ok ? 0 : 1; } else if (args.status) process.stdout.write(JSON.stringify(status(cwd, args.status), null, 2) + '\n'); else { process.stderr.write('forge-lock: comando inválido\n'); process.exitCode = 2; } } catch (e) { process.stderr.write(`forge-lock error: ${e.message}\n`); process.exitCode = 1; } }
 if (require.main === module) cliMain();
 module.exports = { acquire, acquireSync, acquireProcessSync, tryAcquireSync, releaseSync, releaseHandle, renewHandle, assertOwned, matchesDirectoryLayout, ownedMetadata, status, recoverIncompleteLock, locksDir, lockPath, metaPath, stealIfStale, DEFAULT_TTL_MS };
+Object.defineProperties(module.exports, {
+  createPublicationMutexAuthority: { value: createPublicationMutexAuthority },
+  acquirePublicationMutexSync: { value: acquirePublicationMutexSync },
+  readPublicationMutexWitness: { value: readPublicationMutexWitness },
+});

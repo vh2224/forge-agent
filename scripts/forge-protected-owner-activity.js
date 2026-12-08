@@ -58,10 +58,15 @@ function assertMilestoneDispatchOpen(request) {
 
 async function withExecutionActivity(request, runtime, action) {
   const r = request || {};
+  const retainProduction = runtime.retainedInterruptedCustody === true;
+  let processTreePreparation = runtime.processTreePreparation;
   assertMilestoneDispatchOpen(r);
   if (r.scope !== 'milestone' || r.unitType !== 'execute-task' || !r.execution_contract
-      || r.ownerBroker || r.memberHandle !== undefined || r.route?.worker_mode === 'native'
-      || fs.existsSync(`${r.resultFile}.receipt.json`)) return action(runtime);
+      || r.ownerBroker || r.memberHandle !== undefined || r.route?.worker_mode === 'native') {
+    if (retainProduction) fail('interrupted-sidecar-profile-unsupported');
+    return action(runtime);
+  }
+  if (fs.existsSync(`${r.resultFile}.receipt.json`)) return action(runtime);
   const owner = fs.realpathSync.native(r.contextRoot || r.cwd), unit = `execute-task/${r.taskId}`;
   // A known time refusal must reach the existing owner receipt path without
   // opening/renewing a writer lease or requiring writer identity. Carry the
@@ -79,11 +84,16 @@ async function withExecutionActivity(request, runtime, action) {
   // before any lease/window and the synchronous scope.spawn path. Final launch
   // admission is still rechecked after this asynchronous preparation. A known
   // time refusal starts no helper or provider; unavailable custody stays conservative.
-  try { await require('./forge-process-tree').prepareCustody(); } catch { /* custody unavailable */ }
+  try {
+    if (!retainProduction && processTreePreparation === undefined) await require('./forge-process-tree').prepareCustody();
+  } catch { /* custody unavailable */ }
   const leaseFile = lease.leaseFile(owner, unit), observed = lease.readLease(leaseFile);
   // Old adapter fixtures/legacy callers may execute without a controller begin.
   // They gain no lease exception or owner capability through this branch.
-  if (!observed.record && !observed.corrupt) return action(runtime);
+  if (!observed.record && !observed.corrupt) {
+    if (retainProduction) fail('interrupted-sidecar-lineage-required');
+    return action(runtime);
+  }
   if (!lease.validRecord(observed.record, unit)) fail('protected-owner-lease-invalid');
   const initialBytes = regular(leaseFile);
   if (roots.digest(JSON.parse(initialBytes)) !== roots.digest(observed.record)) fail('protected-owner-source-unstable');
@@ -98,7 +108,21 @@ async function withExecutionActivity(request, runtime, action) {
   const actor = runs.observeHostSession(r.route?.host_runtime, process.env.FORGE_CLAUDE_OWNER_SESSION_ID);
   const run = runs.get(owner, runId);
   if (!actor || !run?.active || run.session_id !== actor.sessionId || run.host_runtime !== actor.hostRuntime) fail('protected-owner-session-required');
+  const tree = require('./forge-process-tree');
+  const eligibleRetention = r.route?.worker_mode === 'sidecar' && r.route.resolved_worker_engine === 'codex'
+    && begin.workflow_binding?.workflow_id === r.workflowId && r.runId === r.milestoneId
+    && !!r.workflowId && !r.linked_begin_key && r.claim?.schema_version === 2;
   const planHash = sha(regular(r.planFile)), claimHash = roots.digest(run.write_claim);
+  if (retainProduction) {
+    if (!eligibleRetention || actor.hostRuntime !== 'claude' || process.platform !== 'win32'
+        || processTreePreparation !== undefined || begin.batch || begin.resumed_pause || begin.decomposition_entry
+        || r.execution_contract.code_roots.some(row => roots.within(owner, row.path) || roots.within(row.path, owner))) {
+      fail('interrupted-sidecar-profile-unsupported');
+    }
+    processTreePreparation = await tree.prepareRetainedCustody();
+  }
+  const retainsInterruptedCustody = eligibleRetention && tree.supportsRetainedCustody(processTreePreparation);
+  const retainsInterruptedProducer = retainsInterruptedCustody && (retainProduction || runtime.retainedInterruptedProducer === true);
   const timeout = require('./forge-worker-timeout');
   const duration = timeout.protectedWindowMs(timeout.ceilingFromRoute(r.route).ms);
   if (!duration.covers) fail('protected-owner-window-ceiling-unsupported');
@@ -146,6 +170,11 @@ async function withExecutionActivity(request, runtime, action) {
     roots.validateContract(r.execution_contract, { owner, revalidate: true });
   }
   windows.withMutation(owner, () => {
+    if (retainProduction && (!regular(leaseFile).equals(initialBytes) || sha(regular(r.planFile)) !== planHash
+        || roots.digest(runs.get(owner, runId) || null) !== roots.digest(run)
+        || roots.digest(runs.observeHostSession(actor.hostRuntime, actor.sessionId) || null) !== roots.digest(actor))) {
+      fail('protected-owner-authority-changed');
+    }
     leaseWindow = lease.openProtectedWindow(owner, unit, token, generation,
       { durationMs: duration.duration_ms, reuseExisting: true });
     if (!leaseWindow.ok) fail('protected-owner-lease-window-refused');
@@ -161,10 +190,78 @@ async function withExecutionActivity(request, runtime, action) {
       runtime.captureSidecarRetirementOrigin===true?r:undefined);
     } catch (error) { leaseWindow.close(); throw error; }
   });
+  let retainedProducer, producerOrigin, publishStartEvents, appServerIdentity;
+  function retainedCoordinationGeneration() {
+    const coordination = require('./forge-lock').status(windows.controlRoot(owner), 'owner-transport-window').metadata;
+    if (coordination?.holder_pid !== process.pid || typeof coordination.generation !== 'string' || !coordination.generation) {
+      fail('interrupted-sidecar-window-mismatch');
+    }
+    return coordination.generation;
+  }
   const scope = Object.freeze({
-    owner, unit, generation,
+    owner, unit, generation, retainsInterruptedCustody, retainsInterruptedProducer,
+    retainedCoordinationGeneration,
+    retainedAppServerProfile(cwd, writableRoots, sandbox, command) {
+      if (!retainsInterruptedProducer) return null;
+      assertLive();
+      if (!['workspace-write', 'networked'].includes(sandbox) || retainProduction && sandbox !== 'workspace-write'
+          || !Array.isArray(writableRoots)) {
+        fail('interrupted-sidecar-worker-profile-invalid');
+      }
+      const checkout = roots.realDirectory(cwd);
+      const requested = [checkout, ...writableRoots.map(directory => roots.realDirectory(directory))];
+      const declared = r.execution_contract.code_roots.map(row => roots.realDirectory(row.path));
+      if (roots.key(checkout) !== roots.key(roots.realDirectory(r.cwd))
+        || requested.some(directory => !declared.some(allowed => roots.within(allowed, directory)))) {
+        fail('interrupted-sidecar-worker-profile-invalid');
+      }
+      const vault = tree.retainedCustodyVault(processTreePreparation);
+      const protectedDirectories = [vault, roots.realDirectory(windows.controlRoot(owner))];
+      if (retainProduction) {
+        protectedDirectories.push(roots.realDirectory(path.dirname(r.resultFile)));
+        if (r.recoveryStateFile) protectedDirectories.push(roots.realDirectory(path.dirname(r.recoveryStateFile)));
+      }
+      if (protectedDirectories.some(protectedDirectory => [owner, ...declared].some(directory =>
+        roots.within(directory, protectedDirectory) || roots.within(protectedDirectory, directory)))) {
+        fail('interrupted-sidecar-worker-profile-invalid');
+      }
+      if (retainProduction) {
+        const binary = command?.cmd;
+        if (typeof binary !== 'string' || !path.isAbsolute(binary) || !Array.isArray(command.prefixArgs)
+            || command.prefixArgs.length || [owner, ...declared, ...protectedDirectories].some(directory => roots.within(directory, binary))) {
+          fail('interrupted-sidecar-executable-unproved');
+        }
+        const identity = require('./forge-interrupted-sidecar-custody').verifyCodexExecutable(binary);
+        if (!identity || [owner, ...declared, ...protectedDirectories].some(directory => roots.within(directory, identity.file))) {
+          fail('interrupted-sidecar-executable-unproved');
+        }
+        appServerIdentity = identity;
+      }
+      const id = 'forge-custody-' + crypto.randomBytes(16).toString('hex');
+      const entries = [...new Set(requested)].map(directory => `${JSON.stringify(directory)} = "write"`);
+      const denied = new Set([...protectedDirectories, path.join(owner, '.gsd'),
+        ...[...requested, ...declared].map(directory => path.join(directory, '.codex'))]);
+      for (const directory of denied) {
+        entries.push(`${JSON.stringify(directory)} = "deny"`);
+      }
+      const { WINDOWS_CUSTODY_DISABLED_FEATURES } = require('./forge-appserver-client');
+      const overrides = ['windows.sandbox="mxc"', 'web_search="disabled"', 'agents.enabled=false',
+        ...WINDOWS_CUSTODY_DISABLED_FEATURES.map(name => `features.${name}=false`), `default_permissions=${JSON.stringify(id)}`,
+        `permissions.${id}={ extends=":workspace", filesystem={ ${entries.join(', ')} }, network={ enabled=${sandbox === 'networked'} } }`];
+      return Object.freeze({ id, cmd: appServerIdentity?.file, networkAccess: sandbox === 'networked',
+        args: Object.freeze(overrides.flatMap(override => ['-c', override])) });
+    },
+    setRetainedStartEvents(publish) {
+      if (!retainsInterruptedProducer || spawnAttempted || publishStartEvents || typeof publish !== 'function') {
+        fail('interrupted-sidecar-producer-start-invalid');
+      }
+      publishStartEvents = publish;
+    },
     spawn(command, args, options) {
       assertLive();
+      if (retainProduction && (command !== appServerIdentity?.file || !appServerIdentity.unchanged())) {
+        fail('interrupted-sidecar-executable-unproved');
+      }
       if (spawnAttempted) fail('protected-owner-writer-exists');
       spawnAttempted = true;
       // The family custody starts the transport itself (supervisor on win32,
@@ -172,13 +269,28 @@ async function withExecutionActivity(request, runtime, action) {
       // spawn keeps today's plain spawn; a custody failure after the supervisor
       // was chosen is a named refusal and never runs the transport uncontained.
       let tree = null;
+      let retainedOrigin;
+      if (retainsInterruptedCustody) {
+        const interrupted = require('./forge-interrupted-sidecar-recovery');
+        const { receipt } = interrupted.readReceipt(`${r.resultFile}.receipt.json`);
+        if (receipt.phase === 'started' && receipt.retained_request && receipt.recovery_baseline) {
+          const coordinationGeneration = retainedCoordinationGeneration();
+          if (receipt.interrupted_sidecar_generation !== coordinationGeneration) fail('interrupted-sidecar-window-mismatch');
+          retainedOrigin = { owner, request_sha256: requestHash, begin_key: begin.idempotency_key,
+            begin_sha256: controller.recordChecksum(begin), receipt_sha256: interrupted.receiptOriginSha(receipt), claim_sha256: claimHash,
+            coordination_generation: coordinationGeneration };
+        }
+      }
       try {
         tree = require('./forge-process-tree');
-        attemptTree = tree.startAttemptTree({ command, args, options, resultFile: r.resultFile, binding: treeBinding(), roots: treeRoots() });
+        attemptTree = tree.startAttemptTree({ command, args, options, resultFile: r.resultFile,
+          binding: treeBinding(), roots: treeRoots(), preparation: processTreePreparation,
+          ...(retainedOrigin ? { retainedOrigin } : {}),
+          ...(retainsInterruptedProducer ? { retainedProducer: true, holdForProducer: true } : {}) });
       } catch (error) {
         attemptTree = null;
         if (tree?.isSpawnError(error)) { failedSpawn = ['ENOENT', 'EACCES', 'ENOEXEC'].includes(error.code) ? error.code : null; throw error; }
-        if (tree?.isCustodyFailure(error)) throw error;
+        if (retainedOrigin || retainsInterruptedProducer || tree?.isCustodyFailure(error)) throw error;
       }
       if (attemptTree) child = attemptTree.child;
       else {
@@ -186,8 +298,25 @@ async function withExecutionActivity(request, runtime, action) {
         catch (error) { failedSpawn = ['ENOENT', 'EACCES', 'ENOEXEC'].includes(error.code) ? error.code : null; throw error; }
       }
       child.once('error', error => { if (!child.pid && ['ENOENT', 'EACCES', 'ENOEXEC'].includes(error.code)) failedSpawn = error.code; });
+      if (retainsInterruptedProducer) {
+        retainedProducer = attemptTree?.tree.producer;
+        if (!retainedProducer || !producerOrigin || !publishStartEvents) fail('interrupted-sidecar-producer-start-invalid');
+        windows.withMutation(owner, () => {
+          tree.helloRetainedProducer(retainedProducer);
+          tree.initializeRetainedProducer(retainedProducer, producerOrigin);
+          publishStartEvents();
+          assertLive();
+          tree.releaseRetainedProducer(retainedProducer);
+        });
+      }
       child.once('close', () => { childClosed = true; });
       return child;
+    },
+    stopRetainedTransport(observedChild) {
+      if (!retainsInterruptedProducer || !retainedProducer || observedChild !== child) {
+        fail('protected-owner-writer-unproven');
+      }
+      return require('./forge-process-tree').stopRetainedProducer(retainedProducer);
     },
     async joinWriter() {
       if (join) return join;
@@ -201,7 +330,8 @@ async function withExecutionActivity(request, runtime, action) {
         while (!childClosed && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 25));
         if (!childClosed || !failedSpawn) fail('protected-owner-writer-unproven');
       } else if (!await waitForExit(child, Date.now() + 15000)) {
-        require('./forge-xllm').terminateOwnedProcessTree(child);
+        if (retainsInterruptedProducer) scope.stopRetainedTransport(child);
+        else require('./forge-xllm').terminateOwnedProcessTree(child);
         if (!await waitForExit(child, Date.now() + 10000)) fail('protected-owner-writer-unproven');
       }
       // Additive, diagnostic-only key: no record/journal/proof failure changes
@@ -221,6 +351,19 @@ async function withExecutionActivity(request, runtime, action) {
       if (!wanted.covers) fail('protected-owner-verification-window-limit');
       if (leaseWindow.borrowed) {
         if (leaseWindow.deadline_at - Date.now() < wanted.duration_ms) fail('protected-owner-verification-window-limit');
+        return;
+      }
+      if (retainsInterruptedProducer) {
+        windows.withMutation(owner, () => {
+          const previousWindow = leaseWindow;
+          const renewed = lease.openProtectedWindow(owner, unit, token, generation, { durationMs: wanted.duration_ms,
+            authorWrite: (proof, publish) => managed.runWithAttribution(attribution, () => managed.authorProtectedLeaseWrite(proof, publish)) });
+          if (!renewed.ok) fail('protected-owner-lease-window-refused');
+          leaseWindow = renewed;
+          previousWindow.close();
+          expectedLease = sha(regular(leaseFile));
+          knownLeaseHashes.add(expectedLease);
+        });
         return;
       }
       leaseWindow.close();
@@ -246,10 +389,17 @@ async function withExecutionActivity(request, runtime, action) {
   scopes.add(scope);
   let value, failure;
   try {
-    attribution = windows.withWindow(ownerWindow, () => windows.withMutation(owner, () => managed.createActivityAttribution({
-      request: r, owner, unit, revalidate: assertLive, claimGeneration: run.write_claim?.generation, leaseGeneration: generation,
-      version: runtime?.managedSurfacesVersion, attestation: runtime?.managedAppendAttestation,
-      onAdopt(file, digestValue) { if (file === relative && digestValue) { expectedLease = digestValue; knownLeaseHashes.add(digestValue); } } })));
+    attribution = windows.withWindow(ownerWindow, () => windows.withMutation(owner, () => {
+      const generationBinding = { claimGeneration: run.write_claim?.generation, leaseGeneration: generation };
+      const producerSink = retainsInterruptedProducer ? managed.createHeldProducerSink({ request: r, owner, ...generationBinding,
+        prepare: challenge => require('./forge-process-tree').prepareRetainedProducer(retainedProducer, challenge),
+        confirm: challenge => require('./forge-process-tree').confirmRetainedProducer(retainedProducer, challenge) }) : undefined;
+      const handle = managed.createActivityAttribution({ request: r, owner, unit, revalidate: assertLive, ...generationBinding,
+        version: runtime?.managedSurfacesVersion, attestation: runtime?.managedAppendAttestation, producerSink,
+        onAdopt(file, digestValue) { if (file === relative && digestValue) { expectedLease = digestValue; knownLeaseHashes.add(digestValue); } } });
+      if (retainsInterruptedProducer) producerOrigin = managed.retainedProducerOrigin(handle);
+      return handle;
+    }));
     value = await windows.withWindow(ownerWindow, () => contexts.run(scope, () => managed.runWithAttribution(attribution, () => action(runtime))));
   } catch (error) { failure = error; }
   try {

@@ -74,6 +74,7 @@ function writeMockAppServer(dir) {
 'use strict';
 const fs = require('fs');
 const mode = process.env.FORGE_APPSERVER_MOCK_MODE || 'happy';
+const custodyFeatures = ['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2'];
 const pidFile = process.env.FORGE_APPSERVER_PID_FILE;
 if (pidFile) fs.writeFileSync(pidFile, String(process.pid));
 // Historical registrations are diagnostic counts only. The outer test retains
@@ -172,9 +173,32 @@ process.stdin.on('data', chunk => {
       send({ id: message.id, result: { serverInfo: { name: 'mock' } } });
     } else if (message.method === 'initialized') {
       initialized = true;
+    } else if (message.method === 'config/read' && mode.startsWith('windows-custody-')) {
+      send({ id: message.id, result: { config: {
+        windows: { sandbox: mode === 'windows-custody-config-backend' ? 'unelevated' : 'mxc' },
+        web_search: 'disabled', agents: { enabled: false },
+        features: Object.fromEntries(custodyFeatures.map(name => [name, false])),
+        mcp_servers: mode === 'windows-custody-config-mcp' ? { fixture: { enabled: true } } : {},
+      }, layers: [{ name: { type: 'sessionFlags' } },
+        { name: { type: 'user', file: require('node:path').join(process.cwd(), '.codex', 'config.toml') } }] } });
+    } else if (message.method === 'configRequirements/read' && mode.startsWith('windows-custody-')) {
+      send({ id: message.id, result: { requirements: mode === 'windows-custody-managed-rules' ? {} : null } });
     } else if (message.method === 'thread/start') {
       if (!initialized) { reject(message); continue; }
-      send({ id: message.id, result: { thread: { id: 'thread-1' } } });
+      const custody = mode.startsWith('windows-custody-');
+      send({ id: message.id, result: { thread: { id: 'thread-1' }, ...(custody ? {
+        activePermissionProfile: mode === 'windows-custody-missing' ? undefined : {
+          id: 'forge-custody-' + 'a'.repeat(32), extends: ':workspace',
+        },
+        cwd: mode === 'windows-custody-other-cwd' ? process.cwd() + '/other' : process.cwd(),
+        sandbox: { type: 'workspaceWrite', networkAccess: mode === 'windows-custody-network-enabled' },
+      } : {}) } });
+    } else if (message.method === 'windowsSandbox/readiness' && mode.startsWith('windows-custody-')) {
+      send({ id: message.id, result: { status: mode === 'windows-custody-not-ready' ? 'notConfigured' : 'ready' } });
+    } else if (message.method === 'experimentalFeature/list' && mode.startsWith('windows-custody-')) {
+      const names = mode === 'windows-custody-missing-features' ? custodyFeatures.slice(0, -1) : custodyFeatures;
+      send({ id: message.id, result: { data: names.map(name => ({ name, enabled: name === 'hooks'
+        && mode === 'windows-custody-effective-hooks' })), nextCursor: null } });
     } else if (message.method === 'turn/start') {
       if (!initialized) { reject(message); continue; }
       // The turn never starts, so the client never observes a turnId and must not
@@ -664,6 +688,50 @@ async function testTurnParamsObjectInjection(mock, dir) {
     turnParams: { threadId: 'caller-owned', input: [{ type: 'text', text: 'hi' }] },
   });
   assert.strictEqual(explicit.turnResult.echoParams.threadId, 'caller-owned');
+}
+
+async function testWindowsCustodyPreflight(mock, dir) {
+  if (process.platform !== 'win32') return;
+  const cases = [
+    { name: 'ready', accepted: true },
+    { name: 'config-backend', beforeThread: true },
+    { name: 'config-mcp', beforeThread: true },
+    { name: 'managed-rules', beforeThread: true },
+    { name: 'local-rules', beforeThread: true, localRules: true },
+    { name: 'effective-hooks', inventory: true },
+    { name: 'missing-features', inventory: true },
+    { name: 'missing' },
+    { name: 'not-ready' },
+    { name: 'network-enabled' },
+    { name: 'other-cwd' },
+    { name: 'other-profile', profile: 'forge-custody-' + 'b'.repeat(32) },
+    { name: 'legacy-policy', turn: { sandboxPolicy: { type: 'dangerFullAccess' } } },
+    { name: 'turn-cwd', turn: { cwd: dir } },
+    { name: 'foreign-thread', turn: { threadId: 'other-thread' } },
+  ];
+  for (const row of cases) {
+    const log = path.join(dir, 'windows-custody-' + row.name + '.jsonl');
+    const cwd = path.join(dir, row.name);
+    fs.mkdirSync(cwd);
+    if (row.localRules) {
+      const rules = path.join(cwd, '.codex', 'rules');
+      fs.mkdirSync(rules, { recursive: true });
+      fs.writeFileSync(path.join(rules, 'fixture.rules'), '# fixture rules must be preserved\n');
+    }
+    const attempt = startAppServerTurn({
+      cmd: process.execPath, args: [mock], cwd, timeoutMs: 6000,
+      env: { ...process.env, FORGE_APPSERVER_MOCK_MODE: 'windows-custody-' + row.name, FORGE_APPSERVER_LOG_FILE: log },
+      windowsCustodyProfile: row.profile ?? 'forge-custody-' + 'a'.repeat(32),
+      turnParams: { input: [{ type: 'text', text: 'fixture' }], ...row.turn },
+    });
+    if (row.accepted) assert.equal((await attempt).turnStatus, 'completed');
+    else await assert.rejects(attempt, { code: 'appserver-windows-custody-profile-unproved', provider_called: false });
+    const wire = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(wire[0].params.capabilities.experimentalApi, true);
+    assert.deepEqual(wire.flatMap(({ method }) => method ? [method] : []), ['initialize', 'initialized', 'config/read', 'configRequirements/read',
+      ...(row.beforeThread ? [] : ['thread/start', 'windowsSandbox/readiness']),
+      ...(row.inventory || row.accepted ? ['experimentalFeature/list'] : []), ...(row.accepted ? ['turn/start'] : [])]);
+  }
 }
 
 async function testOnSpawn(mock, dir) {
@@ -2055,6 +2123,15 @@ async function main() {
   const mock = writeMockAppServer(dir);
   try {
     if(process.argv[2]==='--client-upgrade-only'){await testClientUpgradeRequired(mock,dir);await testModelNotFound(mock,dir);console.log('PASS explicit Codex upgrade: message/details/RPC, foreign/interrupted negatives, retained modelNotFound; mock transport only');return;}
+    if (process.argv[2] === '--windows-custody-only') {
+      if (process.platform !== 'win32') {
+        process.stdout.write('SKIP Windows custody profile preflight requires Windows\n');
+        return;
+      }
+      await testWindowsCustodyPreflight(mock, dir);
+      process.stdout.write('PASS Windows custody profile and readiness preflight\n');
+      return;
+    }
     await testHelpers();
     await testCleanupRetiresOriginalChildren(dir);
     testMockInboundReplyHandshake(mock);
@@ -2062,6 +2139,7 @@ async function main() {
     await testFormalCompactionNotifications(mock, dir);
     await testTurnParamsFunction(mock, dir);
     await testTurnParamsObjectInjection(mock, dir);
+    await testWindowsCustodyPreflight(mock, dir);
     await testOnSpawn(mock, dir);
     await testSplitMultibyte(mock, dir);
     await testBusy(mock, dir);

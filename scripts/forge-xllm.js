@@ -1301,6 +1301,8 @@ function invokeCodexAppServer(opts) {
   const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress
     : (require.main === module ? snapshot => process.stderr.write(require('./forge-sidecar-calibration').progressLine(snapshot)) : undefined);
   const { cmd, prefixArgs } = resolveCodexCommand();
+  const scope = require('./forge-protected-owner-activity').currentScope();
+  const retainedProfile = scope?.retainedAppServerProfile?.(cwd, writableRoots, sandbox || 'workspace-write', { cmd, prefixArgs });
   // S05 review R2. `heartbeatIntervalMs || HEARTBEAT_INTERVAL_MS` conflated three
   // different bad values with absence: 0 and NaN fell back silently (so a test
   // asking for 0 measured the 30s production cadence and would have "passed"
@@ -1347,18 +1349,19 @@ function invokeCodexAppServer(opts) {
   telemetryApi.observeFinal(opts, undefined, prompt, 'app-server');
 
   return startAppServerTurn({
-    cmd,
-    args: prefixArgs,
+    cmd: retainedProfile?.cmd || cmd,
+    args: retainedProfile ? [...prefixArgs, ...retainedProfile.args] : prefixArgs,
     cwd,
     env: buildSidecarEnv(envPolicy),
     timeoutMs: timeoutSecs * 1000,
     threadParams,
+    ...(retainedProfile ? { windowsCustodyProfile: retainedProfile.id, windowsCustodyNetworkAccess: retainedProfile.networkAccess } : {}),
     turnParams: (threadId) => {
       const params = {
         threadId,
         input: [{ type: 'text', text: prompt }],
         outputSchema: schema,
-        sandboxPolicy: buildAppServerSandboxPolicy(sandbox || 'workspace-write', process.platform, writableRoots),
+        ...(!retainedProfile ? { sandboxPolicy: buildAppServerSandboxPolicy(sandbox || 'workspace-write', process.platform, writableRoots) } : {}),
       };
       if (model) params.model = model;
       if (opts.effort) params.effort = opts.effort;

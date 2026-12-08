@@ -3022,9 +3022,18 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       throw refusal;
     }
   };
+  const assertRetainedTransportScope = () => {
+    if (runtime.retainedInterruptedCustody === true
+        && !require('./forge-protected-owner-activity').currentScope()?.retainsInterruptedProducer) {
+      throw Object.assign(new Error('interrupted-sidecar-custody-required'), {
+        code: 'interrupted-sidecar-custody-required', provider_called: false,
+      });
+    }
+  };
   const enterTransport = () => {
     packagingRefusal = null;
     require('./forge-protected-owner-activity').assertPreflightAdmission();
+    assertRetainedTransportScope();
     if (verificationSuccessor) fail('verification-successor-no-inference');
     if (milestoneScopeMissing(r)) refuseMilestoneScope();
     if (r.scope !== 'standalone-task' && r.milestoneId) require('./forge-milestone-time-admission').assertTransportEntry({
@@ -3155,6 +3164,9 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   xllm.validateResultFileTarget(receiptFile, cwd);
   xllm.validateResultFileTarget(receiptFile, root);
   const eventsFile = target(root, '.gsd/forge/events.jsonl');
+  const custodyScope = transport.mode === 'execute'
+    ? require('./forge-protected-owner-activity').currentScope() : null;
+  const retainedStartEvents = custodyScope?.retainsInterruptedProducer ? [] : null;
   const label = unitLabel(r, loc);
   notifyPhase = (phase, detail = {}) => {
     if (typeof runtime.onPhase !== 'function') return;
@@ -3312,6 +3324,10 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       status, provider_called: [true, false].includes(providerCalled) ? providerCalled : 'unknown', ...(reasonCode ? { reason_code: reasonCode } : {}),
       ...(detail ? { diagnostic: diagnostic(detail.reason, detail) } : {}),
       ...effortTelemetry(route), ...(extra || {}) }) + '\n';
+    if (status === 'started' && retainedStartEvents) {
+      retainedStartEvents.push(line);
+      return;
+    }
     const record = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : null;
     if (transaction) {
       line = transaction.eventLine ||= line;
@@ -3667,6 +3683,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     }
     failRecordedAttempt('sidecar-attempt-interrupted', 'Inspect the recorded heartbeat/process and recover this attempt before retrying with a new dispatch id. No worker was relaunched.');
   }
+  assertRetainedTransportScope();
   // #350: after saved-receipt replay, before owner reads, receipt, announce and provider: a Codex
   // read-only artifacts profile that cannot receive its inputs is refused (identity only, no prompt).
   require('./forge-transport-capabilities').assertReadOnlyArtifactContext({ engine: route.resolved_worker_engine, workerMode: route.worker_mode, mode: transport.mode, scope: r.scope, phase: r.phase, unitType: r.unitType });
@@ -3754,13 +3771,15 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   // #382: artifact attempts retain their exact inputs (exclusive write + fsync)
   // after every refusal gate and before started/provider. Other transports keep
   // their own receipt contracts unchanged.
-  const retainedRequest = transport.mode === 'artifacts' && !verificationSuccessor
+  const retainInterruptedRequest = custodyScope?.retainsInterruptedCustody;
+  const retainedRequest = (transport.mode === 'artifacts' || retainInterruptedRequest) && !verificationSuccessor
     ? require('./forge-request-retention').retain(r) : null;
   const startedAt = new Date().toISOString();
   // Exclusive creation arbitrates concurrent invocations of the same attempt.
   const startedReceipt = writeStartedArtifactReceipt(r, root, fingerprint, receiptFile, {
     phase: 'started', fingerprint, dispatch_id: dispatchId, before, started_at: startedAt,
     ...(retainedRequest ? { retained_request: retainedRequest } : {}),
+    ...(retainInterruptedRequest ? { interrupted_sidecar_generation: custodyScope.retainedCoordinationGeneration() } : {}),
     recovery_identity_sha256: recoveryIdentity(r), route, ...(verificationSeal ? { verification_seal: verificationSeal } : {}),
     ...(planGeneration ? { plan_generation: planGeneration } : {}),
     ...(resumedFrom ? { resumed_from: resumedFrom, session_sha256: resumeSessionSha } : {}),
@@ -3783,6 +3802,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   // the cohort broker (its cohort fields come from the broker registry, its route is its own).
   if (member) await member.appendDispatch({ unit: label, milestone: r.milestoneId, slice: r.sliceId, dispatchId, model,
     engine: route.resolved_worker_engine, transport: route.resolved_worker_engine === 'claude' ? 'claude-cli' : 'app-server' }, route, startedAt);
+  else if (retainedStartEvents) retainedStartEvents.push(JSON.stringify(dispatchEvent) + '\n');
   else if (r.ownerBroker) await require('./forge-artifact-reconciliation').assertBroker(r.ownerBroker).append('.gsd/forge/events.jsonl', JSON.stringify(dispatchEvent) + '\n');
   else if (recoveryReady?.appendOwnerEvent) recoveryReady.appendOwnerEvent(JSON.stringify(dispatchEvent) + '\n');
   else if (!loc.preparation && liveManagedAttempt(root, dispatchId)) {
@@ -3994,7 +4014,16 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       const saved = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
       const baseline = captureMilestoneBaseline(r, saved, { nativeInvocation: nativeBinding, ...(member ? { member } : {}),
         ...(verificationSuccessor || runtime.assertRecoveryReady ? { ownOwnerChannel: true } : {}) });
-      json(receiptFile, { ...saved, recovery_baseline: baseline });
+      const eventsOrigin = retainInterruptedRequest ? { owner: root,
+        sha256: baseline.protected_owner['.gsd/forge/events.jsonl'] ?? null } : null;
+      json(receiptFile, { ...saved, recovery_baseline: baseline,
+        ...(eventsOrigin ? { interrupted_sidecar_events_origin: eventsOrigin } : {}),
+        ...(retainedStartEvents ? { interrupted_sidecar_producer: true } : {}) });
+      if (retainedStartEvents) custodyScope.setRetainedStartEvents(() => {
+        if (retainedStartEvents.length !== 2) fail('interrupted-sidecar-producer-start-invalid');
+        const live = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+        appendProtectedOwnerEvents(root, receiptFile, live, retainedStartEvents);
+      });
     }
     const authorizationReference = require('./forge-attempt-recovery').bindRecoveryAuthorization(runtime.recoveryAuthorization);
     if (authorizationReference) {
@@ -4616,8 +4645,12 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
       while (dir !== '.') { if (current[dir + '/'] === 'directory') expected[dir + '/'] = 'directory'; dir = path.posix.dirname(dir); }
     }
     executionApi.assertProtected(root, expected);
-    let appended = fs.readFileSync(eventsFile);
-    if (hash(appended) !== expected[eventPath]) fail('execution-owner-event-raced');
+    let appended = null;
+    try { appended = fs.readFileSync(eventsFile); }
+    catch (error) {
+      if (!managed || record.interrupted_sidecar_producer !== true || error.code !== 'ENOENT') throw error;
+    }
+    if ((appended === null ? undefined : hash(appended)) !== expected[eventPath]) fail('execution-owner-event-raced');
     const checkpoint = bytes => {
       const eventSha256 = hash(bytes);
       executionApi.assertProtected(root, { ...expected, [eventPath]: eventSha256 });
@@ -4668,6 +4701,12 @@ function refuseMilestoneScope() {
 }
 
 async function runUnitSidecar(request, runtime = {}) {
+  if (runtime.retainedInterruptedCustody === true
+      && (request?.scope !== 'milestone' || request.phase !== 'execute' || request.unitType !== 'execute-task'
+        || request.route?.host_runtime !== 'claude' || request.route.worker_mode !== 'sidecar'
+        || request.route.resolved_worker_engine !== 'codex' || request.linked_begin_key)) {
+    fail('interrupted-sidecar-profile-unsupported');
+  }
   // Only replay of an existing receipt or a validated verification-only
   // successor can retain the caller's historical representation.
   if (milestoneScopeMissing(request) && runtime.verificationSuccessor === undefined
@@ -4732,6 +4771,11 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
   // Mandatory obligations fail closed before process/receipt inspection.
   const recoveryProcedure = require('./forge-procedure-context').loadProcedureContext({ cwd: request.cwd, phase: 'recovery',
     forgeHome: process.env.FORGE_HOME || path.resolve(__dirname, '..') });
+  // A trusted host can request disposition of the original BEGIN only. This
+  // path owns no provider invocation, retry reservation, reset or publication.
+  if (runtime.interruptedSidecar !== undefined) {
+    return require('./forge-interrupted-sidecar-recovery').recover(request, runtime.interruptedSidecar, recovery?.stateFile);
+  }
   // Current authority can enrich a legacy original request without changing its
   // historical caller hash. It still passes the normal held-claim/gate checks.
   const authority = runtime.executionAuthority || {};
@@ -5110,8 +5154,14 @@ if (require.main === module) {
   const announce = createStderrAnnouncer();
   Promise.resolve().then(() => {
     if (!['--request', '--accept-native-memory'].includes(process.argv[2]) || !process.argv[3]) fail('request-file-required');
+    const flags = process.argv.slice(4);
+    const retainInterruption = flags.includes('--retain-interruption-custody');
+    if (flags.length && (!retainInterruption || process.argv[2] !== '--request' || flags.length !== 1)) {
+      fail('interrupted-sidecar-profile-unsupported');
+    }
     const request = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
-    return process.argv[2] === '--accept-native-memory' ? acceptNativeMemoryResult(request) : runUnitSidecar(request, { announce, ...cliObservers() });
+    return process.argv[2] === '--accept-native-memory' ? acceptNativeMemoryResult(request)
+      : runUnitSidecar(request, { announce, ...cliObservers(), retainedInterruptedCustody: retainInterruption });
   }).then(result => {
     process.stdout.write(`${JSON.stringify(result)}\n`);
   }).catch(error => { const retained = verificationFailureRef(error); if (retained) process.stderr.write(`[forge-verification-failure] ${JSON.stringify(retained)}\n`); process.stderr.write(`forge-unit-sidecar: ${error.code || 'sidecar-unit-failed'}\n`); process.exitCode = 1; });

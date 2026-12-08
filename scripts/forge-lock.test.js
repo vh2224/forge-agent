@@ -2,6 +2,7 @@
 'use strict';
 
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -334,11 +335,207 @@ async function testAsyncPrivateProcessDirectory() {
   } finally { process.kill = originalKill; remove(parent); }
 }
 
+function publicationFixture() {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'forge-publication-lock-')));
+  const owner = path.join(root, 'owner'), escrowDirectory = path.join(root, 'escrow');
+  fs.mkdirSync(path.join(owner, '.gsd', '.locks'), { recursive: true });
+  fs.mkdirSync(escrowDirectory, { mode: 0o700 });
+  return { root, owner, escrowDirectory, unitLeaseName: `unit-lease-${'a'.repeat(48)}` };
+}
+
+function testPublicationMutexEscrow() {
+  const fixture = publicationFixture();
+  const { owner, escrowDirectory, unitLeaseName } = fixture;
+  const name = 'unit-controller-transactions', directory = lock.lockPath(owner, name);
+  const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+  const witnesses = new Map();
+  let live = true, pinAccepted = false, collision = false, reportMoveOnly = false;
+  const moves = [];
+  const adapter = { ...fixture, assertCurrent: () => live,
+    pin(witness) {
+      const { sha256, ...row } = witness;
+      assert.strictEqual(sha256, sha(JSON.stringify(row)));
+      const staged = path.join(escrowDirectory, `${witness.role}-${witness.slot}.prepared`);
+      assert.strictEqual(sha(fs.readFileSync(lock.metaPath(staged))), witness.metadata_sha256);
+      assert.strictEqual(sha(`owner-${witness.owner_token}`), witness.marker_sha256);
+      assert(lock.matchesDirectoryLayout(staged, witness.owner_token, ['metadata.json']));
+      assert.strictEqual(lock.readPublicationMutexWitness(owner, witness.name, witness.slot), null);
+      const key = `${witness.role}-${witness.slot}`;
+      if (witnesses.has(key)) assert.strictEqual(witnesses.get(key), witness);
+      witnesses.set(key, witness);
+      return pinAccepted ? sha256 : undefined;
+    },
+    renameNoReplace({ source, destination, phase, witness }) {
+      assert.strictEqual(witnesses.get(`${witness.role}-${witness.slot}`), witness);
+      moves.push(phase);
+      if (reportMoveOnly) return true;
+      if (phase === 'publish' && collision) fs.mkdirSync(destination);
+      // This synchronous fixture models enforcement by the native adapter.
+      if (fs.existsSync(destination)) throw Object.assign(new Error('occupied'), { code: 'EEXIST' });
+      fs.renameSync(source, destination);
+      return true;
+    },
+  };
+  const originalKill = process.kill;
+  try {
+    const errorCode = code => error => error.code === code;
+    assert.throws(() => lock.createPublicationMutexAuthority({ ...adapter, renameNoReplace: undefined }), errorCode('publication-mutex-authority-required'));
+    assert.throws(() => lock.acquirePublicationMutexSync(owner, name, Object.freeze({})), errorCode('publication-mutex-authority-required'));
+    const authority = lock.createPublicationMutexAuthority(adapter);
+    assert.throws(() => lock.acquirePublicationMutexSync(owner, name, authority, { slot: 2 }), errorCode('publication-mutex-authority-required'));
+    assert.throws(() => lock.acquirePublicationMutexSync(owner, `unit-lease-${'b'.repeat(48)}`, authority), errorCode('publication-mutex-authority-required'));
+    assert.throws(() => lock.readPublicationMutexWitness(owner, name, 2), errorCode('publication-mutex-witness-invalid'));
+    assert.throws(() => lock.readPublicationMutexWitness(owner, `${unitLeaseName}\n`), errorCode('publication-mutex-witness-invalid'));
+    live = false;
+    assert.throws(() => lock.acquirePublicationMutexSync(owner, name, authority), errorCode('publication-mutex-authority-required'));
+    assert.deepStrictEqual(fs.readdirSync(escrowDirectory), []);
+    live = true;
+    assert.throws(() => lock.acquirePublicationMutexSync(owner, name, authority), errorCode('publication-mutex-pin-unconfirmed'));
+    assert(!fs.existsSync(directory));
+    assert.deepStrictEqual(moves, []);
+    const prepared = path.join(escrowDirectory, 'controller-1.prepared'), stagedMetadata = lock.metaPath(prepared);
+    const stagedBytes = fs.readFileSync(stagedMetadata);
+    fs.appendFileSync(stagedMetadata, '\n');
+    assert.throws(() => lock.acquirePublicationMutexSync(owner, name, authority), errorCode('publication-mutex-package-changed'));
+    fs.writeFileSync(stagedMetadata, stagedBytes);
+    pinAccepted = true; reportMoveOnly = true;
+    assert.throws(() => lock.acquirePublicationMutexSync(owner, name, authority), errorCode('publication-mutex-move-unconfirmed'));
+    assert(!fs.existsSync(directory));
+    reportMoveOnly = false; collision = true;
+    assert.throws(() => lock.acquirePublicationMutexSync(owner, name, authority), errorCode('LOCK_BUSY'));
+    assert.deepStrictEqual(fs.readdirSync(directory), [], 'a legacy writer can be paused between mkdir and metadata');
+    assert(fs.existsSync(prepared));
+    fs.rmdirSync(directory); collision = false;
+    const held = lock.acquirePublicationMutexSync(owner, name, authority);
+    const metadata = fs.readFileSync(lock.metaPath(directory));
+    const published = lock.readPublicationMutexWitness(owner, name);
+    assert.deepStrictEqual(published, witnesses.get('controller-1'));
+    const alias = path.join(fixture.root, 'owner-alias');
+    fs.symlinkSync(owner, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => lock.readPublicationMutexWitness(alias, name), errorCode('publication-mutex-layout-invalid'));
+    const marker = path.join(directory, `owner-${held.ownerToken}`), alienMarker = `${marker}.foreign`;
+    fs.renameSync(marker, alienMarker);
+    assert.throws(() => lock.readPublicationMutexWitness(owner, name), errorCode('publication-mutex-layout-invalid'));
+    fs.renameSync(alienMarker, marker);
+    const extraEntry = path.join(directory, 'unexpected');
+    fs.writeFileSync(extraEntry, 'unexpected');
+    assert.throws(() => lock.readPublicationMutexWitness(owner, name), errorCode('publication-mutex-layout-invalid'));
+    fs.unlinkSync(extraEntry);
+    fs.appendFileSync(lock.metaPath(directory), '\n');
+    assert.throws(() => lock.readPublicationMutexWitness(owner, name), errorCode('publication-mutex-metadata-invalid'));
+    const modified = { ...held.metadata, ttl_ms: held.metadata.ttl_ms + 1 };
+    fs.writeFileSync(lock.metaPath(directory), JSON.stringify(modified));
+    assert.notStrictEqual(lock.readPublicationMutexWitness(owner, name).sha256, published.sha256);
+    fs.writeFileSync(lock.metaPath(directory), metadata);
+    assert.deepStrictEqual(lock.readPublicationMutexWitness(owner, name), published);
+    assert(lock.assertOwned(held));
+    assert.strictEqual(lock.ownedMetadata(held, owner, name), held.metadata);
+    assert(!lock.assertOwned({ ...held }), 'raw readback is no capability');
+    assert.throws(() => lock.ownedMetadata({ ...held }, owner, name), errorCode('lock-owned-handle-required'));
+    process.kill = () => { assert.fail('typed recovery must not probe a PID'); };
+    assert.throws(() => lock.acquireProcessSync(owner, name, { retries: 1 }), errorCode('LOCK_BUSY'));
+    assert.strictEqual(lock.tryAcquireSync(owner, name, { ttlMs: 1, now: () => Date.now() + 86400000 }), null);
+    assert.strictEqual(lock.recoverIncompleteLock(owner, name, { confirmStopped: true, allowDeadProcessOwner: true }).ok, false);
+    assert.strictEqual(lock.releaseSync(owner, name, held.ownerToken, held.generation), false);
+    assert.strictEqual(lock.releaseHandle(held).ok, false);
+    assert.strictEqual(lock.renewHandle(held).ok, false);
+    assert.strictEqual(held.renew().ok, false);
+    assert.deepStrictEqual(fs.readFileSync(lock.metaPath(directory)), metadata);
+    fs.unlinkSync(lock.metaPath(directory));
+    assert.throws(() => lock.readPublicationMutexWitness(owner, name), errorCode('publication-mutex-metadata-invalid'));
+    assert.strictEqual(lock.tryAcquireSync(owner, name, { ttlMs: 1, now: () => Date.now() + 86400000 }), null);
+    assert.strictEqual(lock.recoverIncompleteLock(owner, name, { confirmStopped: true }).ok, false);
+    assert.strictEqual(held.release().ok, false);
+    fs.writeFileSync(lock.metaPath(directory), metadata);
+    const archive = path.join(escrowDirectory, 'controller-1.retired');
+    fs.mkdirSync(archive);
+    assert.strictEqual(held.release().ok, false);
+    assert(lock.assertOwned(held));
+    assert.deepStrictEqual(fs.readdirSync(archive), []);
+    fs.rmdirSync(archive);
+    live = false;
+    assert.strictEqual(held.release().ok, false);
+    assert(lock.assertOwned(held));
+    live = true;
+    assert(held.release().ok);
+    assert.deepStrictEqual(fs.readFileSync(lock.metaPath(archive)), metadata);
+    assert(!fs.existsSync(directory));
+    assert.strictEqual(lock.readPublicationMutexWitness(owner, name), null);
+    const successor = lock.acquireProcessSync(owner, name, { retries: 1 });
+    assert.throws(() => lock.readPublicationMutexWitness(owner, name), errorCode('publication-mutex-metadata-invalid'));
+    assert(held.release().ok, 'idempotent retirement does not touch a legacy successor');
+    assert(lock.assertOwned(successor));
+    assert(successor.renew().ok);
+    assert(successor.release().ok);
+    const registry = lock.acquirePublicationMutexSync(owner, 'runs-ownership', authority);
+    const inspectLease = lock.acquirePublicationMutexSync(owner, unitLeaseName, authority);
+    assert(inspectLease.release().ok);
+    const terminalLease = lock.acquirePublicationMutexSync(owner, unitLeaseName, authority, { slot: 2 });
+    assert.deepStrictEqual(lock.readPublicationMutexWitness(owner, unitLeaseName, 2), witnesses.get('lease-2'));
+    assert.notStrictEqual(terminalLease.generation, inspectLease.generation);
+    assert(inspectLease.release().ok);
+    assert(lock.assertOwned(terminalLease));
+    assert(terminalLease.release().ok);
+    assert(registry.release().ok);
+    console.log('PASS typed mutex pins its exact staging, refuses collisions and legacy takeover, and retires without touching a successor');
+  } finally { process.kill = originalKill; remove(fixture.root); }
+}
+
+function testPublicationMutexCrashPlacement() {
+  const name = 'runs-ownership';
+  for (const cut of ['before-pin', 'after-publish', 'after-release']) {
+    const fixture = publicationFixture();
+    try {
+      const { owner, escrowDirectory } = fixture;
+      const directory = lock.lockPath(owner, name);
+      const pin = path.join(escrowDirectory, 'pin.json');
+      const result = spawnSync(process.execPath, ['-e', `
+        const fs = require('fs'), lock = require(process.argv[1]);
+        const fixture = JSON.parse(process.argv[2]), cut = process.argv[3], pin = process.argv[4];
+        const authority = lock.createPublicationMutexAuthority({
+          ...fixture, assertCurrent: () => true,
+          pin(witness) {
+            if (cut === 'before-pin') process.exit(73);
+            fs.writeFileSync(pin, JSON.stringify(witness)); return witness.sha256;
+          },
+          renameNoReplace({ source, destination, phase }) {
+            if (fs.existsSync(destination)) throw Error('occupied');
+            fs.renameSync(source, destination);
+            if (cut === 'after-' + phase) process.exit(73);
+            return true;
+          },
+        });
+        lock.acquirePublicationMutexSync(fixture.owner, 'runs-ownership', authority).release();
+      `, require.resolve('./forge-lock'), JSON.stringify(fixture), cut, pin], { encoding: 'utf8', timeout: 5000 });
+      assert.strictEqual(result.status, 73, result.stderr || result.error);
+      if (cut === 'before-pin') {
+        assert(fs.existsSync(path.join(escrowDirectory, 'registry-1.prepared')));
+        assert(!fs.existsSync(pin));
+        assert(!fs.existsSync(directory));
+      } else {
+        assert(!fs.existsSync(path.join(escrowDirectory, 'registry-1.prepared')));
+        const active = cut === 'after-publish';
+        const exact = active ? directory : path.join(escrowDirectory, 'registry-1.retired');
+        const witness = JSON.parse(fs.readFileSync(pin, 'utf8'));
+        const raw = fs.readFileSync(lock.metaPath(exact));
+        assert.strictEqual(crypto.createHash('sha256').update(raw).digest('hex'), witness.metadata_sha256);
+        assert(lock.matchesDirectoryLayout(exact, witness.owner_token, ['metadata.json']));
+        assert.strictEqual(fs.existsSync(directory), active);
+        assert.deepStrictEqual(lock.readPublicationMutexWitness(owner, name), active ? witness : null);
+        if (active) assert.throws(() => lock.acquireProcessSync(owner, name, { retries: 1 }), e => e.code === 'LOCK_BUSY');
+      }
+    } finally { remove(fixture.root); }
+  }
+  console.log('PASS hard exit before the pin and after either move keeps the exact allowed disk layout');
+}
+
 async function main() {
   console.log(`forge-lock tests on ${process.platform}`);
   testInitialWindowsMkdirRetry();
   await testPrivateProcessDirectory();
   await testAsyncPrivateProcessDirectory();
+  testPublicationMutexEscrow();
+  testPublicationMutexCrashPlacement();
   const processRoot = temporary();
   try {
     const held = lock.acquireProcessSync(processRoot, 'process-owner', { ttlMs: 1 });

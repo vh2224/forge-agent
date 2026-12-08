@@ -29,6 +29,7 @@ const entries = new WeakMap();
 const refusals = new WeakMap();
 const attestations = new WeakMap();
 const revalidations = new WeakMap();
+const heldProducerSinks = new WeakMap();
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 
@@ -58,6 +59,7 @@ function liveEntry() {
 function requireEntry() {
   const entry = liveEntry();
   if (!entry) fail('managed-surface-capability-required');
+  if (entry.producer?.failed || entry.producer?.working) fail('managed-surface-attestation-required');
   return entry;
 }
 function isAttributionLive(handle) { const entry = entries.get(handle); return !!entry && !entry.closed; }
@@ -94,6 +96,32 @@ function attemptBinding(request, claimGeneration, leaseGeneration) {
   return { binding: Object.freeze(binding), attempt };
 }
 
+// The trusted host implements authenticated prepare/confirm IPC. This in-process
+// handle binds one producer to one attempt, never turns imported data into IPC.
+function createHeldProducerSink({ request, owner, claimGeneration, leaseGeneration, prepare, confirm } = {}) {
+  if (request?.scope !== 'milestone' || request?.unitType !== 'execute-task' || request.phase !== 'execute'
+      || request.route?.worker_mode !== 'sidecar' || request.ownerBroker || request.linked_begin_key || request.memberHandle !== undefined
+      || typeof owner !== 'string' || request?.claim?.generation !== claimGeneration || typeof claimGeneration !== 'string' || !claimGeneration
+      || typeof leaseGeneration !== 'string' || !leaseGeneration
+      || typeof request.resultFile !== 'string' || !path.isAbsolute(request.resultFile)
+      || [prepare, confirm].some(action => typeof action !== 'function' || action.constructor?.name === 'AsyncFunction')) {
+    fail('managed-surface-attestation-required');
+  }
+  const physical = fs.realpathSync.native(owner);
+  if (!sameRoot(request.contextRoot || request.cwd, physical)) fail('managed-surface-attestation-required');
+  const { binding } = attemptBinding(request, claimGeneration, leaseGeneration);
+  const handle = Object.freeze({});
+  const resultFile = roots.key(path.resolve(request.resultFile));
+  heldProducerSinks.set(handle, { owner: physical, resultFile, attemptSha: roots.digest(binding), prepare, confirm,
+    used: false, working: false, failed: false });
+  return handle;
+}
+
+function assertProducerFence(owner) {
+  const window = require('./forge-owner-transport-window');
+  require('./forge-artifact-reconciliation').lock.assertGuard(owner, window.currentPublicationGuard(owner, true));
+}
+
 // Creates the live context. The origin of every declared surface is read under
 // the caller's owner fence; a manual change before the first attributed write
 // therefore cannot become a baseline. Any declaration/binding/source refusal
@@ -101,11 +129,19 @@ function attemptBinding(request, claimGeneration, leaseGeneration) {
 function createActivityAttribution(options = {}) {
   const { request, owner, revalidate } = options;
   if (typeof revalidate !== 'function' || typeof owner !== 'string' || !request) fail('managed-surface-capability-required');
+  const producer = options.producerSink === undefined ? null : heldProducerSinks.get(options.producerSink);
+  if (options.producerSink !== undefined && (!producer || producer.used || options.kind && options.kind !== 'activity'
+      || !sameRoot(owner, producer.owner))) fail('managed-surface-attestation-required');
+  if (producer) assertProducerFence(producer.owner);
   // Live scope revalidation failures propagate unchanged: they are not refusals.
   revalidate();
   try {
     surfaces.getDeclaration(options.version === undefined ? surfaces.VERSION : options.version);
     const { binding, attempt } = attemptBinding(request, options.claimGeneration, options.leaseGeneration);
+    if (producer && (producer.attemptSha !== roots.digest(binding) || typeof request.resultFile !== 'string'
+        || !path.isAbsolute(request.resultFile) || roots.key(path.resolve(request.resultFile)) !== producer.resultFile)) {
+      fail('managed-surface-attestation-required');
+    }
     const declaration = surfaces.getDeclaration();
     const chains = new Map(), bytes = new Map(), origin = {};
     for (const surface of declaration.surfaces) {
@@ -123,13 +159,15 @@ function createActivityAttribution(options = {}) {
     const handle = Object.freeze({});
     entries.set(handle, {
       kind: options.kind || 'activity', owner: fs.realpathSync.native(owner), binding, attempt, revalidate,
-      onAdopt: typeof options.onAdopt === 'function' ? options.onAdopt : null, attest: attestation,
+      onAdopt: typeof options.onAdopt === 'function' ? options.onAdopt : null, attest: attestation, producer,
       resultFile: request.resultFile, codeRoots: (request.execution_contract?.code_roots || []).map(row => row.path),
       chains, bytes, createdDirs: new Set(), anchor, baseline, baselineSha: surfaces.snapshotDigest(baseline),
       store: null, journal: null, sequence: 0, previousRow: null, closed: false,
     });
+    if (producer) producer.used = true;
     return handle;
   } catch (error) {
+    if (producer) throw error;
     return refusalHandle(managedError(error) ? error.code : 'managed-surface-binding-invalid');
   }
 }
@@ -154,16 +192,60 @@ function fence(owner, action) {
   if (windows.observed(owner) || windows.currentPublicationGuard(owner) !== undefined) return windows.withMutation(owner, action);
   return require('./forge-artifact-reconciliation').withOwnerLock(owner, action);
 }
-function resolveStore(entry) {
-  if (entry.store) return entry.store;
-  let store;
+function managedResultTarget(entry) {
   try {
     const xllm = require('./forge-xllm');
     let target = xllm.validateResultFileTarget(entry.resultFile, entry.owner);
     for (const root of entry.codeRoots) target = xllm.validateResultFileTarget(target, root);
-    store = `${target}.managed-surfaces`;
+    const store = `${target}.managed-surfaces`;
     for (const root of [entry.owner, ...entry.codeRoots]) if (roots.within(fs.realpathSync.native(root), store)) throw new Error('inside');
+    return { target, store };
   } catch { fail('managed-surface-store-invalid'); }
+}
+
+function originIdentity(entry) {
+  return { attempt_sha256: entry.producer.attemptSha, anchor_sha256: entry.baseline[ANCHOR_KEY],
+    result_file_sha256: roots.digest(entry.producer.resultFile) };
+}
+
+// Original host startup binds the zero-row origin before any owner events or
+// worker invocation. Never read or adopt an existing journal here.
+function retainedProducerOrigin(attribution) {
+  const entry = entries.get(attribution);
+  if (!entry || entry.closed || (contexts.getStore() && contexts.getStore() !== attribution)) {
+    fail('managed-surface-capability-required');
+  }
+  const assertFresh = () => {
+    if (entry.closed || !entry.producer || entry.producer.failed || entry.producer.working
+        || entry.sequence !== 0 || entry.previousRow || entry.journal || entry.store) fail('managed-surface-attestation-required');
+    assertProducerFence(entry.owner);
+  };
+  assertFresh();
+  const revalidated = entry.revalidate();
+  if (revalidated instanceof Promise) revalidated.catch(() => {});
+  if (typeof revalidated?.then === 'function') fail('managed-surface-attestation-required');
+  assertFresh();
+  const { target, store } = managedResultTarget(entry);
+  if (roots.key(target) !== entry.producer.resultFile) fail('managed-surface-store-invalid');
+  let existing;
+  try { existing = fs.lstatSync(store); }
+  catch (error) { if (error.code !== 'ENOENT') fail('managed-surface-store-invalid'); }
+  if (existing) fail('managed-surface-audit-prefix-changed');
+  for (const { id } of surfaces.getDeclaration().surfaces) {
+    const relative = surfaces.surfacePath(id, entry.attempt);
+    const prior = entry.bytes.get(relative), current = readCurrent(entry, id);
+    if (!entry.bytes.has(relative) || (prior === null ? current !== null : !current?.equals(prior))) {
+      fail('managed-surface-source-unstable');
+    }
+  }
+  assertFresh();
+  return Object.freeze(originIdentity(entry));
+}
+
+function resolveStore(entry) {
+  if (entry.store) return entry.store;
+  const { target, store } = managedResultTarget(entry);
+  if (entry.producer && roots.key(target) !== entry.producer.resultFile) fail('managed-surface-store-invalid');
   let directory = null;
   try { directory = fs.lstatSync(store); } catch (error) { if (error.code !== 'ENOENT') fail('managed-surface-store-invalid'); }
   if (!directory) {
@@ -250,39 +332,104 @@ function restoreBytes(entry, relative, surface, before) {
   } catch { /* the snapshot guard still refuses any residue */ }
 }
 
+function producerTransition(entry, row, journal) {
+  const next = crypto.createHash('sha256');
+  // readJournal verifies the original rows already use this exact wire format.
+  for (const prior of journal.rows) next.update(JSON.stringify(prior)).update('\n');
+  next.update(JSON.stringify(row)).update('\n');
+  return { kind: 'managed-held-producer-v1', owner: entry.owner, ...originIdentity(entry),
+    sequence: row.sequence, row_sha256: surfaces.attributionRowDigest(row),
+    previous_row_sha256: row.previous_row_sha256, path: row.path, surface_id: row.surface_id, writer: row.writer,
+    before_sha256: row.before_sha256, after_sha256: row.after_sha256,
+    before_journal_sha256: journal.anchor?.sha256 ?? null, after_journal_sha256: next.digest('hex') };
+}
+
+function requireProducerAck(action, phase, transition) {
+  const challenge = deepFreeze({ ...transition, phase });
+  let ack;
+  try { ack = action(challenge); } catch { fail('managed-surface-attestation-required'); }
+  if (ack instanceof Promise) ack.catch(() => {});
+  if (!ack || typeof ack.then === 'function' || ack.phase !== phase || ack.challenge_sha256 !== roots.digest(challenge)) {
+    fail('managed-surface-attestation-required');
+  }
+}
+
+function assertProducerObservation(entry, store, surfaceId, expectedJournal, expectedBytes, afterWrite = false) {
+  if (entry.closed) fail('managed-surface-attestation-required');
+  assertProducerFence(entry.owner);
+  entry.revalidate(afterWrite && surfaceId === 'unit-lease' ? { projection: true } : undefined);
+  if (roots.digest(surfaces.readJournal(store).anchor) !== roots.digest(expectedJournal)) fail('managed-surface-audit-prefix-changed');
+  if (hashOf(readCurrent(entry, surfaceId)) !== expectedBytes) fail('managed-surface-source-unstable');
+}
+
 // Shared tail of every attributed transition, inside the owner fence:
 // validation, preimage, (optional) write, journal row and exact adoption.
 function commit(entry, resolved, before, after, write, writer) {
   const surface = resolved.surface, relative = resolved.path;
+  const producer = entry.producer;
+  // Late attestations cannot stand in for a prepared writer. An opt-in writer
+  // must participate before its own mutation, which this path can only ensure
+  // for a write performed by the canonical commit itself.
+  if (producer && !write) {
+    producer.failed = true;
+    fail('managed-surface-attestation-required');
+  }
   const verdict = surfaces.validateTransition(surface.id, before, after, { binding: entry.attempt });
   if (!verdict.ok) fail(verdict.reason_code);
   if (hashOf(before) === hashOf(after)) return Object.freeze({ path: relative, unchanged: true, sequence: entry.sequence });
   const store = resolveStore(entry);
   // The journal prefix must still be exactly what this context last wrote,
   // checked before any owner byte changes (appendJournalRow re-checks after).
-  const seen = surfaces.readJournal(store).anchor;
+  const observed = surfaces.readJournal(store), seen = observed.anchor;
   if ((seen ? seen.sha256 : null) !== (entry.journal ? entry.journal.sha256 : null)) fail('managed-surface-audit-prefix-changed');
+  if (producer && roots.digest(seen) !== roots.digest(entry.journal)) fail('managed-surface-audit-prefix-changed');
   // T01 verifies a preimage for every transition with prior bytes; field-update
   // needs it for restore, append-only keeps it so the chain stays verifiable.
-  if (before !== null) surfaces.retainPreimage(store, before);
+  if (before !== null && !producer) surfaces.retainPreimage(store, before);
   // The row carries the full attempt (fingerprint, recovery identity, claim and
   // lease generations) and only the directories this exact write creates.
   const row = surfaces.createAttributionRow({ attempt: entry.binding, surface_id: surface.id, before, after, writer,
     created_dirs: write ? missingDirs(entry, relative) : [],
     sequence: entry.sequence + 1, previous_row_sha256: entry.previousRow, baseline_sha256: entry.baselineSha });
-  if (write) write();
-  let journal;
-  try { journal = surfaces.appendJournalRow(store, row, entry.journal); }
-  catch (error) { if (write) restoreBytes(entry, relative, surface, before); throw error; }
-  entry.journal = journal; entry.sequence += 1; entry.previousRow = surfaces.attributionRowDigest(row);
-  // Post-write CAS: adopt only if the owner still holds exactly the after bytes.
-  const final = readCurrent(entry, surface.id);
-  if (hashOf(final) !== hashOf(after)) fail('managed-surface-source-unstable');
-  entry.chains.get(relative).push(hashOf(after));
-  entry.bytes.set(relative, after);
-  if (entry.onAdopt) entry.onAdopt(relative, hashOf(after));
-  return Object.freeze({ path: relative, surface_id: surface.id, sequence: row.sequence, before_sha256: row.before_sha256,
-    after_sha256: row.after_sha256, preimage_sha256: row.preimage_sha256, journal_sha256: journal.sha256 });
+  if (producer) producer.working = true;
+  try {
+    const transition = producer ? producerTransition(entry, row, observed) : null;
+    if (producer) {
+      assertProducerFence(entry.owner);
+      requireProducerAck(producer.prepare, 'prepare', transition);
+      if (before !== null) surfaces.retainPreimage(store, before);
+      assertProducerObservation(entry, store, surface.id, entry.journal, row.before_sha256);
+    }
+    if (write) write();
+    let journal;
+    try { journal = surfaces.appendJournalRow(store, row, entry.journal); }
+    catch (error) {
+      // A prepared peer may still see the intended transition. Keep the exact
+      // observed effect of that writer until fresh recovery can reconcile it.
+      if (write && !producer) restoreBytes(entry, relative, surface, before);
+      throw error;
+    }
+    if (producer) {
+      if (journal.sha256 !== transition.after_journal_sha256 || journal.rows !== row.sequence) fail('managed-surface-audit-prefix-changed');
+      assertProducerObservation(entry, store, surface.id, journal, row.after_sha256, true);
+      // If confirmation is lost, the durable write and journal may already be
+      // in the peer's history. Leave both bytes and refuse further adoption.
+      requireProducerAck(producer.confirm, 'confirm', transition);
+      assertProducerObservation(entry, store, surface.id, journal, row.after_sha256, true);
+    }
+    entry.journal = journal; entry.sequence += 1; entry.previousRow = surfaces.attributionRowDigest(row);
+    if (hashOf(readCurrent(entry, surface.id)) !== hashOf(after)) fail('managed-surface-source-unstable');
+    entry.chains.get(relative).push(hashOf(after));
+    entry.bytes.set(relative, after);
+    if (entry.onAdopt) entry.onAdopt(relative, hashOf(after));
+    return Object.freeze({ path: relative, surface_id: surface.id, sequence: row.sequence, before_sha256: row.before_sha256,
+      after_sha256: row.after_sha256, preimage_sha256: row.preimage_sha256, journal_sha256: journal.sha256 });
+  } catch (error) {
+    if (producer) producer.failed = true;
+    throw error;
+  } finally {
+    if (producer) producer.working = false;
+  }
 }
 
 // Canonical in-process writer: the bytes are produced and written here, under
@@ -307,6 +454,24 @@ function writeManagedSurface({ surface, path: relative, writer, produce } = {}) 
     }, writer);
   });
 }
+// The lease mutex and canonical rename stay with the lease module. The held
+// producer must authorize this exact lease transition before the rename.
+function authorProtectedLeaseWrite(proof, publishLease) {
+  const entry = requireEntry();
+  if (!entry.producer) fail('managed-surface-attestation-required');
+  assertProducerFence(entry.owner);
+  entry.revalidate();
+  const change = require('./forge-unit-lease').inspectProtectedLeaseWrite(proof, publishLease);
+  if (change.owner !== entry.owner || change.unit !== entry.binding.unit || change.generation !== entry.binding.lease_generation) {
+    fail('managed-surface-attribution-forged');
+  }
+  const resolved = declared(entry, 'unit-lease', change.path);
+  const writer = 'scripts/forge-unit-lease.js#openProtectedWindow';
+  if (resolved.surface.capability !== 'in-scope' || !resolved.surface.writers.includes(writer)) fail('managed-surface-attribution-forged');
+  if (hashOf(change.beforeBytes) !== head(entry, resolved.path)) fail('managed-surface-baseline-unbound');
+  return commit(entry, resolved, change.beforeBytes, change.afterBytes, publishLease, writer);
+}
+
 // A canonical writer that wrote by itself records the exact transition under
 // the SAME owner fence it still holds: before must be the chain head and the
 // current bytes must be exactly the after bytes.
@@ -401,6 +566,7 @@ function attestManagedAppends() {
 function projectExpected(root, before) {
   const entry = liveEntry();
   if (!entry || !before || typeof before !== 'object' || !sameRoot(root, entry.owner)) return before;
+  if (entry.producer?.failed) fail('managed-surface-attestation-required');
   const written = [...entry.chains].filter(([, chain]) => chain.length > 1);
   if (!written.length && !entry.createdDirs.size) return before;
   entry.revalidate({ projection: true });
@@ -496,35 +662,64 @@ function verdictRow(relative, status, reason, attempt) {
   return Object.freeze(declaredPath ? { path: relative, status, reason_code: reason }
     : { path_sha256: sha(relative), class: neverDeclaredId(relative) || 'arbitrary', status, reason_code: reason });
 }
+function journalAttested(revalidate, challenge, originalProducer) {
+  let proof = null;
+  try { proof = revalidate(challenge); } catch { proof = null; }
+  return !!proof && !proof.then && proof.observed === true && proof.journal_sha256 === challenge.journal_sha256
+    && proof.attempt_sha256 === challenge.attempt_sha256 && typeof proof.reference === 'string' && !!proof.reference.trim()
+    && proof.reference.length <= 512 && !/[\r\n]/.test(proof.reference)
+    && (!originalProducer || ['rows', 'anchor_sha256', 'result_file_sha256', 'row_sha256'].every(key => proof[key] === challenge[key]));
+}
+
 // Per path: attributed only with a live context of this attempt, or a live
 // revalidation adapter attesting the exact journal head and attempt binding,
 // plus a valid T01 chain. A receipt without the v1 marker is legacy.
-function classifyOwnerDelta({ request, receiptFile, before, current, revalidation } = {}) {
+function classifyOwnerDelta({ request, receiptFile, before, current, revalidation, requireOriginalProducer = false } = {}) {
   if (!before || !current || typeof before !== 'object' || typeof current !== 'object') fail('managed-surface-input-invalid');
   const paths = changedPaths(before, current);
-  let receipt;
-  try { receipt = JSON.parse(readBounded(receiptFile, 8 * 1024 * 1024)); } catch (error) { if (managedError(error)) throw error; receipt = null; }
-  const marker = receipt?.recovery_baseline?.managed_surfaces;
   const r = request || {};
   const attempt = { dispatch_id: r.dispatchId, unit: `execute-task/${r.taskId}`, run: r.runId || r.milestoneId,
     milestone: r.scope === 'standalone-task' ? null : r.milestoneId, slice: r.scope === 'standalone-task' ? null : r.sliceId };
-  const all = (status, reason) => deepFreeze({ status: paths.length ? status : 'attributed',
+  const all = (status, reason) => deepFreeze({ status: paths.length || requireOriginalProducer ? status : 'attributed',
     paths: paths.map(key => verdictRow(key, status, reason, attempt)) });
-  if (!marker) return all('legacy', null);
-  try { surfaces.getDeclaration(marker.declaration); } catch { return all('legacy', 'managed-surface-version-unknown'); }
+  let receipt, receiptBytes, originalSource;
+  if (requireOriginalProducer) {
+    try {
+      const owner = fs.realpathSync.native(r.contextRoot || r.cwd);
+      const { target, store } = managedResultTarget({ resultFile: r.resultFile, owner,
+        codeRoots: [r.cwd, ...(r.execution_contract?.code_roots || []).map(root => root.path)] });
+      const canonicalReceipt = `${target}.receipt.json`;
+      if (roots.key(path.resolve(receiptFile)) !== roots.key(canonicalReceipt)
+          || roots.key(fs.realpathSync.native(receiptFile)) !== roots.key(canonicalReceipt)) {
+        return all('unexplained', 'managed-surface-attribution-foreign');
+      }
+      originalSource = { owner, store, result_file_sha256: roots.digest(roots.key(target)) };
+    } catch (error) { return all('unexplained', managedError(error) ? error.code : 'managed-surface-store-invalid'); }
+  }
+  try { receiptBytes = readBounded(receiptFile, 8 * 1024 * 1024); receipt = JSON.parse(receiptBytes); }
+  catch (error) { if (managedError(error)) throw error; receipt = null; }
+  const marker = receipt?.recovery_baseline?.managed_surfaces;
+  if (!marker) return requireOriginalProducer ? all('unexplained', 'managed-surface-attestation-required') : all('legacy', null);
+  try { surfaces.getDeclaration(marker.declaration); }
+  catch { return all(requireOriginalProducer ? 'unexplained' : 'legacy', 'managed-surface-version-unknown'); }
   if (marker.declaration_sha256 !== surfaces.declarationDigest()) return all('unexplained', 'managed-surface-attribution-forged', attempt);
   const entry = liveEntry();
-  const live = entry && entry.binding.dispatch_id === r.dispatchId && receipt.dispatch_id === entry.binding.dispatch_id
+  const live = !requireOriginalProducer && entry && entry.binding.dispatch_id === r.dispatchId && receipt.dispatch_id === entry.binding.dispatch_id
     && receipt.fingerprint === entry.binding.fingerprint ? entry : null;
   let store, journal, anchor;
   try {
-    if (live) store = resolveStore(live);
+    if (originalSource) store = originalSource.store;
+    else if (live) store = resolveStore(live);
     else {
       const xllm = require('./forge-xllm');
       store = `${xllm.validateResultFileTarget(r.resultFile, fs.realpathSync.native(r.contextRoot || r.cwd))}.managed-surfaces`;
     }
     journal = surfaces.readJournal(store);
-    anchor = JSON.parse(readBounded(path.join(store, ANCHOR_FILE), 64 * 1024) || 'null');
+    const anchorBytes = readBounded(path.join(store, ANCHOR_FILE), 64 * 1024);
+    anchor = JSON.parse(anchorBytes || 'null');
+    if (requireOriginalProducer && (!anchorBytes || !anchorBytes.equals(Buffer.from(`${JSON.stringify(anchor)}\n`, 'utf8')))) {
+      return all('unexplained', 'managed-surface-attribution-invalid');
+    }
   } catch (error) { return all('unexplained', managedError(error) ? error.code : 'managed-surface-store-invalid', attempt); }
   if (!anchor || anchor.schema !== ANCHOR_SCHEMA || anchor.attempt?.dispatch_id !== r.dispatchId
       || anchor.attempt?.fingerprint !== receipt.fingerprint || receipt.dispatch_id !== r.dispatchId) return all('unexplained', 'managed-surface-attribution-foreign', attempt);
@@ -539,20 +734,17 @@ function classifyOwnerDelta({ request, receiptFile, before, current, revalidatio
   const baseline = { ...anchor.origin, [ANCHOR_KEY]: roots.digest(anchor) };
   let authorityCode = null;
   if (live) {
-    if (roots.digest(live.anchor) !== roots.digest(anchor)) authorityCode = 'managed-surface-attribution-foreign';
+    if (live.producer?.failed || live.producer?.working) authorityCode = 'managed-surface-attestation-required';
+    else if (roots.digest(live.anchor) !== roots.digest(anchor)) authorityCode = 'managed-surface-attribution-foreign';
     else if ((live.journal ? live.journal.sha256 : null) !== (journal.anchor ? journal.anchor.sha256 : null)) authorityCode = 'managed-surface-audit-prefix-changed';
-  } else {
+  } else if (!requireOriginalProducer) {
     const revalidate = revalidations.get(revalidation);
     if (!revalidate) authorityCode = 'managed-surface-capability-required';
     else {
       const challenge = deepFreeze({ owner: fs.realpathSync.native(r.contextRoot || r.cwd), dispatch_id: r.dispatchId,
         receipt_sha256: sha(readBounded(receiptFile, 8 * 1024 * 1024)), attempt_sha256: roots.digest(anchor.attempt),
         journal_sha256: journal.anchor ? journal.anchor.sha256 : null, rows: journal.rows.length });
-      let proof = null;
-      try { proof = revalidate(challenge); } catch { proof = null; }
-      if (!proof || proof.then || proof.observed !== true || proof.journal_sha256 !== challenge.journal_sha256
-          || proof.attempt_sha256 !== challenge.attempt_sha256 || typeof proof.reference !== 'string' || !proof.reference.trim()
-          || proof.reference.length > 512 || /[\r\n]/.test(proof.reference)) authorityCode = 'managed-surface-capability-required';
+      if (!journalAttested(revalidate, challenge, false)) authorityCode = 'managed-surface-capability-required';
     }
   }
   const chainCurrent = { [ANCHOR_KEY]: baseline[ANCHOR_KEY] };
@@ -563,6 +755,16 @@ function classifyOwnerDelta({ request, receiptFile, before, current, revalidatio
   let chain;
   try { chain = surfaces.verifyAttributionChain({ attempt: fullAttempt, baseline, current: chainCurrent, rows: [...journal.rows], store }); }
   catch (error) { return all('unexplained', managedError(error) ? error.code : 'managed-surface-attribution-invalid', attempt); }
+  if (requireOriginalProducer) {
+    const last = journal.rows.at(-1), revalidate = revalidations.get(revalidation);
+    if (!chain.ok || !last) return all('unexplained', 'managed-surface-attribution-invalid');
+    if (!revalidate) return all('unexplained', 'managed-surface-capability-required');
+    const challenge = Object.freeze({ owner: originalSource.owner, dispatch_id: r.dispatchId, receipt_sha256: sha(receiptBytes),
+      attempt_sha256: roots.digest(fullAttempt), journal_sha256: journal.anchor.sha256, rows: journal.rows.length,
+      anchor_sha256: baseline[ANCHOR_KEY], result_file_sha256: originalSource.result_file_sha256,
+      row_sha256: surfaces.attributionRowDigest(last) });
+    if (!journalAttested(revalidate, challenge, true)) return all('unexplained', 'managed-surface-capability-required');
+  }
   const byPath = new Map(chain.paths.map(row => [row.path, row]));
   const rows = paths.map(key => {
     const verdict = byPath.get(key);
@@ -585,6 +787,7 @@ function classifyOwnerDelta({ request, receiptFile, before, current, revalidatio
 module.exports = {
   REASON_CODES, ATTRIBUTION_CODES, MAX_CHANGES,
   createActivityAttribution, runWithAttribution, releaseAttribution, isAttributionLive, withManagedAttribution, currentAttribution,
-  writeManagedSurface, recordManagedWrite, createManagedAppendAttestationAdapter, attestManagedAppends,
+  writeManagedSurface, authorProtectedLeaseWrite, recordManagedWrite, createManagedAppendAttestationAdapter, attestManagedAppends,
+  createHeldProducerSink, retainedProducerOrigin,
   projectExpected, describeMismatch, describeJournalMismatch, createAttributionRevalidationAdapter, classifyOwnerDelta,
 };

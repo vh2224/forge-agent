@@ -16,14 +16,31 @@ function appendHookEvidence(owner,fileSlug,line){
  if(typeof fileSlug!=='string'||path.basename(fileSlug)!==fileSlug||!/^evidence[-~][A-Za-z0-9_.~-]+\.jsonl$/.test(fileSlug))throw error('hook-evidence-path-invalid');
  if(typeof line!=='string'||Buffer.byteLength(line)>2048||/[\r\n]/.test(line))throw error('hook-evidence-record-invalid');
  JSON.parse(line);
+ function append(deferral) {
+  const dir=deferral?hookControlDirectory(owner,['hook-evidence',deferral.channel],true):path.join(owner,'.gsd','forge');
+  fs.mkdirSync(dir,{recursive:true});
+  const file=path.join(dir,fileSlug);
+  if(fs.existsSync(file)&&(!fs.lstatSync(file).isFile()||fs.lstatSync(file).isSymbolicLink()))throw error('hook-evidence-path-invalid');
+  fs.appendFileSync(file,line+'\n',{encoding:'utf8',mode:0o600});
+  return{deferred:!!deferral,file,binding_sha256:deferral?.binding_sha256||null};
+ }
+ const pending=retainedSidecarHookDeferral(owner);
+ if(pending)return append(pending);
  const seen=observed(owner);
- const dir=seen?path.join(controlRoot(owner),'hook-evidence',seen.sha256):path.join(owner,'.gsd','forge');
- const append=()=>{fs.mkdirSync(dir,{recursive:true});const file=path.join(dir,fileSlug);if(fs.existsSync(file)&&(!fs.lstatSync(file).isFile()||fs.lstatSync(file).isSymbolicLink()))throw error('hook-evidence-path-invalid');fs.appendFileSync(file,line+'\n',{encoding:'utf8',mode:0o600});return{deferred:!!seen,file,binding_sha256:seen?.sha256||null};};
+ if(seen){
+  if(observed(owner)?.sha256!==seen.sha256)throw error('owner-window-binding-changed');
+  return append({channel:seen.sha256,binding_sha256:seen.sha256});
+ }
  // Recheck under the same owner mutation serialization when no window exists:
- // a newly starting preparation cannot race an ordinary append.
- if(!seen)return withMutation(owner,append);
- if(observed(owner)?.sha256!==seen.sha256)throw error('owner-window-binding-changed');
- return append();
+ // a newly starting preparation or recovery marker cannot race an ordinary append.
+ try{return withMutation(owner,()=>append(retainedSidecarHookDeferral(owner)));}
+ catch(cause){
+  if(['LOCK_BUSY','owner-window-busy'].includes(cause.code)){
+   const current=retainedSidecarHookDeferral(owner);
+   if(current)return append(current);
+  }
+  throw cause;
+ }
 }
 function held(cap){const entry=cap&&caps.get(cap);if(!entry||!locks.assertOwned(entry.lock))throw error('owner-window-capability-required');const seen=observed(entry.owner);if(!seen||seen.sha256!==entry.binding_sha256)throw error('owner-window-binding-changed');assertNoSidecarRetirementIntent(entry.owner);return entry;}
 function assertMutationAllowed(owner){owner=ownerOf(owner);const seen=observed(owner);if(!seen){if(present(sidecarPending(owner)))throw error('sidecar-retirement-readback-pending');return true;}const cap=context.getStore()?.cap,entry=cap&&caps.get(cap);if(!entry||entry.owner!==owner)throw error('owner-window-busy');held(cap);return true;}
@@ -36,6 +53,258 @@ function withMutation(owner,action,acquisitionBudget){
  assertMutationAllowed(owner);
  const guard=recon.lock({owner},acquisitionBudget);
  try{return withPublicationContext(owner,guard,()=>context.run({...context.getStore(),acquisitionBudget,mutation:true},()=>{recon.lock.assertGuard(owner,guard);assertMutationAllowed(owner);return action(guard,acquisitionBudget);}));}finally{guard.release();}
+}
+
+const COMPACT_SIGNAL_FILE = 'compact-signal.json';
+const COMPACT_BACKUP_FILE = 'STATE.pre-compact.md';
+const COMPACT_SIGNAL_LIMIT = 4096;
+const COMPACT_BACKUP_LIMIT = 8 * 1024 * 1024;
+const RETAINED_SIDECAR_RECOVERY = 'retained-sidecar-recovery.json';
+
+function compactDirectory(base, components, create = false) {
+  let directory = base;
+  for (const component of components) {
+    directory = path.join(directory, component);
+    let stat;
+    try { stat = fs.lstatSync(directory); }
+    catch (cause) {
+      if (cause.code !== 'ENOENT') throw cause;
+      if (!create) return null;
+      try { fs.mkdirSync(directory, { mode: 0o700 }); }
+      catch (collision) { if (collision.code !== 'EEXIST') throw collision; }
+      stat = fs.lstatSync(directory);
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()
+        || roots.key(fs.realpathSync.native(directory)) !== roots.key(directory)) throw error('compact-channel-path-invalid');
+  }
+  return directory;
+}
+function compactRead(dir, name, limit = COMPACT_SIGNAL_LIMIT) {
+  if (!dir) return null;
+  const file = path.join(dir, name);
+  let before;
+  try { before = fs.lstatSync(file); }
+  catch (cause) { if (cause.code === 'ENOENT') return null; throw cause; }
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.size > limit) throw error('compact-channel-path-invalid');
+  const read = require('./forge-autonomy-sources').readBoundedStableFile(file, before.size);
+  if (read.error || read.stat.nlink !== 1 || read.stat.ino !== before.ino || read.stat.dev !== before.dev
+      || read.stat.mtimeMs !== before.mtimeMs || read.stat.ctimeMs !== before.ctimeMs) throw error('compact-channel-read-changed');
+  return { bytes: read.buffer, mtime: read.stat.mtimeMs,
+    identity: digest([sha(read.buffer), read.stat.dev, read.stat.ino, read.stat.mtimeMs, read.stat.ctimeMs]) };
+}
+function hookControlDirectory(owner, parts, create) {
+  const base = fs.realpathSync.native(require('node:os').tmpdir());
+  const control = path.basename(controlRoot(owner));
+  if (roots.within(owner, path.join(base, control))) throw error('compact-channel-path-invalid');
+  return compactDirectory(base, [control, ...parts], create);
+}
+function retainedSidecarRecoveryScope(value) {
+  if (!value || !Object.hasOwn(value, 'operation_id') || !Object.hasOwn(value, 'binding_sha256')
+      || !['operation_id', 'binding_sha256'].every(key => typeof value[key] === 'string' && /^[a-f0-9]{64}$/.test(value[key]))) {
+    throw error('retained-sidecar-recovery-marker-invalid');
+  }
+  return { operation_id: value.operation_id, binding_sha256: value.binding_sha256 };
+}
+function retainedSidecarRecoveryBytes(owner, scope) {
+  return Buffer.from(JSON.stringify({ schema_version: 1, owner, ...scope }) + '\n');
+}
+function retainedSidecarRecoveryMarker(owner, directory) {
+  const read = compactRead(directory, RETAINED_SIDECAR_RECOVERY);
+  if (!read) return null;
+  let scope;
+  try { scope = retainedSidecarRecoveryScope(JSON.parse(read.bytes)); }
+  catch { throw error('retained-sidecar-recovery-marker-invalid'); }
+  if (!read.bytes.equals(retainedSidecarRecoveryBytes(owner, scope))) throw error('retained-sidecar-recovery-marker-invalid');
+  return scope;
+}
+function retainedSidecarHookDeferral(owner) {
+  try {
+    const marker = retainedSidecarRecoveryMarker(owner, hookControlDirectory(owner, [], false));
+    return marker ? { channel: marker.binding_sha256, binding_sha256: marker.binding_sha256 } : null;
+  } catch {
+    return { channel: 'retained-sidecar-recovery-unmeasured', binding_sha256: null };
+  }
+}
+function readRetainedSidecarRecovery(owner, guard) {
+  owner = ownerOf(owner);
+  require('./forge-artifact-reconciliation').lock.assertHeld(owner, guard);
+  return retainedSidecarRecoveryMarker(owner, hookControlDirectory(owner, [], false));
+}
+function markRetainedSidecarRecovery(owner, value, guard) {
+  owner = ownerOf(owner);
+  const { lock } = require('./forge-artifact-reconciliation');
+  lock.assertHeld(owner, guard);
+  const scope = retainedSidecarRecoveryScope(value);
+  const directory = hookControlDirectory(owner, [], false);
+  const existing = retainedSidecarRecoveryMarker(owner, directory);
+  const seen = observed(owner);
+  if (existing) {
+    if (digest(existing) !== digest(scope) || seen && seen.sha256 !== scope.binding_sha256) {
+      throw error('retained-sidecar-recovery-marker-conflict');
+    }
+    return { marked: true, existing: true };
+  }
+  if (!directory || !seen || seen.sha256 !== scope.binding_sha256 || seen.binding.kind !== 'unit-execution'
+      || seen.binding.coordination !== 'observed-host-session-v1') throw error('retained-sidecar-recovery-marker-window-mismatch');
+  lock.assertHeld(owner, guard);
+  const descriptor = fs.openSync(path.join(directory, RETAINED_SIDECAR_RECOVERY), 'wx', 0o600);
+  try { fs.writeFileSync(descriptor, retainedSidecarRecoveryBytes(owner, scope)); fs.fsyncSync(descriptor); }
+  finally { fs.closeSync(descriptor); }
+  return { marked: true, existing: false };
+}
+function clearRetainedSidecarRecovery(owner, value, guard) {
+  owner = ownerOf(owner);
+  const { lock } = require('./forge-artifact-reconciliation');
+  lock.assertHeld(owner, guard);
+  const scope = retainedSidecarRecoveryScope(value);
+  const directory = hookControlDirectory(owner, [], false);
+  const existing = retainedSidecarRecoveryMarker(owner, directory);
+  if (!existing) return { cleared: false };
+  if (digest(existing) !== digest(scope)) throw error('retained-sidecar-recovery-marker-conflict');
+  lock.assertHeld(owner, guard);
+  fs.unlinkSync(path.join(directory, RETAINED_SIDECAR_RECOVERY));
+  return { cleared: true };
+}
+function compactWrite(dir, name, bytes) {
+  compactRead(dir, name, name === COMPACT_BACKUP_FILE ? COMPACT_BACKUP_LIMIT : COMPACT_SIGNAL_LIMIT);
+  const temp = path.join(dir, `.compact-${crypto.randomUUID()}.tmp`);
+  const descriptor = fs.openSync(temp, 'wx', 0o600);
+  try {
+    try { fs.writeFileSync(descriptor, bytes); } finally { fs.closeSync(descriptor); }
+    fs.renameSync(temp, path.join(dir, name));
+  } finally {
+    try { fs.unlinkSync(temp); } catch (cause) { if (cause.code !== 'ENOENT') throw cause; }
+  }
+}
+function compactSession(sessionId) {
+  if (sessionId === '' || sessionId === null) return null;
+  if (typeof sessionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(sessionId)) throw error('compact-channel-session-invalid');
+  return sessionId;
+}
+function compactPrivate(owner, sessionId, create) {
+  return hookControlDirectory(owner, ['hook-compaction', digest(sessionId)], create);
+}
+function compactSignal(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Number.isSafeInteger(raw.recovered_at)
+      || raw.recovered_at < 1 || ![raw.milestone, raw.worker].every(value => value == null || typeof value === 'string')) {
+    throw error('compact-channel-signal-invalid');
+  }
+  return { recovered_at: raw.recovered_at, milestone: raw.milestone ?? null, worker: raw.worker ?? null,
+    session_id: compactSession(raw.session_id ?? null) };
+}
+function compactOwnerWrite(owner, allowed, deferred, suppliedGuard) {
+  const guard = suppliedGuard === undefined ? currentPublicationGuard(owner) : suppliedGuard;
+  if (guard !== undefined) {
+    require('./forge-artifact-reconciliation').lock.assertHeld(owner, guard);
+    return deferred();
+  }
+  let entered = false;
+  try {
+    if (!retainedSidecarHookDeferral(owner) && !observed(owner)) {
+      return withMutation(owner, () => {
+        entered = true;
+        return retainedSidecarHookDeferral(owner) ? deferred() : allowed();
+      });
+    }
+  } catch (cause) {
+    if (entered || !['LOCK_BUSY', 'owner-window-busy', 'owner-window-unmeasured', 'sidecar-retirement-readback-pending'].includes(cause.code)) {
+      throw cause;
+    }
+  }
+  return deferred();
+}
+function withCompactSession(owner, sessionId, callback) {
+  const dir = compactPrivate(owner, sessionId, true);
+  const lock = locks.acquireProcessSync(owner, 'compaction', { processDirectory: dir, retries: 20, backoffMin: 10, backoffMax: 20 });
+  try { return callback(dir); } finally { lock.release(); }
+}
+function recordCompactSignal(owner, value, guard) {
+  owner = ownerOf(owner);
+  if (!compactDirectory(owner, ['.gsd'])) throw error('compact-channel-path-invalid');
+  const signal = compactSignal(value), session = signal.session_id;
+  const bytes = Buffer.from(JSON.stringify(signal), 'utf8');
+  if (bytes.length > COMPACT_SIGNAL_LIMIT) throw error('compact-channel-signal-invalid');
+  return withCompactSession(owner, session, privateDir => compactOwnerWrite(owner, () => {
+    const dir = compactDirectory(owner, ['.gsd', 'forge'], true);
+    if (session) compactWrite(dir, compactSignalName(session), bytes);
+    compactWrite(dir, COMPACT_SIGNAL_FILE, bytes);
+    return { deferred: false };
+  }, () => {
+    compactWrite(privateDir, COMPACT_SIGNAL_FILE, bytes);
+    return { deferred: true };
+  }, guard));
+}
+function compactSignalName(session) {
+  return 'compact-signal-' + session.replace(/[^\w.\-]/g, '_') + '.json';
+}
+function backupCompactState(owner, sessionId, guard) {
+  owner = ownerOf(owner);
+  const session = compactSession(sessionId);
+  const gsd = compactDirectory(owner, ['.gsd']);
+  if (!gsd) return { backed_up: false };
+  const backup = directory => {
+    const state = compactRead(gsd, 'STATE.md', COMPACT_BACKUP_LIMIT);
+    if (!state) return { backed_up: false };
+    compactWrite(directory, COMPACT_BACKUP_FILE, state.bytes);
+    return { backed_up: true, deferred: directory !== gsd };
+  };
+  return compactOwnerWrite(owner, () => backup(gsd), () => backup(compactPrivate(owner, session, true)), guard);
+}
+function observedCompactSession(sessionId) {
+  const session = compactSession(sessionId);
+  const { observeHostSession } = require('./forge-runs');
+  if (!session || (!observeHostSession('claude', session) && observeHostSession('codex')?.sessionId !== session)) {
+    throw error('compact-channel-session-unobserved');
+  }
+  return session;
+}
+function compactPending(owner, session, privateDir) {
+  const legacy = compactDirectory(owner, ['.gsd', 'forge']);
+  const acknowledgement = compactRead(privateDir, 'ack.json');
+  const processed = acknowledgement ? JSON.parse(acknowledgement.bytes) : [];
+  if (!Array.isArray(processed) || processed.length > 3 || !processed.every(identity => /^[a-f0-9]{64}$/.test(identity))) {
+    throw error('compact-channel-ack-invalid');
+  }
+  const signals = [
+    [privateDir, COMPACT_SIGNAL_FILE, false],
+    [legacy, compactSignalName(session), true],
+    [legacy, COMPACT_SIGNAL_FILE, true],
+  ].flatMap(([dir, name, legacyFile]) => {
+    const read = compactRead(dir, name);
+    if (!read) return [];
+    const signal = compactSignal(JSON.parse(read.bytes));
+    if (signal.session_id !== session && (signal.session_id !== null || !legacyFile || name !== COMPACT_SIGNAL_FILE)) return [];
+    return [{ ...read, signal, dir, name, legacyFile }];
+  });
+  const pending = signals.filter(row => !processed.includes(row.identity)).sort((a, b) =>
+    b.signal.recovered_at - a.signal.recovered_at || b.mtime - a.mtime);
+  if (!pending.length) return null;
+  const identities = signals.map(row => row.identity);
+  return { signals, identities, signal: pending[0].signal, sha256: digest([session, pending[0].identity, identities]) };
+}
+function peekCompactSignal(owner, sessionId) {
+  owner = ownerOf(owner);
+  const session = observedCompactSession(sessionId);
+  const pending = compactPending(owner, session, compactPrivate(owner, session, false));
+  return pending ? { sha256: pending.sha256, signal: pending.signal } : null;
+}
+function acknowledgeCompactSignal(owner, sessionId, expectedSha256) {
+  owner = ownerOf(owner);
+  const session = observedCompactSession(sessionId);
+  if (!/^[a-f0-9]{64}$/.test(expectedSha256 || '')) throw error('compact-channel-ack-invalid');
+  return withCompactSession(owner, session, privateDir => {
+    const pending = compactPending(owner, session, privateDir);
+    if (!pending || pending.sha256 !== expectedSha256) return { acknowledged: false };
+    compactWrite(privateDir, 'ack.json', Buffer.from(JSON.stringify(pending.identities)));
+    // Active fences leave the canonical copies intact. The external ACK is
+    // enough to consume the exact signal on the next loop iteration.
+    compactOwnerWrite(owner, () => {
+      for (const row of pending.signals.filter(item => item.legacyFile)) {
+        if (compactRead(row.dir, row.name)?.identity === row.identity) fs.unlinkSync(path.join(row.dir, row.name));
+      }
+    }, () => {});
+    return { acknowledged: true };
+  });
 }
 function open(owner,binding,bootEnrollment,sidecarBootRequest){
  owner=ownerOf(owner);
@@ -62,7 +331,32 @@ function withWindow(cap,action){const entry=held(cap),live=context.getStore();re
 function attestJoined(challenge,attest){if(typeof attest!=='function')throw error('owner-window-join-attestation-required');let proof;try{proof=attest(challenge);}catch{throw error('owner-window-writer-unproven');}if(!proof||proof.then||proof.challenge_sha256!==digest(challenge)||proof.joined!==true||proof.possible_writers!==0||typeof proof.reference!=='string'||!proof.reference.trim())throw error('owner-window-writer-unproven');return proof.reference;}
 function releaseBinding(owner,release){const file=windowFile(owner),bytes=fs.readFileSync(file);fs.unlinkSync(file);try{if(release()!==true)throw error('owner-window-close-conflict');}catch(e){fs.writeFileSync(file,bytes,{flag:'wx',mode:0o600});throw e;}}
 function close(cap,attest){const entry=held(cap);return withWindow(cap,()=>withMutation(entry.owner,()=>{const challenge={operation:'close-owner-window',owner:entry.owner,binding:entry.binding,binding_sha256:entry.binding_sha256};const reference=attestJoined(challenge,attest);held(cap);releaseBinding(entry.owner,()=>entry.lock.release().ok);caps.delete(cap);return{closed:true,reference};}));}
-function recover(owner,expected,attest){owner=ownerOf(owner);const recon=require('./forge-artifact-reconciliation'),guard=recon.lock({owner});try{assertNoSidecarRetirementIntent(owner);const seen=observed(owner);if(!seen||seen.sha256!==expected.sha256)throw error('owner-window-recovery-conflict');const meta=locks.status(controlRoot(owner),'owner-transport-window');const challenge={operation:'recover-owner-window',owner,binding:seen.binding,binding_sha256:seen.sha256,metadata:meta};const reference=typeof attest==='function'?attestJoined(challenge,attest):require('./forge-native-boot-recovery').consumeFencedWitness(attest,{owner,seen,metadata:meta.metadata||meta}).reference;if(observed(owner)?.sha256!==seen.sha256)throw error('owner-window-recovery-conflict');const row=meta.metadata||meta;releaseBinding(owner,()=>locks.releaseSync(controlRoot(owner),'owner-transport-window',row.owner_token,row.generation));return{recovered:true,reference};}finally{guard.release();}}
+function recover(owner, expected, attest) {
+  owner = ownerOf(owner);
+  const { lock } = require('./forge-artifact-reconciliation');
+  const inherited = currentPublicationGuard(owner);
+  const guard = inherited === undefined ? lock({ owner }) : inherited;
+  try {
+    // Validate handle ownership first. The orphan window still denies normal
+    // owner mutations until its exact retirement proof is consumed below.
+    lock.assertHeld(owner, guard);
+    assertNoSidecarRetirementIntent(owner);
+    const seen = observed(owner);
+    if (!seen || seen.sha256 !== expected.sha256) throw error('owner-window-recovery-conflict');
+    const meta = locks.status(controlRoot(owner), 'owner-transport-window');
+    const row = meta.metadata || meta;
+    const challenge = { operation: 'recover-owner-window', owner, binding: seen.binding, binding_sha256: seen.sha256, metadata: meta };
+    const reference = typeof attest === 'function' ? attestJoined(challenge, attest)
+      : require('./forge-native-boot-recovery').consumeFencedWitness(attest, { owner, seen, metadata: row }).reference;
+    lock.assertHeld(owner, guard);
+    if (observed(owner)?.sha256 !== seen.sha256) throw error('owner-window-recovery-conflict');
+    releaseBinding(owner, () => locks.releaseSync(controlRoot(owner), 'owner-transport-window', row.owner_token, row.generation));
+    lock.assertGuard(owner, guard);
+    return { recovered: true, reference };
+  } finally {
+    if (inherited === undefined) guard.release();
+  }
+}
 
 const SIDECAR_INTENT='sidecar-retirement-intent.json';
 function present(file){try{return fs.lstatSync(file);}catch(cause){if(cause.code==='ENOENT')return null;throw cause;}}
@@ -431,4 +725,20 @@ async function runCliPreparation(requestFile,{acceptanceFile,invokeNative,ownerT
 function ensureTask(owner,taskId){const ids=require('./forge-ids');if(!ids.isValid(taskId)||ids.entityKind(taskId)!=='task'||/[\\/\0]/.test(taskId))throw error('owner-task-id-required');return withMutation(owner,()=>{let directory=ownerOf(owner);for(const part of ['.gsd','tasks',taskId]){directory=path.join(directory,part);if(fs.existsSync(directory)){const stat=fs.lstatSync(directory);if(stat.isSymbolicLink()||!stat.isDirectory())throw error('owner-task-path-untrusted');}else{if(part==='.gsd')throw error('owner-project-required');fs.mkdirSync(directory);}}return{directory,created:true};});}
 function writeBrief(owner,taskId,bytes){return withMutation(owner,()=>{const ensured=ensureTask(owner,taskId),file=path.join(ensured.directory,taskId+'-BRIEF.md');if(fs.existsSync(file)){const stat=fs.lstatSync(file);if(stat.isSymbolicLink()||!stat.isFile())throw error('owner-task-path-untrusted');if(!fs.readFileSync(file).equals(bytes))throw error('owner-brief-exists');return{file,unchanged:true};}fs.writeFileSync(file,bytes,{flag:'wx'});return{file,created:true};});}
 module.exports={retireLegacyCoordination,open,withWindow,withMutation,assertMutationAllowed,currentPublicationGuard,withPublicationContext,close,recover,observed,controlRoot,metadataOwner,coordinatePreparation,coordinationResult,releasePreAttemptRefusal,createTransportAdapter,createObservedPreparationAdapter,protectPreparation,retainPreparationCodeState,settlePreparation,settleFailedPreparation,runCliPreparation,ensureTask,writeBrief,appendHookEvidence,archiveAdministrativeSidecarWindow,pendingSidecarArchive,assertSidecarDispatchOpen,assertNoPendingSidecarRetirement};
-if(require.main===module){try{const[mode,owner,taskId,source]=process.argv.slice(2);const result=mode==='--ensure-task'&&!source?ensureTask(owner,taskId):mode==='--write-brief'&&source?writeBrief(owner,taskId,fs.readFileSync(source)):null;if(!result)throw error('owner-window-usage');process.stdout.write(JSON.stringify(result)+'\n');}catch(e){process.stdout.write(JSON.stringify({ok:false,reason_code:e.code||'owner-window-failed',provider_called:false})+'\n');process.exitCode=1;}}
+Object.assign(module.exports, { recordCompactSignal, backupCompactState, peekCompactSignal, acknowledgeCompactSignal,
+  markRetainedSidecarRecovery, readRetainedSidecarRecovery, clearRetainedSidecarRecovery });
+if (require.main === module) {
+  try {
+    const [mode, owner, identity, value, extra] = process.argv.slice(2);
+    let result;
+    if (mode === '--ensure-task' && !value) result = ensureTask(owner, identity);
+    else if (mode === '--write-brief' && value) result = writeBrief(owner, identity, fs.readFileSync(value));
+    else if (mode === '--peek-compact' && !value) result = peekCompactSignal(owner, identity);
+    else if (mode === '--ack-compact' && value && !extra) result = acknowledgeCompactSignal(owner, identity, value);
+    else throw error('owner-window-usage');
+    process.stdout.write(JSON.stringify(result) + '\n');
+  } catch (e) {
+    process.stdout.write(JSON.stringify({ ok: false, reason_code: e.code || 'owner-window-failed', provider_called: false }) + '\n');
+    process.exitCode = 1;
+  }
+}
