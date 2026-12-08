@@ -826,6 +826,7 @@ const COMPACT_SIGNAL = '.gsd/forge/compact-signal.json';
 const FOREIGN_COMPACT_SIGNAL = /^\.gsd\/forge\/compact-signal-[\w.-]{1,256}\.json$/;
 function assertCompactSignals(view, actor, scoped, foreign = [], changed = null) {
   const reject = () => fail('owner-reconciliation-compact-signal-invalid');
+  const runs = require('./forge-runs');
   const io = Object.create(fs);
   io.openSync = file => fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
   const identity = ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'];
@@ -841,23 +842,26 @@ function assertCompactSignals(view, actor, scoped, foreign = [], changed = null)
       return read.buffer;
     } catch { reject(); }
   };
+  const census = foreign.length ? runs.boundedCensus(view.owner) : null;
+  if (census?.unparseable.length) reject();
   const foreignBytes = foreign.map(relative => {
     const bytes = stable(relative);
     let signal;
     try { signal = JSON.parse(bytes); } catch { reject(); }
-    if (!signal || typeof signal.session_id !== 'string' || !signal.session_id || signal.session_id.length > 256
+    if (!signal || typeof signal.session_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(signal.session_id)
         || signal.session_id === actor.sessionId
         || relative !== '.gsd/forge/compact-signal-' + require('./forge-hook').sanitizeRunId(signal.session_id) + '.json'
+        || census.parsed.some(row => row?.active === true && row.host_runtime !== 'codex' && row.session_id === signal.session_id)
         || !Number.isSafeInteger(signal.recovered_at) || signal.recovered_at <= 0 || signal.recovered_at > Date.now()
         || !(signal.worker === null || typeof signal.worker === 'string' && signal.worker.length <= 128)
         || !bytes.equals(Buffer.from(JSON.stringify({ recovered_at: signal.recovered_at, milestone: null,
           worker: signal.worker, session_id: signal.session_id })))) reject();
     return bytes;
   });
-  const unscoped = !changed || changed.has(COMPACT_SIGNAL) ? stable(COMPACT_SIGNAL) : null;
+  const unscoped = !changed || changed.has(roots.key(COMPACT_SIGNAL)) ? stable(COMPACT_SIGNAL) : null;
   const fromForeign = !!unscoped && foreignBytes.some(bytes => bytes.equals(unscoped));
-  if (changed && !changed.has(scoped) && (!unscoped || fromForeign)) return;
-  const latest = require('./forge-runs').resolveBySessionOwner(view.owner, actor);
+  if (changed && !changed.has(roots.key(scoped)) && (!unscoped || fromForeign)) return;
+  const latest = runs.resolveBySessionOwner(view.owner, actor);
   if (!latest || latest.id !== (view.r.runId || view.r.milestoneId)
       || !(latest.worker === null || typeof latest.worker === 'string')) reject();
   const bytes = stable(scoped);
@@ -1298,7 +1302,7 @@ function createOwnerReconciliation(options = {}) {
   const approved = new Map();
   const scopedSignal = actor.hostRuntime === 'claude'
     ? '.gsd/forge/compact-signal-' + require('./forge-hook').sanitizeRunId(actor.sessionId) + '.json' : null;
-  const foreignSignals = [], changedPaths = new Set(view.changes.map(change => change.path));
+  const foreignSignals = [], changedPaths = new Set(view.changes.map(change => roots.key(change.path)));
   const canonical = file => file === `.gsd/forge/runs/${r.runId || r.milestoneId}.json` || file === '.gsd/forge/auto-mode.json'
     || file === '.gsd/STATE.md' || file === `.gsd/milestones/${r.milestoneId}/${r.milestoneId}-STATE.md`
     || file === `.gsd/forge/time/${r.milestoneId}/journal.jsonl`;
@@ -1336,7 +1340,7 @@ function createOwnerReconciliation(options = {}) {
     else if (row.kind === 'operator-reviewed') {
       const note = /^\.gsd\/(?:HANDOFF[-A-Za-z0-9_.]*\.md|sessions\/[A-Za-z0-9_.-]+\.md)$/.test(change.path);
       // A historical delta has no live file-lock acquisition/renewal/release ledger.
-      const compactSignal = scopedSignal && [scopedSignal, COMPACT_SIGNAL].includes(change.path);
+      const compactSignal = scopedSignal && [scopedSignal, COMPACT_SIGNAL].some(file => roots.key(file) === roots.key(change.path));
       const foreignSignal = !!scopedSignal && !compactSignal && FOREIGN_COMPACT_SIGNAL.test(change.path);
       if (foreignSignal) foreignSignals.push(change.path);
       if (!operatorApproved || !note && !canonical(change.path) && change.path !== leasePath && !compactSignal && !foreignSignal

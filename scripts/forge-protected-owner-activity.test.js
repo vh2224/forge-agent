@@ -433,6 +433,7 @@ async function assertHostCoordinationReconciliation() {
     ['foreign scoped only', [[foreignPath, foreignShape]], null],
     ['owner pair then foreign global', [['owner'], [foreignPath, foreignShape], [global, foreignShape]], null],
     ['foreign signal naming a run', [[foreignPath, { ...foreignShape, milestone: 'M001' }], [global, { ...foreignShape, milestone: 'M001' }]], invalidSignal],
+    ['invalid session identity', [['.gsd/forge/compact-signal-operator_conversation.json', { ...foreignShape, session_id: 'operator conversation' }]], invalidSignal],
     ['foreign file of another session', [['.gsd/forge/compact-signal-someone-else.json', foreignShape], [global, foreignShape]], invalidSignal],
     ['foreign extra field', [[foreignPath, { ...foreignShape, extra: true }], [global, { ...foreignShape, extra: true }]], invalidSignal],
     ['global unlike any signal', [[foreignPath, foreignShape], [global, { ...foreignShape, recovered_at: 1 }]], invalidSignal],
@@ -446,6 +447,33 @@ async function assertHostCoordinationReconciliation() {
     if (refusal) assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h))), refusal, label);
     else activity.assertOwnerReconciliationReady(activity.createOwnerReconciliation(options(h, approve(f, h))), h.request);
     support.unchanged(f, h);
+  });
+  const otherRun = id => ({ id, kind: 'milestone', host_runtime: 'claude', session_id: foreignSession, active: true });
+  for (const records of [[otherRun('M002')], [otherRun('M002'), otherRun('M003')], ['{']]) {
+    await support.fixture(async f => {
+      const h = support.historical(f, { host: 'claude' });
+      for (const target of [foreignPath, global]) put(path.join(f.owner, target), JSON.stringify(foreignShape));
+      const approved = options(h, approve(f, h));
+      assert.throws(() => activity.createOwnerReconciliation({ ...approved, attestChanges(challenge) {
+        for (const row of records) put(runs.runFile(f.owner, row.id || 'M002'), typeof row === 'string' ? row : JSON.stringify(row));
+        return approved.attestChanges(challenge);
+      } }), invalidSignal);
+      support.unchanged(f, h);
+    });
+  }
+  await support.fixture(async f => {
+    const h = support.historical(f, { host: 'claude' });
+    for (const target of [foreignPath, global]) put(path.join(f.owner, target), JSON.stringify(foreignShape));
+    const cap = activity.createOwnerReconciliation(options(h, approve(f, h)));
+    put(runs.runFile(f.owner, 'M002'), JSON.stringify(otherRun('M002')));
+    assert.throws(() => activity.assertOwnerReconciliationReady(cap, h.request), invalidSignal);
+  });
+  if (process.platform === 'win32') await support.fixture(async f => {
+    const h = support.historical(f, { host: 'claude' });
+    const alias = '.gsd/forge/compact-signal-Fixture-actor-claude.json';
+    const raw = JSON.stringify({ ...foreignShape, session_id: 'Fixture-actor-claude' });
+    for (const target of [alias, global]) put(path.join(f.owner, target), raw);
+    assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h))), invalidSignal);
   });
   console.log('PASS foreign run-less PostCompact pair is operator-reviewable; other foreign shapes stay refused');
   console.log('PASS issue591 exact Claude PostCompact pair; invalid and foreign signals, deletions, and file-lock artifacts stay refused');

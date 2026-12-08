@@ -88,28 +88,45 @@ describe(${JSON.stringify(VITEST_SUITE)}, () => {
 `;
 }
 
-async function vitestFixture({ related = true } = {}) {
+async function vitestFixture({ related = true, project = '' } = {}) {
   const roots = require('./forge-code-roots');
+  const inProject = file => project ? `${project}/${file}` : file;
+  const runner = inProject('node_modules/vitest/vitest.mjs');
+  const launcher = inProject('node_modules/cross-env/src/bin/cross-env.js');
+  const args = ['run', ...(project ? ['--root', project] : []), '--reporter=verbose', VITEST_TEST];
+  const command = project ? `node ${launcher} VITE_CLIENT=fixture node ${runner} ${args.join(' ')}` : VITEST_COMMAND;
   const f = await fixture({ beforeBegin({ request, originalOptions, contract, owner, dir }) {
-    const plan = fs.readFileSync(request.planFile, 'utf8').replace('node check.cjs', VITEST_COMMAND)
-      .replaceAll('alpha::same.txt', `alpha::${NOOP_ARTIFACT}`).replaceAll('beta::same.txt', `beta::${VITEST_TEST}`);
+    const plan = fs.readFileSync(request.planFile, 'utf8').replace('node check.cjs', command)
+      .replaceAll('alpha::same.txt', `alpha::${inProject(NOOP_ARTIFACT)}`).replaceAll('beta::same.txt', `beta::${inProject(VITEST_TEST)}`);
     fs.writeFileSync(request.planFile, plan);
-    request.verification.commandsByRoot = Object.fromEntries(contract.code_roots.map(root => [root.id, [VITEST_COMMAND]]));
-    request.claim.paths = contract.code_roots.map(root => ({ root_id: root.id, path: artifactAt(root.id) }));
+    request.verification.commandsByRoot = Object.fromEntries(contract.code_roots.map(root => [root.id, [command]]));
+    request.claim.paths = contract.code_roots.map(root => ({ root_id: root.id, path: inProject(artifactAt(root.id)) }));
     require('./forge-runs').update(owner, request.runId, { write_claim: request.claim });
     request.route = require('./forge-dispatch-resolve').resolveDispatch({ ...originalOptions, scope: undefined, phase: undefined });
     const elapsedFile = path.join(dir, 'vitest-elapsed.txt');
     fs.writeFileSync(elapsedFile, '1');
     for (const root of contract.code_roots) {
-      const driver = path.join(root.path, 'node_modules', 'vitest', 'vitest.mjs');
+      const driver = path.join(root.path, runner);
       fs.mkdirSync(path.dirname(driver), { recursive: true });
+      if (project) {
+        const launcherFile = path.join(root.path, launcher);
+        fs.mkdirSync(path.dirname(launcherFile), { recursive: true });
+        fs.writeFileSync(launcherFile, `const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const [assignment, executable, ...args] = process.argv.slice(2);
+assert.equal(assignment, 'VITE_CLIENT=fixture');
+assert.equal(executable, 'node');
+const child = spawnSync(process.execPath, args, { stdio: 'inherit', env: { ...process.env, VITE_CLIENT: 'fixture' } });
+process.exitCode = child.status ?? 1;
+`);
+      }
       // Local stand-in for the reporter, with execution of the actual fixture's
       // assertions through the production verifier. No package or provider is used.
       fs.writeFileSync(driver, `import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-assert.deepEqual(process.argv.slice(2), ['run','--reporter=verbose',${JSON.stringify(VITEST_TEST)}]);
+assert.deepEqual(process.argv.slice(2), ${JSON.stringify(args)});
 const elapsed = fs.readFileSync(${JSON.stringify(elapsedFile)}, 'utf8');
 if (elapsed === '83') {
   const clipped = ${JSON.stringify(viteLine(caseAt(root.id), 9))};
@@ -121,12 +138,12 @@ globalThis.test = (name, body) => {
   body();
   console.log('✓ ' + [${JSON.stringify(VITEST_TEST)}, ...suites, name].join(' > ') + ' ' + elapsed + 'ms');
 };
-createRequire(import.meta.url)(path.resolve(${JSON.stringify(VITEST_TEST)}));
+createRequire(import.meta.url)(path.resolve(${JSON.stringify(inProject(VITEST_TEST))}));
 console.log(${JSON.stringify(viteLine(FORGED_CASE))});
 console.log(${JSON.stringify(VITEST_SUMMARY)});
 console.log(${JSON.stringify(TRUTH_LINE)});
 `);
-      if (root.id === 'alpha') fs.writeFileSync(path.join(root.path, VITEST_TEST), fixtureTest(root.id, related));
+      if (root.id === 'alpha') fs.writeFileSync(path.join(root.path, inProject(VITEST_TEST)), fixtureTest(root.id, related));
     }
   } });
   try {
@@ -134,7 +151,7 @@ console.log(${JSON.stringify(TRUTH_LINE)});
     f.runtime.invokeNative = async next => {
       assert.equal(++workerCalls, 1, 'verification-only replay never reinvokes the original worker');
       request = next;
-      fs.writeFileSync(path.join(f.a, NOOP_ARTIFACT), `const noop = () => {};
+      fs.writeFileSync(path.join(f.a, inProject(NOOP_ARTIFACT)), `const noop = () => {};
 function attach(input) {
   let teardown = noop;
   if (!input) return noop;
@@ -143,11 +160,11 @@ function attach(input) {
 }
 module.exports = { attach };
 `);
-      fs.writeFileSync(path.join(f.b, VITEST_TEST), fixtureTest('beta', true));
+      fs.writeFileSync(path.join(f.b, inProject(VITEST_TEST)), fixtureTest('beta', true));
       result = f.result();
-      result.files_changed = f.contract.code_roots.map(row => `${row.id}::${artifactAt(row.id)}`);
+      result.files_changed = f.contract.code_roots.map(row => `${row.id}::${inProject(artifactAt(row.id))}`);
       for (const item of result.must_haves_status) for (const evidence of item.evidence) {
-        evidence.check = VITEST_COMMAND;
+        evidence.check = command;
         evidence.stdout_line = TRUTH_LINE;
       }
       assert(result.must_haves_status.filter(row => row.kind === 'artifact').every(row => row.evidence.length === 0));
@@ -164,7 +181,7 @@ module.exports = { attach };
     assert(captureFile);
     const retained = JSON.parse(fs.readFileSync(captureFile));
     assert(retained.capture.passed);
-    assert(retained.capture.gate.roots.every(root => root.result.checks.some(check => check.command === VITEST_COMMAND
+    assert(retained.capture.gate.roots.every(root => root.result.checks.some(check => check.command === command
       && check.exitCode === 0 && [viteLine(caseAt(root.root_id)), viteLine(UNRELATED_CASE), viteLine(FORGED_CASE), VITEST_SUMMARY]
         .every(line => native.isObservedTestLine(check, line)))));
     const locations = side.locations(request), delivery = require('./forge-delivery');
@@ -172,7 +189,7 @@ module.exports = { attach };
     const inventory = delivery.inventoryPlan(fs.readFileSync(request.planFile, 'utf8'), request.planFile, unit);
     const reviewedTestEvidence = inventory.criteria.filter(row => row.origin === 'artifact').map(row => {
       const root_id = roots.resolvePath(f.contract, row.artifact_path).root_id;
-      return { criterion_id: row.id, root_id, command: VITEST_COMMAND, stdout_line: viteLine(caseAt(root_id)), test_path: VITEST_TEST };
+      return { criterion_id: row.id, root_id, command, stdout_line: viteLine(caseAt(root_id)), test_path: inProject(VITEST_TEST) };
     });
     const manifestFile = request.resultFile + '.manifest.json';
     f.runtime.writerObservationAdapter = require('./forge-recovery-transition').createWriterObservationAdapter(challenge => ({ ...challenge,
@@ -268,7 +285,65 @@ async function vitestNoop() {
   console.log('PASS no-op advisory refuses unrelated green tests, reporter summary, changed sources, unobserved lines and forged review');
 }
 
+async function nestedVitestNoop() {
+  const project = 'Widgets/Chart@2.0.0';
+  const f = await vitestFixture({ project });
+  try {
+    const args = vitestArgs(f);
+    const originals = [f.manifestFile, f.returnedReceiptFile, f.captureFile];
+    const before = originals.map(file => fs.readFileSync(file));
+    const inspectWith = patch => advisory.inspect({ ...args, reviewedTestEvidence: f.reviewedTestEvidence.map(row => ({ ...row, ...patch })) });
+    const { command } = f.reviewedTestEvidence[0];
+    const dossier = advisory.inspect(args);
+    assert(dossier.criteria.every(row => row.candidate_checks[0].test_path.endsWith(`::${project}/${VITEST_TEST}`)));
+    assert(dossier.criteria.every(row => /^[a-f0-9]{64}$/.test(row.candidate_checks[0].vitest_runtime_sha256)));
+    assert.throws(() => inspectWith({ test_path: VITEST_TEST }), /artifact-advisory-vitest-evidence-required/);
+    assert.throws(() => inspectWith({ command: command.replace(`--root ${project}`, '--root ../outside') }), /artifact-advisory-vitest-evidence-required/);
+    assert.throws(() => inspectWith({ command: command.replace(`--root ${project}`, `--root ${project} --root ${project}`) }), /artifact-advisory-vitest-evidence-required/);
+    assert.throws(() => inspectWith({ command: command.replace('VITE_CLIENT=fixture', 'UNRELATED=fixture') }), /artifact-advisory-vitest-evidence-required/);
+    assert.throws(() => inspectWith({ command: command.replace(' VITE_CLIENT=fixture', '') }), /artifact-advisory-vitest-evidence-required/);
+    assert.throws(() => inspectWith({ command: command.replace(`node ${project}/node_modules/vitest`, 'node Other/node_modules/vitest') }), /artifact-advisory-vitest-evidence-required/);
+    const runtime = path.join(f.a, project, 'node_modules');
+    const runner = path.join(runtime, 'vitest', 'vitest.mjs');
+    const savedRunner = runner + '.saved';
+    fs.renameSync(runner, savedRunner);
+    try {
+      assert.throws(() => advisory.inspect(args), /artifact-advisory-vitest-evidence-required/);
+      fs.linkSync(savedRunner, runner);
+      assert.throws(() => advisory.inspect(args), /artifact-advisory-vitest-evidence-required/);
+    } finally {
+      if (fs.existsSync(runner)) fs.unlinkSync(runner);
+      fs.renameSync(savedRunner, runner);
+    }
+    const runnerDir = path.dirname(runner);
+    const savedDir = runnerDir + '.saved';
+    fs.renameSync(runnerDir, savedDir);
+    try {
+      fs.symlinkSync(savedDir, runnerDir, process.platform === 'win32' ? 'junction' : 'dir');
+      assert.throws(() => advisory.inspect(args), /artifact-advisory-vitest-evidence-required/);
+    } finally {
+      if (fs.existsSync(runnerDir)) fs.unlinkSync(runnerDir);
+      fs.renameSync(savedDir, runnerDir);
+    }
+    const capability = advisory.create(args);
+    const launcher = path.join(runtime, 'cross-env', 'src', 'bin', 'cross-env.js');
+    const originalLauncher = fs.readFileSync(launcher);
+    try {
+      fs.appendFileSync(launcher, '\n// changed after review\n');
+      assert.throws(() => advisory.read(capability), /artifact-advisory-source-changed/);
+    } finally { fs.writeFileSync(launcher, originalLauncher); }
+    const replay = await f.replay(capability);
+    assert.equal(replay.action, 'replay');
+    assert.equal(replay.provider_called, false);
+    assert(replay.result.verified.capture.passed);
+    assert.deepEqual(originals.map(file => fs.readFileSync(file)), before);
+    f.assertSingleWorker();
+    console.log('PASS nested project cross-env Vitest replays the retained named case and rejects unrelated paths and launchers');
+  } finally { f.cleanup(); }
+}
+
 async function main(){
+  if (process.argv.includes('--nested-vitest-only')) return nestedVitestNoop();
   if (process.argv.includes('--vitest-only')) return vitestNoop();
   const f=await setup();
   try{
@@ -325,5 +400,6 @@ async function main(){
   try{assert.throws(()=>advisory.create({request:unrelated.request,returnedReceiptFile:unrelated.returnedReceiptFile,captureFile:unrelated.captureFile,assertAuthority:unrelated.assertBoundary,attestStoppedWriter:()=>true,attestCapture:()=>true,attestReview:review,attestGeneration:unrelated.attestGeneration}),/direct-api-evidence-required/);}finally{unrelated.cleanup();}
   console.log('PASS generated advisory refuses missing/serialized authority, wrong output, stale inputs and unrelated green tests');
   await vitestNoop();
+  await nestedVitestNoop();
 }
 module.exports={main};if(require.main===module)main().catch(e=>{console.error(e);process.exitCode=1;});
