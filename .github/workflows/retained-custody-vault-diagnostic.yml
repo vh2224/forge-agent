@@ -10,11 +10,14 @@ permissions:
 jobs:
   vault:
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Observe protected storage in an isolated fixture
-        run: node scripts/run-tests.js --match forge-retained-custody-ci-diagnostic.test.js --verbose
+        run: >-
+          node scripts/run-tests.js --match forge-retained-custody-ci-diagnostic.test.js
+          --match forge-interrupted-sidecar-custody.test.js
+          --match forge-interrupted-sidecar-recovery.test.js --verbose

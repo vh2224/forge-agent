@@ -41,7 +41,6 @@ let created, readback, retired;
 try {
   created = store('create', id, lab, marker);
   if (created) readback = store('read', id, lab);
-  if (readback?.diagnostic === true) retired = store('remove', id, lab, marker);
 } finally {
   cp.spawnSync = rawSpawn;
 }
@@ -67,7 +66,9 @@ let metadata = null;
 if (inventory.status === 0) {
   try { metadata = JSON.parse(inventory.stdout); } catch { /* invalid diagnostic output */ }
 }
+if (readback?.diagnostic === true) retired = store('remove', id, lab, marker);
 console.log(JSON.stringify({ stage: 'current-user-vault', node: process.version, created: !!created,
   read: !!readback, retired: !!retired, observations, metadata }));
-if (!created || !readback || !retired) process.exitCode = 1;
+if (!created || !readback || !retired || !metadata?.file?.own || !metadata?.file?.protected
+    || !metadata?.file?.only_current_user_allow) process.exitCode = 1;
 else { fs.rmdirSync(directory); fs.rmdirSync(lab); }
