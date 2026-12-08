@@ -538,6 +538,12 @@ original e a linha literal da captura, incluindo o caminho e o caso. O teste
 precisa exercer o helper importado ou o construtor de fixture marcado. Preserve
 o resultado nativo original mesmo quando o artefato tem vínculo estrutural.
 
+Quando a raiz física contém um projeto Vitest em subdiretório, a forma literal
+com `node <projeto>/node_modules/cross-env/src/bin/cross-env.js`, variáveis
+`VITE_*`/`NODE_ENV`, Vitest instalado no mesmo projeto e `--root <projeto>`
+é reconhecida. O caminho em `stdout_line` continua relativo ao projeto Vitest.
+`test_path` deve incluir o prefixo do projeto, relativo à raiz física selada.
+
 ```js
 const advisory = require(FORGE_SCRIPTS_DIR + '/forge-native-artifact-advisory.js');
 const evidence = { request: retainedNativeRequest, returnedReceiptFile, captureFile,

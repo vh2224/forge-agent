@@ -819,8 +819,14 @@ function expectedProtectedOwner(root, before) {
 }
 
 const COMPACT_SIGNAL = '.gsd/forge/compact-signal.json';
-function assertCompactSignals(view, actor, scoped) {
+// A PostCompact hook of ANOTHER host session in the same owner (an operator
+// conversation that owns no run) writes its own scoped signal and overwrites the
+// unscoped one with the same bytes. Only that exact shape, run-less and bound to
+// its file name, is accepted; the owner's own signal keeps the strict rule.
+const FOREIGN_COMPACT_SIGNAL = /^\.gsd\/forge\/compact-signal-[\w.-]{1,256}\.json$/;
+function assertCompactSignals(view, actor, scoped, foreign = [], changed = null) {
   const reject = () => fail('owner-reconciliation-compact-signal-invalid');
+  const runs = require('./forge-runs');
   const io = Object.create(fs);
   io.openSync = file => fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
   const identity = ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'];
@@ -836,11 +842,30 @@ function assertCompactSignals(view, actor, scoped) {
       return read.buffer;
     } catch { reject(); }
   };
-  const latest = require('./forge-runs').resolveBySessionOwner(view.owner, actor);
+  const census = foreign.length ? runs.boundedCensus(view.owner) : null;
+  if (census?.unparseable.length) reject();
+  const foreignBytes = foreign.map(relative => {
+    const bytes = stable(relative);
+    let signal;
+    try { signal = JSON.parse(bytes); } catch { reject(); }
+    if (!signal || typeof signal.session_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(signal.session_id)
+        || signal.session_id === actor.sessionId
+        || relative !== '.gsd/forge/compact-signal-' + require('./forge-hook').sanitizeRunId(signal.session_id) + '.json'
+        || census.parsed.some(row => row?.active === true && row.host_runtime !== 'codex' && row.session_id === signal.session_id)
+        || !Number.isSafeInteger(signal.recovered_at) || signal.recovered_at <= 0 || signal.recovered_at > Date.now()
+        || !(signal.worker === null || typeof signal.worker === 'string' && signal.worker.length <= 128)
+        || !bytes.equals(Buffer.from(JSON.stringify({ recovered_at: signal.recovered_at, milestone: null,
+          worker: signal.worker, session_id: signal.session_id })))) reject();
+    return bytes;
+  });
+  const unscoped = !changed || changed.has(roots.key(COMPACT_SIGNAL)) ? stable(COMPACT_SIGNAL) : null;
+  const fromForeign = !!unscoped && foreignBytes.some(bytes => bytes.equals(unscoped));
+  if (changed && !changed.has(roots.key(scoped)) && (!unscoped || fromForeign)) return;
+  const latest = runs.resolveBySessionOwner(view.owner, actor);
   if (!latest || latest.id !== (view.r.runId || view.r.milestoneId)
       || !(latest.worker === null || typeof latest.worker === 'string')) reject();
   const bytes = stable(scoped);
-  if (!bytes.equals(stable(COMPACT_SIGNAL))) reject();
+  if (!fromForeign && !bytes.equals(unscoped || stable(COMPACT_SIGNAL))) reject();
   let signal;
   try { signal = JSON.parse(bytes); } catch { reject(); }
   const recoveredAt = signal?.recovered_at;
@@ -907,20 +932,35 @@ function rootAppendView(request, options = {}) {
   let rows;
   try { rows = new TextDecoder('utf-8', { fatal: true }).decode(appendedBytes).trimEnd().split('\n').map(JSON.parse); }
   catch { fail('root-append-events-invalid'); }
-  if (!rows.length || rows.length > 128 || rows.length % 3) fail('root-append-events-invalid');
+  if (!rows.length || rows.length > 128) fail('root-append-events-invalid');
+  // The pool's stale-slot reap is the same resource telemetry: before the sink was
+  // forwarded to the pool it reached the root's events.jsonl on its own. Only its
+  // exact shape is accepted; every other row keeps the strict triplet grammar.
+  for (const [i, row] of rows.entries()) {
+    if (!row || typeof row.ts !== 'string' || !Number.isFinite(Date.parse(row.ts)) || Date.parse(row.ts) > Date.now()
+        || i && Date.parse(row.ts) < Date.parse(rows[i - 1].ts)) fail('root-append-events-invalid');
+  }
+  const reaped = rows.filter(row => row.kind === 'stale-lease-reaped');
+  for (const row of reaped) {
+    const slot = typeof row.slot === 'string' && /^resource-pool\/slot-(0|[1-9]\d{0,3})$/.exec(row.slot);
+    if (Object.keys(row).sort().join(',') !== 'kind,reason,slot,ts' || row.reason !== 'stale-lease-reaped'
+        || !slot || Number(slot[1]) >= require('./forge-resource-pool').POOL_MAX_CEILING
+        || new Date(Date.parse(row.ts)).toISOString() !== row.ts) fail('root-append-events-invalid');
+  }
+  if (new Set(reaped.map(row => row.slot)).size !== reaped.length) fail('root-append-events-invalid');
+  const triplets = rows.filter(row => row.kind !== 'stale-lease-reaped');
+  if (triplets.length % 3) fail('root-append-events-invalid');
   const kinds = ['resource-admission', 'resource-pool-granted', 'resource-pool-released'];
   const keys = ['kind,pressureLevel,reason,source,ts,workers', 'ceiling,granted,kind,reason,ts', 'granted,kind,reason,ts'];
-  for (const [i, row] of rows.entries()) {
+  for (const [i, row] of triplets.entries()) {
     if (!row || Object.keys(row).sort().join(',') !== keys[i % 3] || row.kind !== kinds[i % 3]
-        || !Number.isFinite(Date.parse(row.ts)) || Date.parse(row.ts) > Date.now()
-        || i && Date.parse(row.ts) < Date.parse(rows[i - 1].ts)
         || typeof row.reason !== 'string' || !row.reason || row.reason.length > 128
         || i % 3 === 0 && (typeof row.source !== 'string' || !row.source || row.source.length > 128
           || row.pressureLevel !== null && ![1, 2, 4].includes(row.pressureLevel)
           || !Number.isInteger(row.workers) || row.workers < 1 || row.workers > 1024)
         || i % 3 !== 0 && (!Number.isInteger(row.granted) || row.granted < 1 || row.granted > 1024)
         || i % 3 === 1 && (!Number.isInteger(row.ceiling) || row.ceiling < row.granted || row.ceiling > 1024)
-        || i % 3 === 2 && row.granted !== rows[i - 1].granted) fail('root-append-events-invalid');
+        || i % 3 === 2 && row.granted !== triplets[i - 1].granted) fail('root-append-events-invalid');
   }
   const expected = { ...before, [relative]: sha(currentBytes) };
   const execution = require('./forge-task-execution'), current = execution.protectedSnapshot(root.path);
@@ -1262,6 +1302,7 @@ function createOwnerReconciliation(options = {}) {
   const approved = new Map();
   const scopedSignal = actor.hostRuntime === 'claude'
     ? '.gsd/forge/compact-signal-' + require('./forge-hook').sanitizeRunId(actor.sessionId) + '.json' : null;
+  const foreignSignals = [], changedPaths = new Set(view.changes.map(change => roots.key(change.path)));
   const canonical = file => file === `.gsd/forge/runs/${r.runId || r.milestoneId}.json` || file === '.gsd/forge/auto-mode.json'
     || file === '.gsd/STATE.md' || file === `.gsd/milestones/${r.milestoneId}/${r.milestoneId}-STATE.md`
     || file === `.gsd/forge/time/${r.milestoneId}/journal.jsonl`;
@@ -1299,11 +1340,15 @@ function createOwnerReconciliation(options = {}) {
     else if (row.kind === 'operator-reviewed') {
       const note = /^\.gsd\/(?:HANDOFF[-A-Za-z0-9_.]*\.md|sessions\/[A-Za-z0-9_.-]+\.md)$/.test(change.path);
       // A historical delta has no live file-lock acquisition/renewal/release ledger.
-      const compactSignal = scopedSignal && [scopedSignal, COMPACT_SIGNAL].includes(change.path);
-      if (!operatorApproved || !note && !canonical(change.path) && change.path !== leasePath && !compactSignal
+      const compactSignal = scopedSignal && [scopedSignal, COMPACT_SIGNAL].some(file => roots.key(file) === roots.key(change.path));
+      const foreignSignal = !!scopedSignal && !compactSignal && FOREIGN_COMPACT_SIGNAL.test(change.path);
+      if (foreignSignal) foreignSignals.push(change.path);
+      if (!operatorApproved || !note && !canonical(change.path) && change.path !== leasePath && !compactSignal && !foreignSignal
           && !/^\.gsd\/forge\/evidence[-~][A-Za-z0-9_.~-]+\.jsonl$/.test(change.path)
           && !historicalDecisionRecord(view, change.path, historicalPins)) fail('owner-reconciliation-operator-decision-required');
-      if (compactSignal && !checkCompactSignals) checkCompactSignals = () => assertCompactSignals(view, actor, scopedSignal);
+      if ((compactSignal || foreignSignal) && !checkCompactSignals) {
+        checkCompactSignals = () => assertCompactSignals(view, actor, scopedSignal, foreignSignals, changedPaths);
+      }
     } else if (row.kind === 'decision-record') {
       if (!operatorApproved || !historicalDecisionRecord(view, change.path, historicalPins)) fail('owner-reconciliation-operator-decision-required');
     } else {

@@ -9,7 +9,9 @@ const records=new WeakMap(),hash=b=>crypto.createHash('sha256').update(b).digest
 const INSPECT=Symbol('read-only-review-input');
 const MANIFEST_MAX_BYTES=16*1024*1024;
 const MAX_REVIEWED_TESTS=32;
-const VITEST_TEST_PATH=/^(?:\.\/)?[A-Za-z0-9_./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const VITEST_TEST_PATH=/^(?:\.\/)?[A-Za-z0-9_./@-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const LOCAL_VITEST='node_modules/vitest/vitest.mjs';
+const LOCAL_CROSS_ENV='node_modules/cross-env/src/bin/cross-env.js';
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 const text=x=>typeof x==='string'&&x.trim().length>0;
 // Lazy call avoids a module-initialization cycle and shares the exact legacy
@@ -26,7 +28,10 @@ function vitestAssertion(line) {
   if(!VITEST_TEST_PATH.test(file)||!name||generic(name))return null;
   return {file,name};
 }
-function vitestCommand(command,file) {
+function literalProjectPath(value) {
+  return value.length>0&&value.split('/').every(part=>/^[A-Za-z0-9_][A-Za-z0-9_.@-]*$/.test(part)&&!part.endsWith('.'));
+}
+function vitestTestPath(command,file) {
   if(typeof command!=='string'||command.length>2048||/[\r\n\0]/.test(command))return false;
   let launch;
   try{launch=require('./forge-verification-process').leadingEnvironment(command,{});}
@@ -34,13 +39,31 @@ function vitestCommand(command,file) {
   if(Object.keys(launch.env).some(key=>!/^VITE_[A-Z0-9_]+$/.test(key)&&key!=='NODE_ENV'))return false;
   const args=launch.command.trim().split(/[ \t]+/);
   const runner=args.slice(0,3).join(' ');
-  if(runner==='npx --no-install vitest'||runner==='npm exec vitest')args.splice(0,3);
+  const nested=args[0]==='node'&&/^(.+)\/node_modules\/cross-env\/src\/bin\/cross-env\.js$/.exec(args[1]||'');
+  const project=nested?nested[1]:'';
+  if(nested){
+    if(!literalProjectPath(project))return false;
+    args.splice(0,2);
+    const assignments=new Set(Object.keys(launch.env));
+    const inherited=assignments.size;
+    while(/^(?:VITE_[A-Z0-9_]+|NODE_ENV)=[A-Za-z0-9_.-]+$/.test(args[0]||'')){
+      const key=args.shift().split('=')[0];
+      if(assignments.has(key))return false;
+      assignments.add(key);
+    }
+    if(assignments.size===inherited||args[0]!=='node'||args[1]!==`${project}/${LOCAL_VITEST}`)return false;
+    args.splice(0,2);
+  }else if(runner==='npx --no-install vitest'||runner==='npm exec vitest')args.splice(0,3);
   else if(args.slice(0,4).join(' ')==='npm exec -- vitest')args.splice(0,4);
   else if(['npx vitest','node ./node_modules/vitest/vitest.mjs','node node_modules/vitest/vitest.mjs'].includes(args.slice(0,2).join(' ')))args.splice(0,2);
   else return false;
-  if(args[0]==='--')args.shift();
+  if(args[0]==='--'){
+    if(nested)return false;
+    args.shift();
+  }
   if(args.shift()!=='run')return false;
   let verbose=false;
+  let explicitRoot=false;
   const files=[];
   for(let i=0;i<args.length;i++){
     const arg=args[i];
@@ -48,10 +71,28 @@ function vitestCommand(command,file) {
       if(verbose)return false;
       verbose=true;
       if(arg==='--reporter')i++;
+    }else if(nested&&arg==='--root'){
+      if(explicitRoot||args[++i]!==project)return false;
+      explicitRoot=true;
     }else if(VITEST_TEST_PATH.test(arg))files.push(arg.replace(/^\.\//,''));
     else return false;
   }
-  return verbose&&files.includes(file);
+  if(!verbose||!files.includes(file))return false;
+  if(!nested)return {testPath:file,project:null};
+  return explicitRoot&&files.every(literalProjectPath)&&new Set(files).size===files.length
+    ?{testPath:`${project}/${file}`,project}:false;
+}
+function nestedVitestRuntime(contract,root,project,read){
+  const physical=(relative,directory)=>{
+    const file=roots.resolvePath(contract,{root_id:root.id,path:relative}).absolute;
+    const stat=fs.lstatSync(file,{bigint:true});
+    if((directory?!stat.isDirectory():!stat.isFile()||stat.nlink!==1n)
+      ||roots.key(fs.realpathSync.native(file))!==roots.key(file))fail('artifact-advisory-vitest-evidence-required');
+    return {path:relative,dev:String(stat.dev),ino:String(stat.ino),born:String(stat.birthtimeNs),
+      ...(directory?{}:{sha256:hash(read(file,1048576))})};
+  };
+  return roots.digest({root:root.identity_sha256,project:physical(project,true),
+    launcher:physical(`${project}/${LOCAL_CROSS_ENV}`,false),runner:physical(`${project}/${LOCAL_VITEST}`,false)});
 }
 // Inspect a deliberately small set of literal test declarations and imports.
 // Strings, templates and comments cannot supply API use or a test declaration.
@@ -214,7 +255,7 @@ function create({request,returnedReceiptFile,captureFile,assertAuthority,attestS
   if(path.resolve(captureFile)!==path.resolve(path.dirname(request.resultFile),'forge-verification-'+hash(captureBytes)+'.json')
     ||captured.kind!=='native-verification-capture'||captured.dispatch_id!==request.dispatchId||captured.manifest_sha256!==hash(manifestBytes)
     ||captured.result_sha256!==hash(JSON.stringify(receipt.result))||capture?.passed!==true)fail('artifact-advisory-capture-binding');
-  const watched=new Map(),sourceCache=new Map(),generationChecks=[];let sourceBytes=0;
+  const watched=new Map(),sourceCache=new Map(),generationChecks=[],vitestChecks=new Map();let sourceBytes=0;
   const source=qualified=>{
     const q=roots.resolvePath(request.execution_contract,qualified,{legacy:request.execution_contract.code_roots.length===1}),root=request.execution_contract.code_roots.find(r=>r.id===q.root_id),file=path.resolve(root.path,q.path);
     if(sourceCache.has(file))return sourceCache.get(file);
@@ -287,16 +328,18 @@ function create({request,returnedReceiptFile,captureFile,assertAuthority,attestS
     }
     for(const evidence of selections){
       const {root_id,command,stdout_line,test_path}=evidence,observed=vitestAssertion(stdout_line);
-      if(generated||root_id!==artifact.q.root_id||!observed||observed.file!==test_path||!vitestCommand(command,test_path)){
+      const invocation=observed&&vitestTestPath(command,observed.file);
+      if(generated||root_id!==artifact.q.root_id||!invocation||invocation.testPath!==test_path){
         fail('artifact-advisory-vitest-evidence-required');
       }
       const seal=manifest.verification_seal;
       const sealedRoot=seal?.roots?.find(root=>root.root_id===root_id);
+      const root=request.execution_contract.code_roots.find(root=>root.id===root_id);
       if(!seal?.sha256||capture.verification_policy_sha256!==seal.sha256
         ||gate.verification_policy_sha256!==seal.sha256||envelope.verification_policy_sha256!==seal.sha256
         ||!sealedRoot?.commands?.includes(command)
         ||gate.root_identity_sha256!==envelope.root_identity_sha256
-        ||gate.root_identity_sha256!==request.execution_contract.code_roots.find(root=>root.id===root_id)?.identity_sha256){
+        ||gate.root_identity_sha256!==root?.identity_sha256){
         fail('artifact-advisory-capture-stale');
       }
       const checks=gate.result.checks.filter(check=>check.command===command);
@@ -306,7 +349,18 @@ function create({request,returnedReceiptFile,captureFile,assertAuthority,attestS
         ||observedVitestLine(evidence,stdout)!==stdout_line)fail('artifact-advisory-vitest-evidence-required');
       const test=source({root_id,path:test_path});
       if(!reviewedCase(test,artifact,observed.name,fixtureConstructor))fail('artifact-advisory-direct-api-evidence-required');
-      candidates.push({root_id,command,stdout_line,test_path:roots.qualified(test.q),test_sha256:test.sha256,vitest_case:observed.name});
+      let runtime;
+      if(invocation.project){
+        const key=`${root_id}::${invocation.project}`;
+        if(!vitestChecks.has(key)){
+          const measure=()=>nestedVitestRuntime(request.execution_contract,root,invocation.project,read);
+          try{vitestChecks.set(key,{measure,sha256:measure()});}
+          catch{fail('artifact-advisory-vitest-evidence-required');}
+        }
+        runtime=vitestChecks.get(key).sha256;
+      }
+      candidates.push({root_id,command,stdout_line,test_path:roots.qualified(test.q),test_sha256:test.sha256,vitest_case:observed.name,
+        ...(runtime?{vitest_runtime_sha256:runtime}:{})});
     }
     if(!candidates.length)fail('artifact-advisory-direct-api-evidence-required');
     dossiers.push({criterion_id,artifact_path:roots.qualified(artifact.q),artifact_sha256:artifact.sha256,flags:structuredClone(row.flags),flags_sha256:roots.digest(row.flags),candidate_checks:candidates,
@@ -318,6 +372,11 @@ function create({request,returnedReceiptFile,captureFile,assertAuthority,attestS
   const check=()=>{
     assertAuthority();if(attestStoppedWriter()!==true)fail('artifact-advisory-writer-not-stopped');
     for(const generationCheck of generationChecks)generationCheck();
+    for(const {measure,sha256} of vitestChecks.values()){
+      let current;
+      try{current=measure();}catch{fail('artifact-advisory-source-changed');}
+      if(current!==sha256)fail('artifact-advisory-source-changed');
+    }
     if(hash(read(manifestFile,MANIFEST_MAX_BYTES))!==challenge.manifest_sha256||hash(read(returnedReceiptFile,8388608))!==challenge.receipt_sha256||hash(read(captureFile,16777216))!==challenge.capture_sha256
       ||hash(read(request.planFile,1048576))!==manifest.plan_sha256||hash(read(request.contextFile,1048576))!==manifest.context_sha256
       ||roots.digest(execution.replayState(request.cwd,request.execution_contract))!==roots.digest(receipt.code_state)

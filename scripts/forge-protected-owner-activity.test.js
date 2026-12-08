@@ -368,7 +368,8 @@ async function assertHostCoordinationReconciliation() {
     ['different session', JSON.stringify({ ...shape, session_id: 'other-claude-session' }), scoped, invalidSignal],
     ['different run', JSON.stringify({ ...shape, milestone: 'M002' }), scoped, invalidSignal],
     ['legacy fallback', JSON.stringify({ ...shape, milestone: null }), scoped, invalidSignal],
-    ['wrong scope', JSON.stringify(shape), '.gsd/forge/compact-signal-other.json', decisionRequired],
+    // A scoped name is now read as a possible foreign signal: the owner's session under another name is invalid.
+    ['wrong scope', JSON.stringify(shape), '.gsd/forge/compact-signal-other.json', invalidSignal],
     ['other host', JSON.stringify(shape), scoped, decisionRequired, 'codex'],
   ];
   for (const [label, bytes, target, refusal, host = 'claude'] of badSignals) await support.fixture(async f => {
@@ -423,10 +424,97 @@ async function assertHostCoordinationReconciliation() {
     finally { if (release) release(); }
     support.unchanged(f, h);
   });
+  // An operator conversation without a run compacting in the same owner: its exact
+  // run-less pair is operator-reviewable; every other shape stays refused.
+  const foreignSession = 'operator-conversation', foreignPath = '.gsd/forge/compact-signal-' + foreignSession + '.json';
+  const foreignShape = { recovered_at: Date.now() - 1000, milestone: null, worker: null, session_id: foreignSession };
+  const foreignCases = [
+    ['foreign run-less pair', [[foreignPath, foreignShape], [global, foreignShape]], null],
+    ['foreign scoped only', [[foreignPath, foreignShape]], null],
+    ['owner pair then foreign global', [['owner'], [foreignPath, foreignShape], [global, foreignShape]], null],
+    ['foreign signal naming a run', [[foreignPath, { ...foreignShape, milestone: 'M001' }], [global, { ...foreignShape, milestone: 'M001' }]], invalidSignal],
+    ['invalid session identity', [['.gsd/forge/compact-signal-operator_conversation.json', { ...foreignShape, session_id: 'operator conversation' }]], invalidSignal],
+    ['foreign file of another session', [['.gsd/forge/compact-signal-someone-else.json', foreignShape], [global, foreignShape]], invalidSignal],
+    ['foreign extra field', [[foreignPath, { ...foreignShape, extra: true }], [global, { ...foreignShape, extra: true }]], invalidSignal],
+    ['global unlike any signal', [[foreignPath, foreignShape], [global, { ...foreignShape, recovered_at: 1 }]], invalidSignal],
+  ];
+  for (const [label, writes, refusal] of foreignCases) await support.fixture(async f => {
+    const h = support.historical(f, { host: 'claude' });
+    for (const [target, value] of writes) {
+      if (target === 'owner') postCompact(f); else put(path.join(f.owner, target), JSON.stringify(value));
+    }
+    assert.throws(() => activity.createOwnerReconciliation(options(h)), decisionRequired, label + ' without approval');
+    if (refusal) assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h))), refusal, label);
+    else activity.assertOwnerReconciliationReady(activity.createOwnerReconciliation(options(h, approve(f, h))), h.request);
+    support.unchanged(f, h);
+  });
+  const otherRun = id => ({ id, kind: 'milestone', host_runtime: 'claude', session_id: foreignSession, active: true });
+  for (const records of [[otherRun('M002')], [otherRun('M002'), otherRun('M003')], ['{']]) {
+    await support.fixture(async f => {
+      const h = support.historical(f, { host: 'claude' });
+      for (const target of [foreignPath, global]) put(path.join(f.owner, target), JSON.stringify(foreignShape));
+      const approved = options(h, approve(f, h));
+      assert.throws(() => activity.createOwnerReconciliation({ ...approved, attestChanges(challenge) {
+        for (const row of records) put(runs.runFile(f.owner, row.id || 'M002'), typeof row === 'string' ? row : JSON.stringify(row));
+        return approved.attestChanges(challenge);
+      } }), invalidSignal);
+      support.unchanged(f, h);
+    });
+  }
+  await support.fixture(async f => {
+    const h = support.historical(f, { host: 'claude' });
+    for (const target of [foreignPath, global]) put(path.join(f.owner, target), JSON.stringify(foreignShape));
+    const cap = activity.createOwnerReconciliation(options(h, approve(f, h)));
+    put(runs.runFile(f.owner, 'M002'), JSON.stringify(otherRun('M002')));
+    assert.throws(() => activity.assertOwnerReconciliationReady(cap, h.request), invalidSignal);
+  });
+  if (process.platform === 'win32') await support.fixture(async f => {
+    const h = support.historical(f, { host: 'claude' });
+    const alias = '.gsd/forge/compact-signal-Fixture-actor-claude.json';
+    const raw = JSON.stringify({ ...foreignShape, session_id: 'Fixture-actor-claude' });
+    for (const target of [alias, global]) put(path.join(f.owner, target), raw);
+    assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h))), invalidSignal);
+  });
+  console.log('PASS foreign run-less PostCompact pair is operator-reviewable; other foreign shapes stay refused');
   console.log('PASS issue591 exact Claude PostCompact pair; invalid and foreign signals, deletions, and file-lock artifacts stay refused');
 }
+// Pool stale-slot reaps reached a root's events.jsonl before the resource sink
+// was forwarded to the pool. Only their exact shape joins the triplet grammar.
+async function poolReapSuffixCases(){
+  const {POOL_MAX_CEILING}=require('./forge-resource-pool');
+  const reap=(ts,slot)=>({ts,kind:'stale-lease-reaped',slot:'resource-pool/slot-'+slot,reason:'stale-lease-reaped'});
+  const at=n=>new Date(Date.now()-60000+n).toISOString();
+  const triple=n=>[{ts:at(n),kind:'resource-admission',reason:'platform-unsupported:win32',source:'platform-degraded',workers:2,pressureLevel:null},
+    {ts:at(n+2),kind:'resource-pool-granted',granted:2,ceiling:2,reason:'pool-granted'},
+    {ts:at(n+3),kind:'resource-pool-released',granted:2,reason:'pool-released'}];
+  const accepted=[
+    ['sixteen reaps alone',Array.from({length:16},(_,i)=>reap(at(i),i))],
+    ['last valid slot',[reap(at(0),POOL_MAX_CEILING-1)]],
+    ['reap inside an acquire triplet',[triple(0)[0],reap(at(1),0),...triple(0).slice(1)]]];
+  const refused=[
+    ['extra key',[{...reap(at(0),0),owner:'x'}]],
+    ['foreign reason',[{...reap(at(0),0),reason:'other'}]],
+    ['foreign slot',[{...reap(at(0),0),slot:'other/slot-0'}]],
+    ['leading zero slot',[{...reap(at(0),0),slot:'resource-pool/slot-01'}]],
+    ['first out-of-range slot',[reap(at(0),POOL_MAX_CEILING)]],
+    ['noncanonical timestamp',[reap(at(0).slice(0,10),0)]],
+    ['duplicate slot',[reap(at(0),3),reap(at(1),3)]],
+    ['incomplete triplet beside reaps',[reap(at(0),0),...triple(1).slice(0,2)]],
+    ['time going back',[reap(at(5),0),reap(at(1),1)]]];
+  for(const [label,rows,ok] of [...accepted.map(([l,r])=>[l,r,true]),...refused.map(([l,r])=>[l,r,false])]) await support.fixture(async f=>{
+    const file=path.join(f.a,'.gsd/forge/events.jsonl'),prefix=Buffer.from('{"retained":true}\n');put(file,prefix);
+    const h=support.historical(f),owner=questions.openQuestions(activity.reconciliationDecision(h.request));
+    questions.answer({cwd:f.owner,identity:owner.identity_sha256,answers:[{id:'owner-delta-approval',answer:'aprovar',source:'tool-answer'}]});
+    const appended=Buffer.from(rows.map(JSON.stringify).join('\n')+'\n');fs.appendFileSync(file,appended);
+    const call=()=>activity.codeRootAppendDecision(h.request,{ownerDecision:owner.identity_sha256,rootId:'alpha',originalBytes:prefix,appendedBytes:appended});
+    if(ok){const proposal=call();assert.equal(proposal.changes[0].event_count,rows.length,label);assert.equal(proposal.changes[0].appended_sha256,crypto.createHash('sha256').update(appended).digest('hex'),label);}
+    else assert.throws(call,/root-append-events-invalid/,label);
+    fs.writeFileSync(file,prefix);
+  });
+  console.log('PASS pool stale-slot reaps join the root append grammar only in their exact shape');
+}
 async function main(){
-  await approvalLabelCases();await hookAppendBudgetCases();await classifiedHookBudgetCase();
+  await poolReapSuffixCases();await approvalLabelCases();await hookAppendBudgetCases();await classifiedHookBudgetCase();
   await fixture(async x=>{
     await nativeProfileForgeryNegatives(x);
     assert.throws(()=>activity.createOwnerReconciliation(x.options()),/root-append-answer-required/,'unanswered cannot authorize');

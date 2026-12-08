@@ -562,6 +562,78 @@ async function intermediateRunnerClassification() { return fixture(async f => {
   });
 }); }
 
+async function largeResourceEventBatch() { return fixture(async f => {
+  const request = activityRequest(f, 'claude'), resources = require('./forge-resources'), pool = require('./forge-resource-pool');
+  const { limits } = surfaces.getDeclaration().surfaces.find(surface => surface.id === 'owner-events');
+  const poolDir = path.join(f.dir, 'resource-pool');
+  const staleCount = limits.max_append_lines + 2;
+  const stale = pool.acquireSlots(staleCount, {
+    poolDir, ncpu: staleCount, commandTimeoutMs: 5000, now: () => Date.now() - 3600000, noEvents: true,
+  });
+  assert.equal(stale.slots.length, staleCount);
+  const codeEvents = path.join(request.cwd, EVENTS);
+  put(codeEvents, '{"unmodified":"code project"}\n');
+  const codeBytes = fs.readFileSync(codeEvents);
+  const eventFile = ownerFile(f, EVENTS), file = path.join(f.dir, 'batch-receipt.json');
+  put(eventFile, '{"fixture":"seed"}\n');
+  const record = { phase: 'started', dispatch_id: request.dispatchId, fingerprint: sidecar.artifactFingerprint(request) };
+  await activity.withExecutionActivity(request, {}, async () => {
+    record.recovery_baseline = sidecar.captureMilestoneBaseline(request, record);
+    put(file, JSON.stringify(record));
+    const before = fs.readFileSync(eventFile), receiptBefore = fs.readFileSync(file), events = [];
+    const opts = { cwd: request.cwd, poolDir, ncpu: staleCount, env: { FORGE_RESOURCES_PRESSURE: '1' },
+      commandTimeoutMs: 5000, resourceEventSink: line => events.push(line) };
+    const grant = resources.acquireCommandBudget(opts);
+    assert(grant.pool.handle.slots.length > 0);
+    assert(resources.releaseCommandBudget(grant.pool.handle, opts).ok);
+    assert.equal(events.filter(line => JSON.parse(line).kind === 'stale-lease-reaped').length, staleCount);
+    assert.deepEqual(fs.readFileSync(codeEvents), codeBytes);
+
+    const oversized = JSON.stringify({ event: 'oversized', note: 'x'.repeat(limits.max_line_bytes) }) + '\n';
+    assert.throws(() => sidecar.appendProtectedOwnerEvents(f.owner, file, record, [...events, oversized]),
+      { code: 'managed-surface-read-limit', diagnostic: 'managed-surface-append-limit' });
+    const excessive = 'x'.repeat(limits.max_bytes);
+    const bufferFrom = Buffer.from;
+    Buffer.from = (value, ...args) => {
+      assert(value !== excessive, 'the total-byte limit must refuse before buffering the input');
+      return bufferFrom(value, ...args);
+    };
+    try {
+      assert.throws(() => sidecar.appendProtectedOwnerEvents(f.owner, file, record, [...events, excessive]),
+        { code: 'managed-surface-read-limit', diagnostic: 'managed-surface-size-limit' });
+    } finally { Buffer.from = bufferFrom; }
+    assert.deepEqual(fs.readFileSync(eventFile), before);
+    assert.deepEqual(fs.readFileSync(file), receiptBefore);
+    assert.equal(journalRows(request).length, 0);
+    sidecar.appendProtectedOwnerEvents(f.owner, file, record, events);
+    const expected = Buffer.concat([before, Buffer.from(events.join(''))]);
+    assert.deepEqual(fs.readFileSync(eventFile), expected);
+    const firstRows = journalRows(request).filter(row => row.path === EVENTS);
+    assert.equal(firstRows.length, 2);
+    assert.equal(firstRows[1].before_sha256, firstRows[0].after_sha256);
+    assert.equal(JSON.parse(fs.readFileSync(file)).recovery_baseline.protected_owner[EVENTS], sha(expected));
+
+    const writeJournal = surfaces.appendJournalRow;
+    let writes = 0;
+    const interrupted = Object.assign(new Error('fixture interrupted journal append'), { code: 'EIO' });
+    surfaces.appendJournalRow = (...args) => {
+      const result = writeJournal(...args);
+      if (++writes === 2) throw interrupted;
+      return result;
+    };
+    try { assert.throws(() => sidecar.appendProtectedOwnerEvents(f.owner, file, record, events), error => error === interrupted); }
+    finally { surfaces.appendJournalRow = writeJournal; }
+    const committed = Buffer.concat([expected, Buffer.from(events.slice(0, limits.max_append_lines).join(''))]);
+    assert.deepEqual(fs.readFileSync(eventFile), committed);
+    assert.equal(record.recovery_baseline.protected_owner[EVENTS], sha(committed));
+    assert.equal(JSON.parse(fs.readFileSync(file)).recovery_baseline.protected_owner[EVENTS], sha(committed));
+    assert.throws(() => sidecar.appendProtectedOwnerEvents(f.owner, file, record, ['{"event":"must-refuse"}\n']),
+      { code: 'managed-surface-audit-prefix-changed' });
+    assert.deepEqual(fs.readFileSync(eventFile), committed);
+    assert.deepEqual(fs.readFileSync(codeEvents), codeBytes);
+  });
+}); }
+
 async function ownerEventIoFailure(postS0, stage) { return fixture(async f => {
   const request = activityRequest(f, 'claude'); put(ownerFile(f, EVENTS), '{"fixture":"seed"}\n');
   const file = path.join(f.dir, 'io-receipt.json');
@@ -615,6 +687,7 @@ async function foreignEventReceiptRefused() { return fixture(async f => {
 const cases = [
   { name: 'foreign-event-receipt-refused-before-append', fn: foreignEventReceiptRefused },
   { name: 'runner-intermediate-S0-classification', fn: intermediateRunnerClassification },
+  { name: 'bounded-real-resource-sink-owner-append', fn: largeResourceEventBatch },
   ...[false, true].flatMap(post => ['preimage', 'journal-before-publish', 'journal-after-publish'].map(stage => ({
     name: `owner-event-${post ? 'post' : 'pre'}-S0-${stage}`, fn: () => ownerEventIoFailure(post, stage) }))),
   { name: 'demo-claude-host-codex-worker', fn: () => demo('claude') },

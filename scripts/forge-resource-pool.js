@@ -149,6 +149,15 @@ function deriveSlotTtlMs(opts) {
 function appendEvent(opts, kind, payload) {
   try {
     const o = opts || {};
+    // Same contract as forge-resources: an explicit sink (or noEvents) owns the
+    // event and the project's events.jsonl is never written as a fallback. The
+    // verifier passes a sink so that pool telemetry never lands inside a
+    // protected code root while a delivery is being checked.
+    if (o.noEvents) return;
+    if (typeof o.resourceEventSink === 'function') {
+      o.resourceEventSink(JSON.stringify({ ts: new Date().toISOString(), kind, ...payload }) + '\n');
+      return;
+    }
     if (!o.cwd) return;
     const gsd = path.join(o.cwd, '.gsd');
     if (!fs.existsSync(gsd)) return;

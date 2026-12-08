@@ -511,6 +511,8 @@ function acquireCommandBudget(opts) {
       ownerToken: o.ownerToken,
       session: o.session,
       ncpu: o.ncpu,
+      noEvents: o.noEvents,
+      resourceEventSink: o.resourceEventSink,
     });
     if (!grant || !grant.ok) {
       appendEvent(o, cwd, 'resource-degradation', {
@@ -566,7 +568,7 @@ function releaseCommandBudget(handle, opts) {
       return { ok: true, released: [], reason: 'already-released' };
     }
     const pool = require('./forge-resource-pool.js');
-    const result = pool.releaseSlots(handle.slots, { poolDir: o.poolDir, env: o.env });
+    const result = pool.releaseSlots(handle.slots, { poolDir: o.poolDir, env: o.env, noEvents: o.noEvents, resourceEventSink: o.resourceEventSink });
     appendEvent(o, cwd, 'resource-pool-released', {
       granted: handle.slots.length,
       reason: pool.POOL_REASON_CODES.POOL_RELEASED,
