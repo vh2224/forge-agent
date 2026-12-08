@@ -19,7 +19,9 @@ $ErrorActionPreference='Stop'
 [Console]::Error.WriteLine('forge-fixture-encoding-set')
 [void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')
 [Console]::Error.WriteLine('forge-fixture-reading-input')
-$p=[Console]::In.ReadToEnd()|ConvertFrom-Json
+$requestLine=[Console]::In.ReadLine()
+[Console]::Error.WriteLine('forge-fixture-line-read')
+$p=$requestLine|ConvertFrom-Json
 [Console]::Error.WriteLine('forge-fixture-input-read')
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
 function Physical([string]$name) {
@@ -100,7 +102,7 @@ function fixtureDiagnostic(root, facts) {
 }
 
 function diagnosticStoreStages(stderr = '') {
-  return [...new Set(stderr.match(/forge-fixture-(script-started|encoding-set|reading-input|input-read|reading-protected-record)/g) || [])];
+  return [...new Set(stderr.match(/forge-fixture-(script-started|encoding-set|reading-input|line-read|input-read|reading-protected-record)/g) || [])];
 }
 
 function store(op, id, fixtureRoot, enrollment, expectedDirectory) {
@@ -109,7 +111,7 @@ function store(op, id, fixtureRoot, enrollment, expectedDirectory) {
     const { exe, env } = trustedWindowsRuntime();
     const result = cp.spawnSync(exe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(STORE, 'utf16le').toString('base64')], {
       cwd: path.dirname(exe), env, input: JSON.stringify({ op, id, fixtureRoot, expectedDirectory,
-        enrollment: enrollment && JSON.stringify(enrollment) }),
+        enrollment: enrollment && JSON.stringify(enrollment) }) + '\n',
       encoding: 'utf8', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], timeout: 7000, maxBuffer: 16384,
     });
     const stderr = result.stderr || '';
