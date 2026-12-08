@@ -59,7 +59,7 @@ async function main() {
   const producerMode = !process.argv.includes('--legacy-custody');
   const fixture = require('./forge-code-roots.test').fixture(process.argv.includes('--svn') ? 'svn' : 'git');
   const env = { ...process.env };
-  let child, coordinatorJoin, closed = false;
+  let child, coordinatorJoin, closed = false, verified = false;
   try {
     const home = path.join(fixture.dir, 'home');
     const local = path.join(home, 'AppData', 'Local');
@@ -233,12 +233,14 @@ async function main() {
     }
     assert.equal(fs.readFileSync(path.join(request.cwd, 'same.txt'), 'utf8'), 'partial\n');
     assert.equal(fs.readFileSync(originalLocal, 'utf8'), 'local edits before initial dispatch\n');
+    verified = true;
     console.log('PASS Windows fresh-process Sidecar recovery, preserved receipt, reservation and local edits');
   } finally {
     if (child && !closed) child.kill();
     if (coordinatorJoin) await coordinatorJoin;
     process.env = env;
-    fixture.cleanup();
+    if (verified) fixture.cleanup();
+    else console.error('Recovery fixture preserved after verification failure:', path.basename(fixture.dir));
   }
 }
 

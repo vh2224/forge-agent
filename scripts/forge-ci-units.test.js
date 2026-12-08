@@ -56,10 +56,20 @@ measuredProfile.doc.platforms.win32.weights_ms[nativeUnits[0].id]=7;
 measuredProfile.sha256=require('node:crypto').createHash('sha256').update(JSON.stringify(measuredProfile.doc)).digest('hex');
 const measured=planShards({suites:[nativeUnits[0].id],index:0,count:1,platform:'win32',profile:measuredProfile,estimatedWeights:unitWeights([nativeUnits[0]],nativeProfile,'win32')});
 assert.equal(measured.predicted_ms[0],7,'a measured current unit wins over a legacy estimate');
-// The new observed profile must cover the current inventory without changing memberships.
+// Keep the observed profile exact. New suites stay unprofiled until CI measures them.
 const fullObserved=require('./forge-ci-shards').loadShardProfile(path.join(__dirname,'ci-profiles/post-525-cb520.json'));
 assert.equal(fullObserved.sha256,'c7856c066c699fbd6fdd7841434cf2b61aad0f57c0b9ada422b69fc7a4287dde');
-const fullIds=units.map(row=>row.id).sort();assert.equal(fullIds.length,698);
+const currentIds=units.map(row=>row.id).sort();
+const withoutMeasurements=[
+  'forge-interrupted-sidecar-controller.test.js',
+  'forge-interrupted-sidecar-custody.test.js',
+  'forge-interrupted-sidecar-reconciliation.test.js',
+  'forge-interrupted-sidecar-recovery.test.js',
+];
+assert.equal(currentIds.length,702);
+assert(withoutMeasurements.every(id=>currentIds.includes(id)));
+const fullIds=currentIds.filter(id=>!withoutMeasurements.includes(id));
+assert.equal(fullIds.length,698);
 for(const [platform,workers] of [['linux',15],['darwin',15],['win32',30]]){
   assert.deepEqual(Object.keys(fullObserved.doc.platforms[platform].weights_ms).sort(),fullIds);
   const plan=planShards({suites:fullIds,index:0,count:workers,platform,profile:fullObserved,estimatedWeights:unitWeights(units,fullObserved,platform)});
