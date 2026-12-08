@@ -528,6 +528,33 @@ O receipt falho, o resultado e `returned.json` ficam intactos; o novo registro
 `executed` mora no receipt do sucessor e guarda `verification_successor.scratch_reconciliation`.
 O selo de verificação não muda.
 
+### Evidência alternativa em entrega nativa retida (#284)
+
+Para um resultado nativo `executed` retido com captura de verificação aprovada,
+o owner pode propor um caso nomeado para um artefato com `empty_function_body`.
+Cada item de `reviewedTestEvidence` traz `criterion_id`, `root_id`, `command`,
+`stdout_line` e `test_path` relativo à raiz. Use o comando Vitest verboso do selo
+original e a linha literal da captura, incluindo o caminho e o caso. O teste
+precisa exercer o helper importado ou o construtor de fixture marcado. Preserve
+o resultado nativo original mesmo quando o artefato tem vínculo estrutural.
+
+```js
+const advisory = require(FORGE_SCRIPTS_DIR + '/forge-native-artifact-advisory.js');
+const evidence = { request: retainedNativeRequest, returnedReceiptFile, captureFile,
+  reviewedTestEvidence, assertAuthority, attestStoppedWriter, attestCapture };
+const challenge = advisory.inspect(evidence);
+// O revisor independente observa o challenge e confirma o uso da API ou fixture.
+const artifactAdvisoryReview = advisory.create({ ...evidence, attestReview });
+const recovered = await sidecar.recoverUnitSidecar(originalRequest, recovery, {
+  ...trustedRuntime, artifactAdvisoryReview,
+});
+```
+
+A capacidade vale no processo atual. Reconstrua-a com os adaptadores vivos
+ao retomar em outro processo. O replay preserva o flag, o manifesto, o recibo
+executado e a resposta. Ele usa o mesmo selo para verificar as asserções e recusa
+uma linha genérica, parcial, alheia ao caso ou fora da raiz.
+
 ### Falso positivo `empty_function_body` em entrega de sidecar (#533)
 
 Quando a execute-task de milestone foi publicada pelo sidecar (inclusive reentrada
