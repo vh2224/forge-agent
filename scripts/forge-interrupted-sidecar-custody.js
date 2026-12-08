@@ -15,8 +15,11 @@ const DOMAIN = 'forge-interrupted-sidecar-custody-v1';
 const STORE = String.raw`
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Security
-$p=[Console]::In.ReadToEnd()|ConvertFrom-Json
+# The detached keeper uses the system framework without importing PowerShell cmdlet modules.
+[void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')
+[void][Reflection.Assembly]::Load('System.Web.Extensions, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
+$json=[Web.Script.Serialization.JavaScriptSerializer]::new()
+$p=$json.DeserializeObject([Console]::In.ReadToEnd())
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
 function Physical([string]$name) {
   $current=[IO.Path]::GetFullPath($name)
@@ -28,7 +31,7 @@ function Physical([string]$name) {
 }
 function PrivateAcl([string]$name,[bool]$requireProtection) {
   Physical $name
-  $acl=Get-Acl -LiteralPath $name
+  $acl=if([IO.Directory]::Exists($name)){[IO.Directory]::GetAccessControl($name)}else{[IO.File]::GetAccessControl($name)}
   if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value-cne$sid.Value){throw 'owner'}
   if($requireProtection-and-not$acl.AreAccessRulesProtected){throw 'inheritance'}
   $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
@@ -45,7 +48,7 @@ if($p.expectedDirectory-and-not[string]::Equals($dir,$p.expectedDirectory,[Strin
 if($p.op-ceq 'locate'){
   if([IO.Directory]::Exists($dir)){PrivateAcl $dir $true}
   elseif([IO.File]::Exists($dir)){throw 'vault-type'}
-  [Console]::Out.Write((@{directory=$dir}|ConvertTo-Json -Compress))
+  [Console]::Out.Write($json.Serialize(@{directory=$dir}))
   exit 0
 }
 if(-not[IO.Directory]::Exists($dir)){
@@ -76,7 +79,7 @@ if($p.op-ceq 'create'){
   exit 0
 }
 PrivateAcl $file $false
-$info=Get-Item -LiteralPath $file
+$info=[IO.FileInfo]::new($file)
 if($info.Length-le 0-or$info.Length-gt 16384){throw 'size'}
 $raw=[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($file),$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
 try{

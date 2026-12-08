@@ -1775,9 +1775,9 @@
     },
     "scripts/forge-interrupted-sidecar-custody.js": {
       "before": null,
-      "after": "cb42bf4270bbcd4d49faf1025f0f1f072eca65fa7988e477c7f1780979676753",
+      "after": "485478d7bfcce5a418a35887a8e122681f5bf56657f30aebcce933a9c90aa973",
       "attributed_before": null,
-      "attributed_after": "cb42bf4270bbcd4d49faf1025f0f1f072eca65fa7988e477c7f1780979676753"
+      "attributed_after": "485478d7bfcce5a418a35887a8e122681f5bf56657f30aebcce933a9c90aa973"
     },
     "scripts/forge-interrupted-sidecar-custody.test.js": {
       "before": null,
