@@ -425,8 +425,39 @@ async function assertHostCoordinationReconciliation() {
   });
   console.log('PASS issue591 exact Claude PostCompact pair; invalid and foreign signals, deletions, and file-lock artifacts stay refused');
 }
+// Pool stale-slot reaps reached a root's events.jsonl before the resource sink
+// was forwarded to the pool. Only their exact shape joins the triplet grammar.
+async function poolReapSuffixCases(){
+  const reap=(ts,slot)=>({ts,kind:'stale-lease-reaped',slot:'resource-pool/slot-'+slot,reason:'stale-lease-reaped'});
+  const at=n=>new Date(Date.now()-60000+n).toISOString();
+  const triple=n=>[{ts:at(n),kind:'resource-admission',reason:'platform-unsupported:win32',source:'platform-degraded',workers:2,pressureLevel:null},
+    {ts:at(n+2),kind:'resource-pool-granted',granted:2,ceiling:2,reason:'pool-granted'},
+    {ts:at(n+3),kind:'resource-pool-released',granted:2,reason:'pool-released'}];
+  const accepted=[
+    ['sixteen reaps alone',Array.from({length:16},(_,i)=>reap(at(i),i))],
+    ['reap inside an acquire triplet',[triple(0)[0],reap(at(1),0),...triple(0).slice(1)]]];
+  const refused=[
+    ['extra key',[{...reap(at(0),0),owner:'x'}]],
+    ['foreign reason',[{...reap(at(0),0),reason:'other'}]],
+    ['foreign slot',[{...reap(at(0),0),slot:'other/slot-0'}]],
+    ['leading zero slot',[{...reap(at(0),0),slot:'resource-pool/slot-01'}]],
+    ['duplicate slot',[reap(at(0),3),reap(at(1),3)]],
+    ['incomplete triplet beside reaps',[reap(at(0),0),...triple(1).slice(0,2)]],
+    ['time going back',[reap(at(5),0),reap(at(1),1)]]];
+  for(const [label,rows,ok] of [...accepted.map(([l,r])=>[l,r,true]),...refused.map(([l,r])=>[l,r,false])]) await support.fixture(async f=>{
+    const file=path.join(f.a,'.gsd/forge/events.jsonl'),prefix=Buffer.from('{"retained":true}\n');put(file,prefix);
+    const h=support.historical(f),owner=questions.openQuestions(activity.reconciliationDecision(h.request));
+    questions.answer({cwd:f.owner,identity:owner.identity_sha256,answers:[{id:'owner-delta-approval',answer:'aprovar',source:'tool-answer'}]});
+    const appended=Buffer.from(rows.map(JSON.stringify).join('\n')+'\n');fs.appendFileSync(file,appended);
+    const call=()=>activity.codeRootAppendDecision(h.request,{ownerDecision:owner.identity_sha256,rootId:'alpha',originalBytes:prefix,appendedBytes:appended});
+    if(ok){const proposal=call();assert.equal(proposal.changes[0].event_count,rows.length,label);assert.equal(proposal.changes[0].appended_sha256,crypto.createHash('sha256').update(appended).digest('hex'),label);}
+    else assert.throws(call,/root-append-events-invalid/,label);
+    fs.writeFileSync(file,prefix);
+  });
+  console.log('PASS pool stale-slot reaps join the root append grammar only in their exact shape');
+}
 async function main(){
-  await approvalLabelCases();await hookAppendBudgetCases();await classifiedHookBudgetCase();
+  await poolReapSuffixCases();await approvalLabelCases();await hookAppendBudgetCases();await classifiedHookBudgetCase();
   await fixture(async x=>{
     await nativeProfileForgeryNegatives(x);
     assert.throws(()=>activity.createOwnerReconciliation(x.options()),/root-append-answer-required/,'unanswered cannot authorize');

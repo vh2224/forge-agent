@@ -907,20 +907,33 @@ function rootAppendView(request, options = {}) {
   let rows;
   try { rows = new TextDecoder('utf-8', { fatal: true }).decode(appendedBytes).trimEnd().split('\n').map(JSON.parse); }
   catch { fail('root-append-events-invalid'); }
-  if (!rows.length || rows.length > 128 || rows.length % 3) fail('root-append-events-invalid');
+  if (!rows.length || rows.length > 128) fail('root-append-events-invalid');
+  // The pool's stale-slot reap is the same resource telemetry: before the sink was
+  // forwarded to the pool it reached the root's events.jsonl on its own. Only its
+  // exact shape is accepted; every other row keeps the strict triplet grammar.
+  for (const [i, row] of rows.entries()) {
+    if (!row || typeof row.ts !== 'string' || !Number.isFinite(Date.parse(row.ts)) || Date.parse(row.ts) > Date.now()
+        || i && Date.parse(row.ts) < Date.parse(rows[i - 1].ts)) fail('root-append-events-invalid');
+  }
+  const reaped = rows.filter(row => row.kind === 'stale-lease-reaped');
+  for (const row of reaped) {
+    if (Object.keys(row).sort().join(',') !== 'kind,reason,slot,ts' || row.reason !== 'stale-lease-reaped'
+        || typeof row.slot !== 'string' || !/^resource-pool\/slot-(?:0|[1-9]\d{0,3})$/.test(row.slot)) fail('root-append-events-invalid');
+  }
+  if (new Set(reaped.map(row => row.slot)).size !== reaped.length) fail('root-append-events-invalid');
+  const triplets = rows.filter(row => row.kind !== 'stale-lease-reaped');
+  if (triplets.length % 3) fail('root-append-events-invalid');
   const kinds = ['resource-admission', 'resource-pool-granted', 'resource-pool-released'];
   const keys = ['kind,pressureLevel,reason,source,ts,workers', 'ceiling,granted,kind,reason,ts', 'granted,kind,reason,ts'];
-  for (const [i, row] of rows.entries()) {
+  for (const [i, row] of triplets.entries()) {
     if (!row || Object.keys(row).sort().join(',') !== keys[i % 3] || row.kind !== kinds[i % 3]
-        || !Number.isFinite(Date.parse(row.ts)) || Date.parse(row.ts) > Date.now()
-        || i && Date.parse(row.ts) < Date.parse(rows[i - 1].ts)
         || typeof row.reason !== 'string' || !row.reason || row.reason.length > 128
         || i % 3 === 0 && (typeof row.source !== 'string' || !row.source || row.source.length > 128
           || row.pressureLevel !== null && ![1, 2, 4].includes(row.pressureLevel)
           || !Number.isInteger(row.workers) || row.workers < 1 || row.workers > 1024)
         || i % 3 !== 0 && (!Number.isInteger(row.granted) || row.granted < 1 || row.granted > 1024)
         || i % 3 === 1 && (!Number.isInteger(row.ceiling) || row.ceiling < row.granted || row.ceiling > 1024)
-        || i % 3 === 2 && row.granted !== rows[i - 1].granted) fail('root-append-events-invalid');
+        || i % 3 === 2 && row.granted !== triplets[i - 1].granted) fail('root-append-events-invalid');
   }
   const expected = { ...before, [relative]: sha(currentBytes) };
   const execution = require('./forge-task-execution'), current = execution.protectedSnapshot(root.path);
