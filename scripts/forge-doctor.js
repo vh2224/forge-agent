@@ -701,6 +701,15 @@ module.exports = {
   checkClaimStuck,
   checkArtifactRouting: (cwd, options) => require('./forge-artifact-routing-diagnostic').checkArtifactRouting(cwd, options),
   createOwnerRecoveryAdapter: options => require('./forge-owner-window-recovery').createObservedHostAdapter(options),
+  createInterruptedSidecarRecoveryAdapter: async ({ coordination, authorizeReentry, readPendingQuestions } = {}) => {
+    require('./forge-owner-window-recovery').assertAdapter(coordination);
+    const processTreePreparation = await require('./forge-process-tree').prepareRetainedCustody();
+    return require('./forge-interrupted-sidecar-recovery').createHostAdapter({
+      coordination, authorizeReentry, readPendingQuestions, processTreePreparation,
+    });
+  },
+  recoverInterruptedSidecar: ({ request, ...interruptedSidecar }) =>
+    require('./forge-unit-sidecar').recoverUnitSidecar(request, {}, { interruptedSidecar }),
   createPreparationSettlementAdapter: options => require('./forge-owner-transport-window').createObservedPreparationAdapter(options),
   retireLegacyPreparation: (options,host) => require('./forge-legacy-preparation-retirement').retire(options,host),
   settleFailedPreparation: (request, adapter) => require('./forge-owner-transport-window').settleFailedPreparation(request, adapter),

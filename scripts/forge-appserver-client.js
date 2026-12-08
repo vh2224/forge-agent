@@ -9,6 +9,8 @@
  */
 
 const { spawn, spawnSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
 const { StringDecoder } = require('string_decoder');
 const liveness = require('./forge-sidecar-liveness');
 const { createNotificationReducer } = require('./forge-appserver-liveness');
@@ -157,6 +159,71 @@ const APPSERVER_INPUT_CODES = Object.freeze({
 const APPSERVER_INPUT_MESSAGES = Object.freeze({
   INPUT_REQUIRED: 'forge-appserver-client: inbound input request refused; owner decision required',
 });
+const WINDOWS_CUSTODY_PROFILE = /^forge-custody-[a-f0-9]{32}$/;
+const WINDOWS_CUSTODY_REFUSAL = 'appserver-windows-custody-profile-unproved';
+const WINDOWS_CUSTODY_DISABLED_FEATURES = Object.freeze(['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2']);
+
+function custodyConfigMatches(config) {
+  const servers = config?.mcp_servers;
+  return config?.windows?.sandbox === 'mxc' && config.web_search === 'disabled' && config.agents?.enabled === false
+    && WINDOWS_CUSTODY_DISABLED_FEATURES.every(name => config.features?.[name] === false)
+    && (servers == null || typeof servers === 'object' && !Array.isArray(servers)
+      && Object.values(servers).every(server => server?.enabled === false));
+}
+
+function custodyRuleLayersAreEmpty(layers) {
+  if (!Array.isArray(layers) || !layers.length || layers.length > 64) return false;
+  const folders = new Set();
+  let hasUser = false, hasSession = false;
+  for (const layer of layers) {
+    const name = layer?.name;
+    if (['user', 'system'].includes(name?.type)) {
+      if (typeof name.file !== 'string' || !path.isAbsolute(name.file)) return false;
+      if (name.type === 'user') hasUser = true;
+      if (!layer.disabledReason) folders.add(path.dirname(name.file));
+    } else if (name?.type === 'project') {
+      if (typeof name.dotCodexFolder !== 'string' || !path.isAbsolute(name.dotCodexFolder)) return false;
+      if (!layer.disabledReason) folders.add(name.dotCodexFolder);
+    } else if (name?.type === 'sessionFlags') hasSession = true;
+    else if (!['packagedDefaults', 'mdm', 'enterpriseManaged', 'legacyManagedConfigTomlFromFile',
+      'legacyManagedConfigTomlFromMdm'].includes(name?.type)) return false;
+  }
+  if (!hasUser || !hasSession) return false;
+  for (const folder of folders) {
+    const ruleDir = path.join(folder, 'rules');
+    let directory;
+    try {
+      const stat = fs.lstatSync(ruleDir);
+      if (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(ruleDir, fs.realpathSync.native(ruleDir)) !== '') return false;
+      directory = fs.opendirSync(ruleDir);
+      let count = 0, entry;
+      while ((entry = directory.readSync()) !== null) {
+        if (++count > 512 || entry.name.toLowerCase().endsWith('.rules')) return false;
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT' || directory !== undefined) return false;
+    } finally { directory?.closeSync(); }
+  }
+  return true;
+}
+
+async function custodyThreadFeaturesMatch(request, threadId) {
+  const enabled = new Map();
+  let cursor = null;
+  for (let page = 0; page < 5; page++) {
+    const result = await request('experimentalFeature/list', { threadId, limit: 100, ...(cursor ? { cursor } : {}) });
+    if (!Array.isArray(result?.data) || result.data.length > 100) return false;
+    for (const row of result.data) {
+      if (!WINDOWS_CUSTODY_DISABLED_FEATURES.includes(row?.name)) continue;
+      if (enabled.has(row.name) || typeof row.enabled !== 'boolean') return false;
+      enabled.set(row.name, row.enabled);
+    }
+    cursor = result.nextCursor;
+    if (cursor == null) return WINDOWS_CUSTODY_DISABLED_FEATURES.every(name => enabled.get(name) === false);
+    if (typeof cursor !== 'string' || !cursor || cursor.length > 8192) return false;
+  }
+  return false;
+}
 // Watchdog cadence. Overridable via `livenessIntervalMs` (test seam, like
 // interruptGraceMs); production never passes it.
 const LIVENESS_INTERVAL_MS = 1000;
@@ -293,6 +360,7 @@ function startAppServerTurn(options) {
     interruptGraceMs,
     threadParams = {},
     turnParams = {},
+    windowsCustodyProfile, windowsCustodyNetworkAccess = false,
     retentionLimits,
     onEvent,
     onSpawn,
@@ -309,6 +377,13 @@ function startAppServerTurn(options) {
     onProgress,
     progressIntervalMs,
   } = opts;
+  const custodyRequested = windowsCustodyProfile !== undefined;
+  const custodyRefusalDetails = { code: WINDOWS_CUSTODY_REFUSAL, provider_called: false };
+  if (custodyRequested && (process.platform !== 'win32' || typeof windowsCustodyProfile !== 'string'
+    || typeof windowsCustodyNetworkAccess !== 'boolean'
+    || !WINDOWS_CUSTODY_PROFILE.test(windowsCustodyProfile) || typeof cwd !== 'string' || !path.isAbsolute(cwd))) {
+    return Promise.reject(sessionError(WINDOWS_CUSTODY_REFUSAL, custodyRefusalDetails));
+  }
   if (!cmd || typeof cmd !== 'string') {
     return Promise.reject(sessionError('cmd is required'));
   }
@@ -393,7 +468,7 @@ function startAppServerTurn(options) {
   const ceilingMs = Math.ceil(timeoutMs);
 
   return new Promise((resolve, reject) => {
-    let child;
+    let child, retainedOwner;
     let settled = false;
     let timer = null;
     let watchdog = null;
@@ -604,7 +679,15 @@ function startAppServerTurn(options) {
       if (fn === reject) failedTerminal = true;
       emit();
       cleanup();
-      if (stopChild) killProcessTree(child);
+      if (stopChild && child) {
+        if (!retainedOwner) killProcessTree(child);
+        else if (fn === reject) {
+          // The ChildProcess is the native keeper's proxy. A normal result
+          // closes App Server stdin, and an abort stops only its owned Job.
+          try { retainedOwner.stopRetainedTransport(child); }
+          catch (error) { value.cleanup_reason_code = error.code || 'protected-owner-writer-unproven'; }
+        }
+      }
       fn(value);
     };
     const fail = (message, details, stopChild) => {
@@ -750,6 +833,7 @@ function startAppServerTurn(options) {
       const memberScope = require('./forge-execution-batch').currentMemberProcessScope();
       const ownerScope = require('./forge-protected-owner-activity').currentScope();
       const spawnProvider = memberScope ? memberScope.spawn : ownerScope ? ownerScope.spawn : spawn;
+      if (!memberScope && ownerScope?.retainsInterruptedProducer) retainedOwner = ownerScope;
       child = spawnProvider(cmd, [...args, 'app-server'], {
         cwd,
         env,
@@ -970,11 +1054,42 @@ function startAppServerTurn(options) {
 
     (async () => {
       try {
-        const initializeResult = await request('initialize', { clientInfo: { name: 'forge-appserver-client', version: '1' } });
+        const initializeResult = await request('initialize', { clientInfo: { name: 'forge-appserver-client', version: '1' },
+          ...(custodyRequested ? { capabilities: { experimentalApi: true } } : {}) });
         if (!send({ method: 'initialized', params: {} })) throw sessionError('could not send initialized');
+        if (custodyRequested) {
+          const effective = await request('config/read', { cwd, includeLayers: true }).catch(() => null);
+          const managed = await request('configRequirements/read', null).catch(() => null);
+          // The App Server does not expose the effective ExecPolicy entries.
+          // Enroll only when the selected trusted layers carry no rule files
+          // and configuration reports no managed requirements.
+          if (!custodyConfigMatches(effective?.config) || managed?.requirements !== null
+            || !custodyRuleLayersAreEmpty(effective?.layers)) {
+            fail(WINDOWS_CUSTODY_REFUSAL, custodyRefusalDetails, true);
+            return;
+          }
+        }
         const threadStartResult = await request('thread/start', threadParams);
         threadId = threadStartResult && threadStartResult.thread ? threadStartResult.thread.id : undefined;
         const resolvedTurnParams = resolveTurnParams(turnParams, threadId);
+        if (custodyRequested) {
+          const profile = threadStartResult?.activePermissionProfile;
+          const ready = await request('windowsSandbox/readiness', null).catch(() => null);
+          const actualCwd = threadStartResult?.cwd;
+          if (profile?.id !== windowsCustodyProfile || profile.extends !== ':workspace'
+            || threadStartResult?.sandbox?.type !== 'workspaceWrite'
+            || threadStartResult.sandbox.networkAccess !== windowsCustodyNetworkAccess || ready?.status !== 'ready'
+            || typeof actualCwd !== 'string' || !path.isAbsolute(actualCwd) || path.relative(cwd, actualCwd) !== ''
+            || !threadId || resolvedTurnParams.threadId !== threadId
+            || Object.hasOwn(resolvedTurnParams, 'sandboxPolicy') || Object.hasOwn(resolvedTurnParams, 'cwd')) {
+            fail(WINDOWS_CUSTODY_REFUSAL, custodyRefusalDetails, true);
+            return;
+          }
+          if (!await custodyThreadFeaturesMatch(request, threadId).catch(() => false)) {
+            fail(WINDOWS_CUSTODY_REFUSAL, custodyRefusalDetails, true);
+            return;
+          }
+        }
         // From here on, non-lifecycle notifications are remote evidence (decision 2).
         reducer.turnSent();
         const turnResult = await request('turn/start', resolvedTurnParams);
@@ -1080,6 +1195,7 @@ function startAppServerTurn(options) {
 
 module.exports = {
   startAppServerTurn,
+  WINDOWS_CUSTODY_DISABLED_FEATURES,
   encodeMessage,
   decodeLine,
   isContextNotification,

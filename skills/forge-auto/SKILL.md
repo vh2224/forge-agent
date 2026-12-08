@@ -624,9 +624,10 @@ Repeat until stop condition:
 
 **Compact recovery check** — before anything else in each iteration:
 ```bash
-cat .gsd/forge/compact-signal.json 2>/dev/null
+COMPACT_SIGNAL=$(node "$FORGE_SCRIPTS_DIR/forge-owner-transport-window.js" --peek-compact "$WORKING_DIR" "$SESSION_ID") || exit 1
+COMPACT_SHA=$(node -e 'process.stdout.write(JSON.parse(process.argv[1])?.sha256 || "")' "$COMPACT_SIGNAL") || exit 1
 ```
-If the file exists:
+If `COMPACT_SHA` is nonempty:
 1. Re-read all context files from disk:
    - Per-run state `.gsd/milestones/{M###}/{M###}-STATE.md` (never the root `.gsd/STATE.md`, which is a generated dashboard) → update `STATE`
    - `PREFS` ← re-resolve via the single `node "$FORGE_SCRIPTS_DIR/forge-prefs.js" --resolved --cwd "$WORKING_DIR"` call (`.prefs`; same loud-stop-on-exit≠0 posture) — NOT a 3-file md re-merge
@@ -635,11 +636,15 @@ If the file exists:
 2. Re-derive `EFFORT_MAP` and `THINKING_OPUS` from the resolved PREFS object
 3. Reset `session_units = 0`
 3a. Reset `PUSH_AVAILABLE = null` and re-execute `ToolSearch("select:PushNotification")` at the next opportunity (same "not yet probed" semantics as activation — the probe runs once per context window, not once per process)
-4. Delete the signal: `rm -f .gsd/forge/compact-signal.json`
+4. Acknowledge the exact signal after reloading context:
+   ```bash
+   COMPACT_ACK=$(node "$FORGE_SCRIPTS_DIR/forge-owner-transport-window.js" --ack-compact "$WORKING_DIR" "$SESSION_ID" "$COMPACT_SHA") || exit 1
+   ```
+   When `acknowledged` is `false`, repeat the compact recovery check before selecting a unit.
 5. Emit: `↺ Recovery pós-compactação — retomando de: {next_action from STATE.md}`
 6. Continue the loop normally (proceed to derive next unit below)
 
-If the file does not exist, skip this block entirely.
+If `COMPACT_SHA` is empty, proceed to unit selection.
 
 Read `shared/forge-lifecycle.md` section **Milestone selection authority**.
 Use the existing controller result in auto mode, or its read-only `--select` CLI

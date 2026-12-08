@@ -407,12 +407,13 @@ function registryKey(cwd) {
 function withRegistryFence(...args) {
   return require('./forge-owner-transport-window').withMutation(args[0], () => withRegistryFenceInsideOwnerWindow(...args));
 }
-function withRegistryFenceInsideOwnerWindow(cwd, callback, guard) {
+function withRegistryFenceInsideOwnerWindow(cwd, callback, guard, publicationMutex) {
   const key = registryKey(cwd);
   const held = guard && registryGuards.get(guard);
   if (held && held.key === key && lock.assertOwned(held.handle)) return callback(guard);
   if (heldRegistries.has(key)) throw Object.assign(new Error('run ownership transfer in progress'), { code: 'EOWNERSHIPBUSY' });
-  const handle = lock.acquireProcessSync(cwd, 'runs-ownership', { retries: 1 });
+  const handle = publicationMutex ? lock.acquirePublicationMutexSync(cwd, 'runs-ownership', publicationMutex)
+    : lock.acquireProcessSync(cwd, 'runs-ownership', { retries: 1 });
   const token = Object.freeze({}); registryGuards.set(token, { key, handle }); heldRegistries.add(key);
   try { return callback(token); }
   finally { registryGuards.delete(token); heldRegistries.delete(key); handle.release(); }
@@ -702,7 +703,7 @@ function resumeRecord(cwd, id) {
   if (read.error) throw resumeError('owner-resume-record-unknown');
   let record; try { record = JSON.parse(read.buffer.toString('utf8')); } catch { throw resumeError('owner-resume-record-unknown'); }
   if (record.id !== id || !['milestone','task'].includes(record.kind)) throw resumeError('owner-resume-record-unknown');
-  return { record, sha256: resumeDigest(read.buffer) };
+  return { record, sha256: resumeDigest(read.buffer), bytes: read.buffer };
 }
 function ensureStepRun(cwd, id, hostRuntime) {
   const kind = require('./forge-ids').entityKind(id);
@@ -838,7 +839,8 @@ function assertOwnerInterruptionAuthority(handle, cwd, unit) {
   const held = ownerInterruptionAuthorities.get(handle);
   if (!held || held.cwd !== fs.realpathSync.native(cwd)) throw resumeError('owner-interruption-authority-required');
   held.assertCurrent();
-  if (unit === undefined) return { record: held.record, actor: held.actor, expectedRecordSha256: held.sha256 };
+  if (unit === undefined) return { record: held.record, actor: held.actor, expectedRecordSha256: held.sha256,
+    ...(held.startedSidecar ? { registryLockEffects: require('./forge-unit-controller').interruptionLockEffects(cwd, held.registryLock, 'runs-ownership') } : {}) };
   const target = held.basis?.targets.find(row => row.unit === unit);
   if (!target) throw resumeError('owner-interruption-scope-mismatch');
   return JSON.parse(JSON.stringify(target));
@@ -854,11 +856,12 @@ function interruptedOwnerSize(record, patch) {
   // including additive read defaults materialized by the eventual write.
   return Buffer.byteLength(JSON.stringify(Object.assign({}, withAddressDefaults(record), normalizeMetadataPatch(patch)), null, 2));
 }
-function interruptedOwnerPatch(record, actor, snapshotSha256, interruption, questions, clock) {
+function interruptedOwnerPatch(record, actor, snapshotSha256, interruption, questions, clock, basis) {
   const evidence = { kind: 'interrupted-owner-transfer', at: clock.at,
     previous_record_sha256: snapshotSha256, previous_session_sha256: resumeDigest(record.session_id),
     previous_host_runtime: record.host_runtime, current_session_sha256: resumeDigest(actor.sessionId),
-    current_host_runtime: actor.hostRuntime, mechanism: 'trusted-caller-attestation-v1',
+    current_host_runtime: actor.hostRuntime, mechanism: basis.safety?.[0]?.started_sidecar_attempt
+      ? 'live-sidecar-custody-v1' : 'trusted-caller-attestation-v1',
     os_process_death_proven: false, artifacts_accepted: false, ...interruption };
   return { evidence, patch: { session_id: actor.sessionId, host_runtime: actor.hostRuntime, owner_session_source: actor.source,
     active: true, last_heartbeat: clock.last_heartbeat, worker: null, worker_started: null, worker_slice: null,
@@ -873,17 +876,83 @@ function assertOwnerInterruptionCapacity(handle, cwd, basis) {
   // bytes in the final JSON. All other bytes and the clock are already fixed.
   const preview = { operation_id: basis.operation_id, milestone: basis.milestone, manifest_sha256: '0'.repeat(64),
     terminals: basis.targets.map(target => ({ key: target.terminal_key, sha256: '0'.repeat(64) })) };
-  const planned = interruptedOwnerPatch(held.record, held.actor, held.sha256, preview, questions, held.transferClock);
+  const planned = interruptedOwnerPatch(held.record, held.actor, held.sha256, preview, questions, held.transferClock, basis);
   const bytes = interruptedOwnerSize(held.record, planned.patch);
   if (bytes > 65536) throw resumeError('owner-resume-history-limit');
   held.capacity = { bytes, questions_sha256: controller.ownerInterruptionIdentity(basis.milestone, held.sha256, questions) };
 }
 
+function typedInterruptionClock(terminalCreatedAt) {
+  const last_heartbeat = Date.parse(terminalCreatedAt);
+  if (!Number.isSafeInteger(last_heartbeat) || new Date(last_heartbeat).toISOString() !== terminalCreatedAt) {
+    throw resumeError('owner-interruption-clock-invalid');
+  }
+  return { at: terminalCreatedAt, last_heartbeat };
+}
+
+function typedRegistryImages(cwd, record, patch) {
+  const next = Object.assign({}, withAddressDefaults(record), normalizeMetadataPatch(patch));
+  assertRetiredTransition(record, next);
+  const listed = listAll(cwd);
+  if (listed.filter(row => row.id === record.id).length !== 1) throw resumeError('owner-resume-registry-unknown');
+  const oldest = oldestActiveRecord(listed.map(row => row.id === record.id ? next : row));
+  return { next, runFile: runFile(cwd, record.id), aliasFile: path.join(cwd, '.gsd', 'forge', ALIAS_FILE),
+    runBytes: JSON.stringify(next, null, 2), aliasBytes: JSON.stringify(legacyAliasProjection(oldest), null, 2) };
+}
+
+function inspectCommittedSidecarTransfer(cwd, id, { prior, originalBytes, plan, actor }) {
+  if (!Buffer.isBuffer(originalBytes) || originalBytes.length > 65536 || resumeDigest(originalBytes) !== plan.run_before_sha256) {
+    throw resumeError('owner-interruption-lineage-invalid');
+  }
+  const before = JSON.parse(originalBytes), current = resumeRecord(cwd, id);
+  if (before.id !== id || !knownResumeBinding(before) || !knownResumeBinding(current.record)
+    || current.record.session_id !== actor.sessionId || current.record.host_runtime !== actor.hostRuntime
+    || current.record.owner_session_source !== actor.source || prior.operation_id !== plan.operation_id) {
+    throw resumeError('owner-interruption-actor-mismatch');
+  }
+  const controller = require('./forge-unit-controller'), basis = controller.verifyOwnerInterruption(cwd, prior);
+  const interruption = { operation_id: prior.operation_id, milestone: prior.milestone,
+    manifest_sha256: prior.manifest_sha256, terminals: prior.terminals };
+  const clock = typedInterruptionClock(plan.terminal_created_at);
+  const { patch } = interruptedOwnerPatch(before, actor, plan.run_before_sha256, interruption,
+    controller.ownerInterruptionQuestions(basis), clock, basis);
+  const images = typedRegistryImages(cwd, before, patch);
+  const afterSha = resumeDigest(images.runBytes);
+  if (current.sha256 !== afterSha) throw resumeError('owner-interruption-lineage-invalid');
+  const effect = (file, sha256, required) => ({ path: path.relative(cwd, file).split(path.sep).join('/'), sha256, required });
+  return { before, beforeSha: plan.run_before_sha256, afterSha,
+    aliasFile: images.aliasFile, aliasBytes: images.aliasBytes,
+    effects: [effect(images.runFile, afterSha, true), effect(images.aliasFile, resumeDigest(images.aliasBytes), false)] };
+}
+
+function readSettledSidecarTransfer(cwd, id, options, guard) {
+  require('./forge-artifact-reconciliation').lock.assertGuard(cwd, guard);
+  const actor = observedResumeOwner(options), { record } = resumeRecord(cwd, id);
+  const prior = record.owner_resume_history?.find(row => row.kind === 'interrupted-owner-transfer'
+    && row.previous_record_sha256 === options.expectedRecordSha256);
+  const controller = require('./forge-unit-controller');
+  if (!prior || !knownResumeBinding(record) || record.kind !== 'milestone' || record.session_id !== actor.sessionId
+    || record.host_runtime !== actor.hostRuntime || record.owner_session_source !== actor.source
+    || prior.operation_id !== controller.ownerInterruptionIdentity(id, options.expectedRecordSha256, options.lineage)) {
+    throw resumeError('owner-interruption-lineage-invalid');
+  }
+  controller.verifyOwnerInterruption(cwd, prior);
+  const { aliasFile, aliasBytes } = typedRegistryImages(cwd, record, {});
+  const alias = require('./forge-autonomy-sources').readBoundedStableFile(aliasFile, 4096);
+  if (alias.error || alias.stat.nlink !== 1 || !alias.buffer.equals(Buffer.from(aliasBytes))) {
+    throw resumeError('owner-interruption-registry-alias-unproved');
+  }
+  return { status: 'already-settled', record: withAddressDefaults(record), interruption: prior };
+}
+
 function settleInterruptedOwner(cwd, id, options = {}) {
   const actor = observedResumeOwner(options);
   if (!/^[a-f0-9]{64}$/.test(options.expectedRecordSha256 || '')) throw resumeError('owner-resume-snapshot-required');
-  if (typeof options.inspectInterruption !== 'function' || typeof options.processProbe !== 'function'
-    || typeof options.reconcileRoots !== 'function' || typeof options.attestOwnerInterruption !== 'function') throw resumeError('owner-interruption-inspector-required');
+  if (options.startedSidecarObservation === undefined && (typeof options.inspectInterruption !== 'function'
+    || typeof options.processProbe !== 'function' || typeof options.reconcileRoots !== 'function'
+    || typeof options.attestOwnerInterruption !== 'function')) throw resumeError('owner-interruption-inspector-required');
+  const publicationMutex = options.startedSidecarObservation && require('./forge-interrupted-sidecar-recovery')
+    .publicationMutexAuthority(options.startedSidecarObservation, cwd);
   return require('./forge-unit-controller').withOwnerBoundary(cwd, boundaryGuard => withRegistryFence(cwd, registryGuard => {
     const controller = require('./forge-unit-controller'), snapshot = resumeRecord(cwd, id), record = snapshot.record;
     if (!knownResumeBinding(record) || record.kind !== 'milestone') throw resumeError('owner-resume-binding-unknown');
@@ -909,21 +978,41 @@ function settleInterruptedOwner(cwd, id, options = {}) {
       if (resumeRecord(cwd, id).sha256 !== snapshot.sha256) throw resumeError('owner-resume-snapshot-changed');
     };
     ownerInterruptionAuthorities.set(handle, { cwd: fs.realpathSync.native(cwd), record, actor, sha256: snapshot.sha256, assertCurrent,
+      startedSidecar: options.startedSidecarObservation !== undefined, registryLock: registryGuards.get(registryGuard).handle,
       transferClock: { at: new Date().toISOString(), last_heartbeat: Date.now() } });
     try {
       const interruption = controller.settleInterruptedLineage(cwd, handle, options);
-      controller.verifyOwnerInterruption(cwd, { ...interruption, previous_record_sha256: snapshot.sha256 });
       assertCurrent();
       if (!boundaryGuard.noLeases()) throw resumeError('owner-resume-lease-present');
       const held = ownerInterruptionAuthorities.get(handle), basis = controller.verifyOwnerInterruption(cwd, { ...interruption, previous_record_sha256: snapshot.sha256 });
       const questions = controller.ownerInterruptionQuestions(basis);
-      const { evidence, patch } = interruptedOwnerPatch(record, actor, snapshot.sha256, interruption, questions, held.transferClock);
+      const observation = options.startedSidecarObservation;
+      const plan = publicationMutex && require('./forge-interrupted-sidecar-recovery').assertPublicationPin(observation, cwd);
+      const clock = plan ? typedInterruptionClock(plan.terminal_created_at) : held.transferClock;
+      const { evidence, patch } = interruptedOwnerPatch(record, actor, snapshot.sha256, interruption, questions, clock, basis);
       if (!held.capacity || held.capacity.questions_sha256 !== controller.ownerInterruptionIdentity(id, snapshot.sha256, questions)
         || interruptedOwnerSize(record, patch) !== held.capacity.bytes) throw resumeError('owner-interruption-capacity-changed');
+      if (basis.safety?.[0]?.started_sidecar_attempt) controller.revalidateStartedSidecarInterruption(cwd, handle, basis, options);
+      if (plan) {
+        // Every run writer shares the owner publication guard and registry fence.
+        // Stage outside protected roots while those same guards cover both writes.
+        const images = typedRegistryImages(cwd, record, patch);
+        const write = (file, bytes, check) => controller.writeStartedSidecarRegistry(cwd, observation, file, bytes, check);
+        write(images.runFile, images.runBytes, assertCurrent);
+        const transferredSha = resumeDigest(images.runBytes);
+        write(images.aliasFile, images.aliasBytes, () => {
+          const current = observedResumeOwner(options);
+          if (!lock.assertOwned(registryGuards.get(registryGuard)?.handle) || current.sessionId !== actor.sessionId
+            || current.hostRuntime !== actor.hostRuntime || current.source !== actor.source || resumeRecord(cwd, id).sha256 !== transferredSha) {
+            throw resumeError('owner-interruption-fence-lost');
+          }
+        });
+        return { status: 'interrupted-and-transferred', record: images.next, interruption: evidence };
+      }
       const result = updateWith(cwd, id, () => { assertCurrent(); return patch; }, registryGuard);
       return { status: 'interrupted-and-transferred', record: result.record, interruption: evidence };
     } finally { ownerInterruptionAuthorities.delete(handle); }
-  }), options);
+  }, undefined, publicationMutex), options);
 }
 
 function resumeOwner(cwd, id, options = {}) {
@@ -1178,7 +1267,7 @@ module.exports = {
   observeHostSession, ensureStepRun, resolveBySessionId, resolveBySessionOwner, bumpOwnedHeartbeat, bumpLegacyOwnedHeartbeat, oldestActive,
   refreshLegacyAlias, migrateLegacyState, oldestActiveRecord, legacyAliasProjection,
   withAddressDefaults,
-  runsDir, runFile, writeAtomic, withRunLock, normalizeMetadataPatch,
+  runsDir, runFile, writeAtomic, withRunLock, normalizeMetadataPatch, inspectCommittedSidecarTransfer, readSettledSidecarTransfer,
   STALE_THRESHOLD_MS,
   ACTIVE_THRESHOLD_MS,
 };

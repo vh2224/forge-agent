@@ -490,8 +490,11 @@ async function intermediateClassification(classifier = managed) { return fixture
     assert.deepEqual(S0, frozen, 'intermediate S0 is immutable');
     head = managed.currentAttribution(f.owner).journal_sha256;
   });
-  const host = classifier.createAttributionRevalidationAdapter(challenge => ({ observed: true,
-    journal_sha256: head, attempt_sha256: challenge.attempt_sha256, reference: 'mock exact live attempt and journal revalidation' }));
+  const host = classifier.createAttributionRevalidationAdapter(challenge => {
+    assert.deepEqual(Object.keys(challenge).sort(), ['attempt_sha256', 'dispatch_id', 'journal_sha256', 'owner', 'receipt_sha256', 'rows']);
+    return { observed: true, journal_sha256: head, attempt_sha256: challenge.attempt_sha256,
+      reference: 'mock exact live attempt and journal revalidation' };
+  });
   const classify = (before = S0, now = current, revalidation = host) => classifier.classifyOwnerDelta({ request, receiptFile, before, current: now, revalidation });
   const result = classify();
   assert.equal(result.status, 'attributed', JSON.stringify(result));
@@ -513,7 +516,235 @@ async function boundedReceiptRefusals() { return fixture(async f => {
   } finally { sources.readBoundedStableFile = original; }
 }); }
 
+const producerAck = challenge => ({ phase: challenge.phase, challenge_sha256: roots.digest(challenge) });
+
+function producerFixture(f, callbacks) {
+  const { request, leaseRelative } = attempt(f);
+  const owner = fs.realpathSync.native(f.owner), withMutation = action => require('./forge-owner-transport-window').withMutation(owner, action);
+  const leaseGeneration = leaseApi.readLease(path.join(owner, leaseRelative)).record.generation;
+  const inputs = { request, owner, claimGeneration: request.claim.generation, leaseGeneration };
+  const create = producerSink => managed.createActivityAttribution({ ...inputs, revalidate: () => {}, producerSink });
+  const sink = managed.createHeldProducerSink({ ...inputs, ...callbacks });
+  return { request, owner, leaseRelative, inputs, sink, create, withMutation };
+}
+
+async function heldProducerHeads() { return fixture(async f => {
+  const seen = [];
+  let handle, origin;
+  function observe(challenge) {
+    assert(Object.isFrozen(challenge));
+    code(() => managed.retainedProducerOrigin(handle), 'managed-surface-attestation-required');
+    const { phase, ...transition } = challenge, before = phase === 'prepare';
+    assert.equal(challenge.result_file_sha256, roots.digest(roots.key(path.resolve(p.request.resultFile))));
+    assert.deepEqual({
+      attempt_sha256: challenge.attempt_sha256, result_file_sha256: challenge.result_file_sha256, anchor_sha256: challenge.anchor_sha256,
+    }, origin);
+    const journal = surfaces.readJournal(store(p.request));
+    assert.equal(journal.anchor?.sha256 ?? null, before ? challenge.before_journal_sha256 : challenge.after_journal_sha256);
+    assert.equal(sha(fs.readFileSync(path.join(p.owner, challenge.path))), before ? challenge.before_sha256 : challenge.after_sha256);
+    if (before) seen.push(transition);
+    else assert.deepEqual(transition, seen.at(-1));
+    return producerAck(challenge);
+  }
+  const p = producerFixture(f, { prepare: observe, confirm: observe });
+  const receiptFile = receipt(f, p.request, true, path.basename(p.request.resultFile) + '.receipt.json');
+  const before = execution.protectedSnapshot(p.owner);
+  const classify = (current, revalidation, selectedReceipt = receiptFile) => managed.classifyOwnerDelta({
+    request: p.request, receiptFile: selectedReceipt, before, current, revalidation, requireOriginalProducer: true,
+  });
+  code(() => managed.createHeldProducerSink({ ...p.inputs, prepare: async () => null, confirm: observe }), 'managed-surface-attestation-required');
+  code(() => p.create(p.sink), 'reconciliation-lock-handle-required');
+  p.withMutation(() => {
+    code(() => p.create(structuredClone(p.sink)), 'managed-surface-attestation-required');
+    code(() => managed.createActivityAttribution({ ...p.inputs, request: { ...p.request, dispatchId: 'foreign-dispatch' },
+      revalidate: () => {}, producerSink: p.sink }), 'managed-surface-attestation-required');
+    code(() => managed.createActivityAttribution({ ...p.inputs, request: { ...p.request, resultFile: p.request.resultFile + '.foreign' },
+      revalidate: () => {}, producerSink: p.sink }), 'managed-surface-attestation-required');
+    handle = p.create(p.sink);
+    code(() => p.create(p.sink), 'managed-surface-attestation-required');
+    code(() => managed.retainedProducerOrigin(structuredClone(handle)), 'managed-surface-capability-required');
+    const legacy = p.create();
+    code(() => managed.retainedProducerOrigin(legacy), 'managed-surface-attestation-required');
+    managed.releaseAttribution(legacy);
+    const evidence = path.join(p.owner, EVIDENCE);
+    put(evidence, '{"foreign":"appeared after origin capture"}\n');
+    code(() => managed.retainedProducerOrigin(handle), 'managed-surface-unstable');
+    fs.unlinkSync(evidence);
+    const existingJournal = path.join(store(p.request), 'journal.jsonl');
+    put(existingJournal, 'untrusted bytes');
+    code(() => managed.retainedProducerOrigin(handle), 'managed-surface-audit-prefix-changed');
+    assert.equal(fs.readFileSync(existingJournal, 'utf8'), 'untrusted bytes');
+    fs.unlinkSync(existingJournal);
+    fs.rmdirSync(store(p.request));
+    origin = managed.retainedProducerOrigin(handle);
+    assert(Object.isFrozen(origin));
+    assert(!fs.existsSync(store(p.request)));
+  });
+  code(() => managed.retainedProducerOrigin(handle), 'reconciliation-lock-handle-required');
+  p.withMutation(() => {
+    managed.runWithAttribution(handle, () => {
+      assert.equal(managed.writeManagedSurface({ surface: 'owner-events', path: EVENTS,
+        writer: EVENTS_WRITER, produce: bytes => bytes }).unchanged, true);
+      assert.equal(seen.length, 0);
+      eventsWrite({ step: 'first' });
+      code(() => managed.retainedProducerOrigin(handle), 'managed-surface-attestation-required');
+      assert.equal(origin.anchor_sha256, roots.digest(JSON.parse(fs.readFileSync(path.join(store(p.request), 'attempt.json'), 'utf8'))));
+      const prior = leaseApi.readLease(path.join(p.owner, p.leaseRelative)).record;
+      const reopened = leaseApi.openProtectedWindow(p.owner, prior.unit, prior.owner_token, prior.generation, {
+        now: () => prior.heartbeat_at + 1, durationMs: prior.expires_at - prior.heartbeat_at,
+        authorWrite: managed.authorProtectedLeaseWrite,
+      });
+      assert(reopened.ok);
+      reopened.close();
+      const rows = journalRows(p.request);
+      assert.equal(rows.length, 2);
+      assert.equal(seen[0].before_journal_sha256, null);
+      assert.equal(seen[0].after_journal_sha256, seen[1].before_journal_sha256);
+      assert.equal(seen[0].row_sha256, seen[1].previous_row_sha256);
+      for (const [index, row] of rows.entries()) {
+        assert.equal(seen[index].attempt_sha256, roots.digest(row.attempt));
+        assert.equal(seen[index].row_sha256, surfaces.attributionRowDigest(row));
+      }
+      assert.equal(managed.currentAttribution().journal_sha256, seen[1].after_journal_sha256);
+      assert.equal(classify(execution.protectedSnapshot(p.owner)).status, 'unexplained', 'local attribution cannot substitute for keeper');
+    });
+    managed.releaseAttribution(handle);
+    code(() => managed.retainedProducerOrigin(handle), 'managed-surface-capability-required');
+  });
+  const current = execution.protectedSnapshot(p.owner), last = seen.at(-1);
+  const keeperHead = { ...origin, rows: last.sequence, row_sha256: last.row_sha256,
+    journal_sha256: last.after_journal_sha256, reference: 'synthetic keeper retained original managed chain' };
+  const adapter = proof => managed.createAttributionRevalidationAdapter(() => ({ observed: true, ...proof }));
+  const verifyChallenge = managed.createAttributionRevalidationAdapter(challenge => {
+    assert(Object.isFrozen(challenge));
+    for (const [key, value] of Object.entries(keeperHead)) if (key !== 'reference') assert.equal(challenge[key], value);
+    assert.equal(challenge.receipt_sha256, sha(fs.readFileSync(receiptFile)));
+    return { observed: true, ...keeperHead };
+  });
+  assert.equal(classify(current, verifyChallenge).status, 'attributed');
+  for (const field of ['anchor_sha256', 'result_file_sha256', 'row_sha256', 'rows']) {
+    const rejected = classify(current, adapter({ ...keeperHead, [field]: field === 'rows' ? 1 : '0'.repeat(64) }));
+    assert.equal(rejected.status, 'unexplained');
+    assert(rejected.paths.every(row => row.reason_code === 'managed-surface-capability-required'), field);
+  }
+  const { attempt_sha256, journal_sha256, reference } = keeperHead;
+  assert.equal(classify(current, adapter({ attempt_sha256, journal_sha256, reference })).status, 'unexplained');
+  let called = false;
+  const mustNotCall = managed.createAttributionRevalidationAdapter(() => { called = true; return { observed: true, ...keeperHead }; });
+  const foreignReceipt = path.join(f.dir, 'copied-origin.receipt.json');
+  put(foreignReceipt, fs.readFileSync(receiptFile));
+  const foreign = classify(current, mustNotCall, foreignReceipt);
+  assert.equal(foreign.status, 'unexplained');
+  assert(foreign.paths.every(row => row.reason_code === 'managed-surface-attribution-foreign'));
+  const brokenPreimage = path.join(store(p.request), 'preimages', seen[0].before_sha256);
+  fs.unlinkSync(brokenPreimage);
+  assert.equal(classify(current, mustNotCall).status, 'unexplained', 'unverified row chain has no proved head');
+  assert.equal(called, false, 'unchecked source or chain must never challenge the keeper');
+}); }
+
+async function heldProducerRefusals() {
+  const failures = [
+    { prepare() { throw new Error('keeper unavailable'); } },
+    { prepare: challenge => Promise.resolve(producerAck(challenge)) },
+    { prepare: () => ({ phase: 'prepare', challenge_sha256: '0'.repeat(64) }) },
+  ];
+  for (const callbacks of failures) await fixture(async f => {
+    const p = producerFixture(f, { ...callbacks, confirm: () => assert.fail('failed preparation cannot be confirmed') });
+    const eventPath = path.join(p.owner, EVENTS), before = fs.readFileSync(eventPath);
+    p.withMutation(() => {
+      const h = p.create(p.sink);
+      managed.runWithAttribution(h, () => {
+        code(() => eventsWrite(), 'managed-surface-attestation-required');
+        assert.deepEqual(fs.readFileSync(eventPath), before);
+        assert.equal(surfaces.readJournal(store(p.request)).anchor, null);
+        code(() => eventsWrite(), 'managed-surface-attestation-required');
+      });
+      managed.releaseAttribution(h);
+    });
+  });
+  await fixture(async f => {
+    const p = producerFixture(f, {
+      prepare: () => { throw new Error('keeper unavailable'); },
+      confirm: () => assert.fail('could not prepare lease write'),
+    });
+    const file = path.join(p.owner, p.leaseRelative), before = fs.readFileSync(file), held = JSON.parse(before);
+    p.withMutation(() => {
+      const entry = p.create(p.sink);
+      managed.runWithAttribution(entry, () => {
+        code(() => managed.authorProtectedLeaseWrite({}, () => {}), 'protected-lease-write-proof-required');
+        code(() => leaseApi.openProtectedWindow(p.owner, held.unit, held.owner_token, held.generation, {
+          now: () => held.heartbeat_at + 1, durationMs: held.expires_at - held.heartbeat_at,
+          authorWrite: managed.authorProtectedLeaseWrite,
+        }), 'managed-surface-attestation-required');
+        assert.deepEqual(fs.readFileSync(file), before);
+        assert.equal(surfaces.readJournal(store(p.request)).anchor, null);
+      });
+      managed.releaseAttribution(entry);
+    });
+  });
+  await fixture(async f => {
+    const eventPath = path.join(f.owner, EVENTS), raceLine = '{"foreign":"during prepare"}\n';
+    const p = producerFixture(f, { prepare(challenge) {
+      fs.appendFileSync(eventPath, raceLine);
+      return producerAck(challenge);
+    }, confirm: () => assert.fail('a raced preimage cannot be confirmed') });
+    const before = fs.readFileSync(eventPath);
+    p.withMutation(() => {
+      const h = p.create(p.sink);
+      managed.runWithAttribution(h, () => {
+        code(() => eventsWrite(), 'managed-surface-unstable');
+        assert.deepEqual(fs.readFileSync(eventPath), Buffer.concat([before, Buffer.from(raceLine)]));
+        assert.equal(surfaces.readJournal(store(p.request)).anchor, null);
+      });
+      managed.releaseAttribution(h);
+    });
+  });
+  await fixture(async f => {
+    const p = producerFixture(f, { prepare: producerAck, confirm: () => false });
+    const eventPath = path.join(p.owner, EVENTS), preimage = execution.protectedSnapshot(p.owner), receiptFile = receipt(f, p.request);
+    p.withMutation(() => {
+      const h = p.create(p.sink);
+      managed.runWithAttribution(h, () => {
+        code(() => eventsWrite({ step: 'durably-written-but-unconfirmed' }), 'managed-surface-attestation-required');
+        const bytes = fs.readFileSync(eventPath), journal = surfaces.readJournal(store(p.request));
+        assert.equal(journal.rows.length, 1);
+        assert.equal(journal.rows[0].after_sha256, sha(bytes));
+        assert.equal(managed.currentAttribution().sequence, 0);
+        const current = execution.protectedSnapshot(p.owner);
+        const verdict = managed.classifyOwnerDelta({ request: p.request, receiptFile, before: preimage, current });
+        assert.equal(verdict.status, 'unexplained');
+        assert.equal(verdict.paths[0].reason_code, 'managed-surface-attestation-required');
+        code(() => managed.projectExpected(p.owner, preimage), 'managed-surface-attestation-required');
+        code(() => eventsWrite(), 'managed-surface-attestation-required');
+        assert.deepEqual(fs.readFileSync(eventPath), bytes);
+        assert.equal(surfaces.readJournal(store(p.request)).anchor.sha256, journal.anchor.sha256);
+      });
+      managed.releaseAttribution(h);
+    });
+  });
+  await fixture(async f => {
+    const p = producerFixture(f, {
+      prepare: () => assert.fail('a late mutation cannot reserve the writer'), confirm: () => assert.fail('unprepared mutation'),
+    });
+    p.withMutation(() => {
+      const h = p.create(p.sink), leaseFile = path.join(p.owner, p.leaseRelative), beforeBytes = fs.readFileSync(leaseFile);
+      const afterBytes = bumpLease()(beforeBytes);
+      fs.writeFileSync(leaseFile, afterBytes);
+      managed.runWithAttribution(h, () => {
+        code(() => managed.recordManagedWrite({ surface: 'unit-lease', path: p.leaseRelative, writer: LEASE_WRITER, beforeBytes, afterBytes }),
+          'managed-surface-attestation-required');
+        code(() => eventsWrite(), 'managed-surface-attestation-required');
+        assert.deepEqual(fs.readFileSync(leaseFile), afterBytes);
+        assert.equal(surfaces.readJournal(store(p.request)).anchor, null);
+      });
+      managed.releaseAttribution(h);
+    });
+  });
+}
+
 const cases = [
+  { name: 'held-producer-exact-journal-heads', fn: heldProducerHeads },
+  { name: 'held-producer-failure-refuses-adoption', fn: heldProducerRefusals },
   { name: 'bounded-receipt-read-refusals', fn: boundedReceiptRefusals },
   { name: 'intermediate-S0-classification', fn: intermediateClassification },
   { name: 'snapshot-pin', fn: snapshotPin },

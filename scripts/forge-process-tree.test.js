@@ -18,11 +18,12 @@ const WIN = process.platform === 'win32';
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const SECRET = 'SECRET-440-PROCESS-TREE', PERSONAL = 'C:\\Users\\someone-private\\notes';
-const NATIVE_PIN = 'a5e9c02e8b926992e52fe2e459afba306e63c8d6721eb4502178491b4b3f49c9';
+const NATIVE_PIN = '54b15806939e69d3fc32c033afb1f17065e959c53c6ff67b934db7cbf94990d1';
+const BOOTSTRAP_PIN = 'a5452bdf6f00237c675ec80614b5ad57fdd31f0734ce5415805c8a87bf7ded3c';
 const SOURCE_PINS = {
   'scripts/forge-verification-job.ps1': '46cc4463ec5398689f04474c7f0742768241d5acfe72c9acb7c2c0d36d36b7ff',
   'scripts/forge-verification-process.js': 'ea13826a77554241cee75c15f4617cdb0d2d27753ec1733cc8109bc04179c09f',
-  'scripts/forge-xllm.js': '064e2adb0f9fd0c24eac8ef0de122b096f0cb86662ac456a59d9932c77e5be49',
+  'scripts/forge-xllm.js': '75c8167eb16d02da7e3539b18abdc7cede36aee9ee150c535304ab2b27b616e4',
   'scripts/forge-appserver-client.js': '1888564771fcc310cbc1e1fcc084a939a0ff3b189e0c94aa04d3ed19c2040c31',
   'scripts/forge-claude-sidecar.js': '2a6e7042e86b050076a2c68a54e8c5f6593c72be0a6ee44c26219711eef22ae4',
 };
@@ -146,7 +147,8 @@ test('T0 contract methods codes and native supervisor pin', () => {
   for (const ctor of ['[Text.StringBuilder]::new()', '[Text.UTF8Encoding]::new($false)']) assert.equal(tree.NATIVE_SOURCE.supervisor.split(ctor).length, 2, 'one explicit supervisor constructor '+ctor);
   assert(!tree.NATIVE_SOURCE.supervisor.includes('New-Object'), 'supervisor does not depend on cmdlet autoload');
   const historicalSupervisor = tree.NATIVE_SOURCE.supervisor.split('\n').filter(line => !diagnosticLines.includes(line)).join('\n').replace('[Text.StringBuilder]::new()', 'New-Object Text.StringBuilder').replace('[Text.UTF8Encoding]::new($false)', 'New-Object Text.UTF8Encoding($false)');
-  assert.equal(sha(JSON.stringify([tree.NATIVE_SOURCE.csharp, historicalSupervisor, tree.NATIVE_SOURCE.compile])), NATIVE_PIN, 'historical native bytes retained with diagnostic-only probe markers');
+  assert.equal(sha(JSON.stringify([historicalSupervisor, tree.NATIVE_SOURCE.compile])), BOOTSTRAP_PIN, 'historical supervisor and compiler bootstrap remain exact');
+  assert.equal(sha(JSON.stringify([tree.NATIVE_SOURCE.csharp, historicalSupervisor, tree.NATIVE_SOURCE.compile])), NATIVE_PIN, 'measured native custody and unchanged bootstrap');
   for (const line of diagnosticLines) assert.equal(tree.NATIVE_SOURCE.supervisor.split('\n').filter(value => value === line).length, 1);
   // Fixed supervisor argv: System32 PowerShell, no profile, non-interactive, constant bootstrap.
   assert.equal(path.basename(tree.POWERSHELL).toLowerCase(), 'powershell.exe');
@@ -164,7 +166,8 @@ test('T0 contract methods codes and native supervisor pin', () => {
   assert(tree.NATIVE_SOURCE.csharp.includes('back.basic.flags!=0x2000'), 'limits re-read');
   // No code outside the closed export is ever emitted by the module.
   const text = fs.readFileSync(path.join(__dirname, 'forge-process-tree.js'), 'utf8');
-  const allowed = new Set([...tree.REASON_CODES, tree.CUSTODY_METHOD, tree.CENSUS_METHOD, tree.RECORD_VERSION, 'process-tree-preparation', 'process-tree-proof']);
+  const allowed = new Set([...tree.REASON_CODES, tree.CUSTODY_METHOD, tree.CENSUS_METHOD, tree.RECORD_VERSION, 'process-tree-preparation', 'process-tree-proof',
+    'process-tree-publication-writer-live', 'process-tree-publication-writer-limit', 'process-tree-publication-mutex-rename-refused']);
   for (const literal of text.match(/'process-tree-[a-z0-9-]+'/g)) assert(allowed.has(literal.slice(1, -1)), literal);
 });
 
@@ -208,7 +211,7 @@ test('T1 libuv quoting executable search and effective environment tables', () =
   }
 });
 
-test('T0 adapters verification helpers and xllm bytes unchanged', () => {
+test('T0 adapters verification helpers and xllm match measured bytes', () => {
   const root = path.resolve(__dirname, '..');
   const delta = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/issue-440/distribution-delta.json'), 'utf8'));
   for (const [file, digestValue] of Object.entries(SOURCE_PINS)) {

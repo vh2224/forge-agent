@@ -76,7 +76,12 @@ function extractSection(body, heading) {
 function read(cwd, milestoneId) {
   const file = statePath(cwd, milestoneId);
   if (!fs.existsSync(file)) return null;
-  const raw = fs.readFileSync(file, 'utf8');
+  return parseState(file, milestoneId, fs.readFileSync(file, 'utf8'));
+}
+function readFromBytes(cwd, milestoneId, bytes) {
+  return Buffer.isBuffer(bytes) ? parseState(statePath(cwd, milestoneId), milestoneId, bytes.toString('utf8')) : null;
+}
+function parseState(file, milestoneId, raw) {
   const { frontmatter, body } = parseFrontmatter(raw);
 
   return {
@@ -214,13 +219,21 @@ function withStateMutex(cwd, milestoneId, callback) {
 }
 function prepareUpdateFields(cwd, milestoneId, patch, options = {}) {
   return withStateMutex(cwd, milestoneId, () => {
-    const current = read(cwd, milestoneId);
-    if (!current) throw new Error('forge-state.prepareUpdateFields: ' + milestoneId + ' not found');
-    const file = statePath(cwd, milestoneId), before = fs.readFileSync(file);
-    const rendered = render(cwd, Object.assign({}, current, patch), options);
-    if (rendered.file !== file) throw new Error('forge-state: prepared path mismatch');
-    return { before_sha256: stateDigest(before), after_sha256: stateDigest(Buffer.from(rendered.content, 'utf8')), content: rendered.content };
+    const file = statePath(cwd, milestoneId);
+    if (!fs.existsSync(file)) throw new Error('forge-state.prepareUpdateFields: ' + milestoneId + ' not found');
+    return prepareUpdateFieldsFromBytes(cwd, milestoneId, patch, fs.readFileSync(file), options);
   });
+}
+// A controller fenced by verified workspace custody can derive a proposed
+// postimage from its observed STATE bytes without acquiring a new state lock.
+// The canonical commit still checks the prepared bytes under the state mutex.
+function prepareUpdateFieldsFromBytes(cwd, milestoneId, patch, before, options) {
+  const file = statePath(cwd, milestoneId);
+  const current = readFromBytes(cwd, milestoneId, before);
+  if (!current) throw new Error('forge-state: prepared STATE missing');
+  const rendered = render(cwd, Object.assign({}, current, patch), options);
+  if (rendered.file !== file) throw new Error('forge-state: prepared path mismatch');
+  return { before_sha256: stateDigest(before), after_sha256: stateDigest(Buffer.from(rendered.content, 'utf8')), content: rendered.content };
 }
 function inspectPreparedUpdate(cwd, milestoneId, patch, prepared, options) {
   preparedShape(prepared);
@@ -235,10 +248,15 @@ function inspectPreparedUpdate(cwd, milestoneId, patch, prepared, options) {
 function assertPreparedUpdate(cwd, milestoneId, patch, prepared, options = {}) {
   return withStateMutex(cwd, milestoneId, () => { inspectPreparedUpdate(cwd, milestoneId, patch, prepared, options); return true; });
 }
-function commitPreparedUpdate(cwd, milestoneId, patch, prepared, options = {}) {
+function commitPreparedUpdate(cwd, milestoneId, patch, prepared, options = {}, publish = writeAtomic) {
   return withStateMutex(cwd, milestoneId, () => {
     const checked = inspectPreparedUpdate(cwd, milestoneId, patch, prepared, options);
-    if (checked.currentSha !== prepared.after_sha256) writeAtomic(checked.file, prepared.content);
+    if (checked.currentSha !== prepared.after_sha256) {
+      publish(checked.file, prepared.content);
+      if (publish !== writeAtomic && stateDigest(fs.readFileSync(checked.file)) !== prepared.after_sha256) {
+        throw new Error('forge-state: prepared postimage differs after publication');
+      }
+    }
     return read(cwd, milestoneId);
   });
 }
@@ -376,3 +394,7 @@ module.exports = {
   read, write, updateFields, prepareUpdateFields, assertPreparedUpdate, commitPreparedUpdate, pushRecentUnit, readLegacyStateFile,
   statePath, VALID_PHASES, writeAtomic,
 };
+Object.defineProperties(module.exports, {
+  readFromBytes: { value: readFromBytes },
+  prepareUpdateFieldsFromBytes: { value: prepareUpdateFieldsFromBytes },
+});

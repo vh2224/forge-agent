@@ -1312,3 +1312,13 @@ A native execution on Windows/SVN preserved an intentional shared no-op. The ver
 For a retained result, the embedding owner can propose a named Vitest case from an exact command in the original verification seal. The case must have run in the same root. Its pinned test source must contain the case and exercise the imported helper or the exact local fixture constructor. The independent reviewer binds the original capture, criterion, sources, advisory flags and chosen evidence. Replay verifies the same case on the original sealed command and preserves the exact new output line even when its duration differs. The original result, flag, manifest and receipt remain available for audit. A passing suite count, an incomplete line at the display limit or an unrelated case cannot establish an advisory disposition.
 
 The retained manifest reader allows up to 16 MiB and verifies stable file identity and its exact digest. This admits the previously observed 9,673,939-byte manifest while retaining a finite bound.
+
+## 2026-12-08 — Retain Windows Sidecar custody across coordinator exit (#614)
+
+The interrupted Sidecar had a started receipt, an open controller BEGIN and partial SVN writes. After the coordinator exited, a new process could confirm the current process census but had lost the original kernel custody proof and the authenticated history of owner metadata writes.
+
+The opt-in Windows profile starts the signed Codex App Server suspended inside a retained Job Object. A producer commitment binds the BEGIN, claim, receipt and protected writes to the independent keeper before releasing the worker. A later Doctor requires the original keeper, explicit reentry authority, stopped writers and a fresh reconciliation of every claimed root. The controller can then publish an `expired-safe` terminal and return the unit to ordinary selection. The original receipt, claim, reservation and local changes remain available. The historical provider call remains unknown.
+
+The keeper authenticates each publication process by its native identity. It serializes publication epochs and identity-checked moves of the scoped mutexes and lease. Immutable plans are addressed by digest, so a stopped publisher cannot reserve a plan without a native pin. The live Doctor can reconcile a committed owner transfer, verify the registry alias and retire only the exact packages left by an earlier publisher.
+
+The keeper has a three-minute initial enrollment window for the recovery publisher and a one-hour total limit after the tree exits once a publisher authenticates. Shutdowns that also end the keeper use the separate boot-bound administrative procedure. Attempts from before enrollment cannot retroactively obtain this proof.

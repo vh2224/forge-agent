@@ -80,6 +80,32 @@ invocation unproven on their own. Keep the window if proof is unavailable.
 After a coordination release, reconcile the original attempt through the
 ordinary attempt recovery flow before dispatching again.
 
+### Custódia do Sidecar após a saída do coordenador no Windows
+
+`forge-unit-sidecar.js --request <request-original.json> --retain-interruption-custody`
+ativa a custódia para uma nova tentativa `execute-task` com host Claude e worker
+Codex App Server. A entrada exige a lease, o `BEGIN`, o claim e a sessão de host
+observada pelo fluxo normal. O perfil MXC `workspace-write` usa raízes físicas
+disjuntas para código, owner e canais externos do resultado. O worker recebe
+negação de acesso ao cofre DPAPI e aos canais protegidos. A configuração efetiva,
+o perfil da thread e a disponibilidade do MXC são conferidos antes da inferência.
+
+Use `createOwnerRecoveryAdapter` e `createInterruptedSidecarRecoveryAdapter` do
+Doctor para fornecer o censo atual de escritores, a reconciliação, a leitura das
+perguntas e a autorização viva de reentrada. A chamada
+`recoverInterruptedSidecar({ request, beginKey, expectedRecordSha256, adapter })`
+mede o request original, vínculos físicos, recibo, reserva e raízes. O terminal
+confirmado pelo controlador devolve a unidade à seleção normal com o código
+local preservado. Um canal de resposta presente segue o replay canônico.
+
+A prova nativa exige o custodiante original vivo. A inscrição em disco vincula
+o custodiante e a tentativa. Depois que a árvore termina, a recuperação tem
+três minutos para vincular ao custodiante o processo autorizado a publicar. Esse
+vínculo permite concluir a reconciliação em até uma hora desde a saída da árvore.
+Janelas anteriores sem inscrição, reinícios que encerrem o custodiante e prazos
+vencidos recusam a prova. O encerramento administrativo por vínculo com um novo
+boot segue o procedimento específico abaixo.
+
 ### Windows administrative retirement of a Sidecar execution window
 
 This mode is for an exact ordinary Codex milestone Sidecar with a retained

@@ -517,6 +517,7 @@ async function main() {
   await test('observation is passive even after expiry and grace', testObservationDoesNotMutateOrRecoverLease);
   await test('request-bound rollback refuses a successor published by another process', testRequestBoundReleaseAndSuccessor);
   await test('protected window is bounded, opaque, read-only and never revives an expired owner', testProtectedWindow);
+  await test('protected window authoring binds the exact guarded lease rename', testProtectedWindowAuthoring);
   await test('terminal handle releases exact expired generation and proves absence without renewal', () => sandbox(cwd => {
     const unit = 'execute-task/terminal', held = lease.acquire(cwd, unit, fixtureOptions(1, 'codex', { ownerToken: 'terminal-owner' }));
     const before = fs.readFileSync(lease.leaseFile(cwd, unit));
@@ -567,6 +568,69 @@ function testProtectedWindow() {
     const active = lease.openProtectedWindow(cwd, unit, replacement.owner_token, replacement.generation, { now: () => now, durationMs: 50 });
     lease.release(cwd, unit, replacement.owner_token, replacement.generation);
     assert.strictEqual(active.heartbeat().ok, false, 'release/replacement invalidates a live handle');
+  });
+}
+
+function testProtectedWindowAuthoring() {
+  sandbox(cwd => {
+    const owner = fs.realpathSync.native(cwd), unit = 'execute-task/authored-window', token = 'held';
+    const withMutation = action => require('./forge-owner-transport-window').withMutation(owner, action);
+    const held = lease.acquire(owner, unit, fixtureOptions(10, 'codex', { ownerToken: token }));
+    const file = lease.leaseFile(owner, unit);
+    const old = lease.openProtectedWindow(owner, unit, token, held.generation, { now: () => 10, durationMs: 200 });
+    const record = disk(owner, unit), before = Buffer.from(JSON.stringify(record) + '\r\n');
+    fs.writeFileSync(file, before);
+    const open = (authorWrite, { time = 20, ...options } = {}) => lease.openProtectedWindow(owner, unit, token, held.generation,
+      { now: () => time, durationMs: 300, authorWrite, ...options });
+    const checkCode = (action, code) => assert.throws(action, error => error.code === code);
+    const blocked = () => assert.fail('unapproved lease operation cannot reach author');
+    checkCode(() => open(blocked), 'reconciliation-lock-handle-required');
+    const expected = Buffer.from(JSON.stringify({ ...record, heartbeat_at: 20, expires_at: 320 }, null, 2) + '\n');
+    let escaped;
+    const renewed = withMutation(() => open((proof, publishLease) => {
+      assert(old.heartbeat().ok);
+      assert.deepEqual(fs.readFileSync(file), before);
+      checkCode(() => lease.inspectProtectedLeaseWrite({ ...proof }, publishLease), 'protected-lease-write-proof-required');
+      checkCode(() => lease.inspectProtectedLeaseWrite(proof, () => {}), 'protected-lease-write-proof-required');
+      const change = lease.inspectProtectedLeaseWrite(proof, publishLease);
+      assert.deepEqual(change, {
+        owner, unit, generation: held.generation, path: path.relative(owner, file).split(path.sep).join('/'),
+        beforeBytes: before, afterBytes: expected,
+      });
+      change.afterBytes.fill(0);
+      publishLease();
+      assert.deepEqual(fs.readFileSync(file), expected);
+      escaped = publishLease;
+    }));
+    assert(renewed.ok);
+    assert(old.close().ok);
+    assert(renewed.heartbeat().ok);
+    checkCode(escaped, 'protected-lease-write-proof-required');
+    withMutation(() => {
+      assert(open(blocked).ok, 'byte-identical renewal needs no author');
+      const borrowed = open(blocked, { reuseExisting: true });
+      assert(borrowed.borrowed);
+      assert(borrowed.close().ok);
+      assert.equal(open(blocked, { time: 320 }).reason, 'expired-awaiting-grace');
+      checkCode(() => open(async () => {}, { time: 30 }), 'protected-lease-write-sync-required');
+      checkCode(() => open(() => Promise.resolve(), { time: 30 }), 'protected-lease-write-sync-required');
+      checkCode(() => open((proof, publishLease) => { escaped = publishLease; }, { time: 30 }), 'protected-lease-write-publication-required');
+      checkCode(escaped, 'protected-lease-write-proof-required');
+      let clock = 30;
+      checkCode(() => open((proof, publishLease) => { clock = 320; publishLease(); }, { now: () => clock }), 'protected-lease-write-expired');
+      assert.deepEqual(fs.readFileSync(file), expected);
+      const changed = Buffer.concat([expected, Buffer.from(' ')]);
+      checkCode(() => open((proof, publishLease) => publishLease(), { time: 30, failpoint(point) {
+        if (point === 'after-write-before-rename') fs.writeFileSync(file, changed);
+      } }), 'protected-lease-write-unstable');
+      assert.deepEqual(fs.readFileSync(file), changed, 'late competing write survives');
+      checkCode(() => open((proof, publishLease) => {
+        publishLease();
+        checkCode(publishLease, 'protected-lease-write-already-published');
+      }, { time: 30 }), 'protected-lease-write-already-published');
+      assert.equal(disk(owner, unit).heartbeat_at, 30, 'first durable write is not rolled back');
+    });
+    renewed.close();
   });
 }
 

@@ -15,6 +15,7 @@ const { MAX_PROTECTED_WINDOW_MS } = require('./forge-worker-timeout.js');
 const PROTOCOL_VERSION = '1.0.0';
 const DEFAULT_TTL_MS = 30_000;
 const DEFAULT_GRACE_MS = 5_000;
+const MAX_AUTHORED_LEASE_BYTES = 16_384;
 const REASON_CODES = Object.freeze([
   'acquired', 'already-acquired', 'lease-active', 'owner-mismatch',
   'renewed', 'released', 'already-released', 'expired-awaiting-grace',
@@ -23,6 +24,7 @@ const REASON_CODES = Object.freeze([
 
 // Only internally created exhaustion errors may become a typed refusal.
 const publicationContention = new WeakSet();
+const leaseWrites = new WeakMap();
 
 function own(value, key) { return Object.prototype.hasOwnProperty.call(value || {}, key); }
 function nowOf(options) { return options && typeof options.now === 'function' ? options.now() : Date.now(); }
@@ -90,16 +92,18 @@ function quarantine(file, label) {
   try { fs.renameSync(file, target); return target; } catch { return null; }
 }
 function removeQuarantine(file) { try { fs.unlinkSync(file); } catch { /* diagnostic debris is harmless */ } }
-function publish(file, record, options, guard) {
+function leaseBytes(record) { return Buffer.from(JSON.stringify(record, null, 2) + '\n', 'utf8'); }
+function publish(file, record, options, guard, authored) {
   const temporary = path.join(path.dirname(file), `${temporaryPrefix(file)}${process.pid}.${crypto.randomUUID()}.tmp`);
   if (guard && !mutex.assertOwned(guard)) throw Object.assign(new Error('forge-unit-lease: guard perdido'), { code: 'GUARD_LOST' });
   try {
     fail(options, 'before-write');
-    fs.writeFileSync(temporary, JSON.stringify(record, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(temporary, authored?.bytes || leaseBytes(record));
     fail(options, 'after-write-before-rename');
     const sleeper = new Int32Array(new SharedArrayBuffer(4));
     for (let attempt = 0; ; attempt++) {
       if (guard && !mutex.assertOwned(guard)) throw Object.assign(new Error('forge-unit-lease: guard perdido'), { code: 'GUARD_LOST' });
+      if (authored) authored.beforeRename();
       try { fs.renameSync(temporary, file); break; }
       catch (error) {
         if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
@@ -151,7 +155,11 @@ function result(ok, reason, extra) { return Object.assign({ ok, reason }, extra 
 function withGuard(cwd, unit, fn, guardOptions) {
   let handle;
   guardOptions = guardOptions || {};
-  try { handle = mutex.acquireProcessSync(cwd, mutexName(unit), { ttlMs: 5_000, retries: 20, backoffMin: 10, backoffMax: 20 }); }
+  try {
+    handle = guardOptions.publicationMutex
+      ? mutex.acquirePublicationMutexSync(cwd, mutexName(unit), guardOptions.publicationMutex, { slot: guardOptions.slot, ttlMs: 5_000 })
+      : mutex.acquireProcessSync(cwd, mutexName(unit), { ttlMs: 5_000, retries: 20, backoffMin: 10, backoffMax: 20 });
+  }
   catch (error) { if (error.code === 'LOCK_BUSY') return result(false, 'guard-busy'); throw error; }
   let output; let thrown;
   try { output = fn(handle); } catch (error) { thrown = error; }
@@ -336,8 +344,9 @@ function inspectInterrupted(handle, authority, cwd, unitInput) {
   if (read.record.generation !== target.generation || digest(fs.readFileSync(file)) !== target.lease_sha256) return result(false, 'owner-mismatch');
   return result(true, 'lease-matching', { present: true, generation: target.generation });
 }
-function releaseInterrupted(handle, authority, cwd, unitInput) {
+function releaseInterrupted(handle, authority, cwd, unitInput, retainedObservation) {
   const held = assertTerminalGuard(handle, cwd, unitInput);
+  if (retainedObservation !== undefined) return stashInterruptedSidecarLease(held, authority, retainedObservation);
   const checked = inspectInterrupted(handle, authority, cwd, held.unit);
   if (!checked.ok || !checked.present) return checked;
   const saved = quarantine(leaseFile(cwd, held.unit), 'interrupted-' + checked.generation);
@@ -346,13 +355,13 @@ function releaseInterrupted(handle, authority, cwd, unitInput) {
   return result(true, 'released', { generation: checked.generation });
 }
 
-function withTerminalGuard(cwd, unitInput, callback) {
+function withTerminalGuard(cwd, unitInput, callback, lockOptions) {
   const unit = normalizeUnitKey(unitInput);
   return withGuard(cwd, unit, guard => {
     const handle = Object.freeze({});
     terminalGuards.set(handle, { cwd: fs.realpathSync.native(cwd), unit, guard });
     try { return callback(handle); } finally { terminalGuards.delete(handle); }
-  });
+  }, lockOptions);
 }
 
 // The parent must route its own scheduled heartbeat through this process-local
@@ -369,6 +378,184 @@ function assertProtectedWindow(handle, cwd, unit) {
   }
   return { generation: held.generation, deadline_at: held.deadline_at };
 }
+function readAuthoredLease(file) {
+  let entry;
+  try { entry = fs.lstatSync(file); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  if (!entry.isFile() || entry.isSymbolicLink() || entry.nlink !== 1) throw leaseWriteError('protected-lease-write-unstable');
+  const { readBoundedStableFile } = require('./forge-autonomy-sources');
+  const seen = readBoundedStableFile(file, MAX_AUTHORED_LEASE_BYTES);
+  if (seen.error || seen.stat.nlink !== 1
+      || entry.dev !== seen.stat.dev || entry.ino !== seen.stat.ino) throw leaseWriteError('protected-lease-write-unstable');
+  return seen;
+}
+function leaseWriteError(code) { return Object.assign(new Error(`forge-unit-lease: ${code}`), { code }); }
+
+const RETAINED_INTERRUPTED_LEASE_PHASES = ['lease-release-pending', 'lease-released', 'boundary-ready', 'committed'];
+function unprovedInterruptedLeaseStash() {
+  throw leaseWriteError('interrupted-sidecar-lease-stash-unproved');
+}
+function interruptedLeaseStashLocation(cwd, unit, pin) {
+  const roots = require('./forge-code-roots'), windows = require('./forge-owner-transport-window');
+  const owner = roots.realDirectory(cwd);
+  if (typeof pin?.owner !== 'string' || roots.key(pin.owner) !== roots.key(owner)
+      || !/^[a-f0-9]{64}$/.test(pin.operation_id || '') || !/^[a-f0-9]{64}$/.test(pin.lease_sha256 || '')) {
+    unprovedInterruptedLeaseStash();
+  }
+  const control = windows.controlRoot(owner);
+  const physical = path.join(roots.realDirectory(require('os').tmpdir()), path.basename(control));
+  if (roots.within(owner, physical)) unprovedInterruptedLeaseStash();
+  return { control: physical, components: ['retained-unit-leases', pin.operation_id],
+    name: path.basename(leaseFile(owner, unit)) };
+}
+function interruptedLeaseStashDirectory(location, create = false) {
+  const roots = require('./forge-code-roots');
+  let directory = location.control;
+  for (const component of [null, ...location.components]) {
+    if (component !== null) directory = path.join(directory, component);
+    let stat;
+    try { stat = fs.lstatSync(directory); }
+    catch (cause) {
+      if (cause.code !== 'ENOENT') throw cause;
+      if (!create || component === null) return null;
+      fs.mkdirSync(directory, { mode: 0o700 });
+      stat = fs.lstatSync(directory);
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink() || roots.key(fs.realpathSync.native(directory)) !== roots.key(directory)) {
+      unprovedInterruptedLeaseStash();
+    }
+  }
+  if (fs.readdirSync(directory).some(name => name !== location.name)) unprovedInterruptedLeaseStash();
+  return directory;
+}
+// Readback only. The controller already authenticated the publication seed and
+// derives the active lease path itself. Both copies may never exist together.
+function inspectRetainedInterruptedLease(cwd, unit, pin, phase, activeBytes) {
+  const location = interruptedLeaseStashLocation(cwd, unit, pin);
+  const directory = interruptedLeaseStashDirectory(location);
+  const archived = directory ? readAuthoredLease(path.join(directory, location.name)) : null;
+  if (activeBytes) {
+    if (archived || digest(activeBytes) !== pin.lease_sha256
+        || RETAINED_INTERRUPTED_LEASE_PHASES.slice(1).includes(phase)) unprovedInterruptedLeaseStash();
+  } else if (!archived || digest(archived.buffer) !== pin.lease_sha256
+      || !RETAINED_INTERRUPTED_LEASE_PHASES.includes(phase)) unprovedInterruptedLeaseStash();
+  return archived;
+}
+function stashInterruptedSidecarLease(held, authority, observation) {
+  const { cwd, unit } = held;
+  const runs = require('./forge-runs'), controller = require('./forge-unit-controller');
+  const recovery = require('./forge-interrupted-sidecar-recovery'), roots = require('./forge-code-roots');
+  const windows = require('./forge-owner-transport-window'), { lock } = require('./forge-artifact-reconciliation');
+  const assertFence = () => {
+    lock.assertGuard(cwd, windows.currentPublicationGuard(cwd, true));
+    if (!mutex.assertOwned(held.guard)) unprovedInterruptedLeaseStash();
+  };
+  assertFence();
+  const target = runs.assertOwnerInterruptionAuthority(authority, cwd, unit);
+  const pin = recovery.assertPublicationPin(observation, cwd);
+  const terminal = controller.lookupRecord(cwd, 'transaction', target.terminal_key);
+  if (pin.operation_id !== target.operation_id || pin.begin_key !== target.begin_key || pin.begin_checksum !== target.begin_checksum
+      || pin.lease_sha256 !== target.lease_sha256 || terminal?.owner_interruption?.operation_id !== pin.operation_id
+      || terminal.owner_interruption.target_begin !== pin.begin_key || terminal.lease_generation !== target.generation
+      || terminal.unit.key !== unit || !RETAINED_INTERRUPTED_LEASE_PHASES.includes(terminal.phase)) unprovedInterruptedLeaseStash();
+  const location = interruptedLeaseStashLocation(cwd, unit, pin);
+  const codeRoots = runs.assertOwnerInterruptionAuthority(authority, cwd).record.write_claim?.execution_contract?.code_roots;
+  if (!Array.isArray(codeRoots) || codeRoots.some(root => roots.within(roots.realDirectory(root.path), location.control))) {
+    unprovedInterruptedLeaseStash();
+  }
+  const source = leaseFile(cwd, unit), before = readAuthoredLease(source);
+  inspectRetainedInterruptedLease(cwd, unit, pin, terminal.phase, before?.buffer);
+  if (!before) return result(true, 'lease-absent', { present: false });
+  if (fs.statSync(location.control).dev !== before.stat.dev) throw leaseWriteError('interrupted-sidecar-lease-stash-volume-mismatch');
+  const directory = interruptedLeaseStashDirectory(location, true), archive = path.join(directory, location.name);
+  if (fs.statSync(directory).dev !== before.stat.dev) throw leaseWriteError('interrupted-sidecar-lease-stash-volume-mismatch');
+  assertFence();
+  runs.assertOwnerInterruptionAuthority(authority, cwd, unit);
+  inspectRetainedInterruptedLease(cwd, unit, pin, terminal.phase, before.buffer);
+  const current = readAuthoredLease(source);
+  if (!current || current.stat.dev !== before.stat.dev || current.stat.ino !== before.stat.ino || !current.buffer.equals(before.buffer)) {
+    unprovedInterruptedLeaseStash();
+  }
+  try {
+    if (!recovery.stashPublicationLease(observation, cwd, source, archive, pin.lease_sha256)) fs.renameSync(source, archive);
+  }
+  catch (cause) {
+    if (cause.code === 'EXDEV') throw leaseWriteError('interrupted-sidecar-lease-stash-volume-mismatch');
+    if (['EPERM', 'EACCES', 'EBUSY', 'EEXIST', 'ENOTEMPTY'].includes(cause.code)
+        || [5, 32, 80, 145, 183].includes(cause.nativeError)) return result(false, 'contended-recovery');
+    throw cause;
+  }
+  assertFence();
+  runs.assertOwnerInterruptionAuthority(authority, cwd, unit);
+  if (readAuthoredLease(source)) unprovedInterruptedLeaseStash();
+  const archived = inspectRetainedInterruptedLease(cwd, unit, pin, terminal.phase, null);
+  if (archived.stat.dev !== before.stat.dev || archived.stat.ino !== before.stat.ino || !archived.buffer.equals(before.buffer)) {
+    unprovedInterruptedLeaseStash();
+  }
+  return result(true, 'released', { generation: target.generation });
+}
+
+// Only the guarded canonical lease publisher can issue this in-process proof.
+// A caller sees copies of the bytes and cannot supply replacement bytes.
+function inspectProtectedLeaseWrite(proof, publishLease) {
+  const live = leaseWrites.get(proof);
+  if (!live || live.publishLease !== publishLease) throw leaseWriteError('protected-lease-write-proof-required');
+  live.assertGuards();
+  return Object.freeze({ ...live.binding, beforeBytes: Buffer.from(live.before), afterBytes: Buffer.from(live.after) });
+}
+function authorProtectedLeaseWrite({ owner, unit, generation, file, prior, record, next, deadline, options, guard }) {
+  const windows = require('./forge-owner-transport-window');
+  const { lock } = require('./forge-artifact-reconciliation');
+  const ownerGuard = windows.currentPublicationGuard(owner, true);
+  const assertGuards = () => {
+    lock.assertGuard(owner, windows.currentPublicationGuard(owner, true) === ownerGuard ? ownerGuard : undefined);
+    windows.assertMutationAllowed(owner);
+    if (!mutex.assertOwned(guard)) throw leaseWriteError('GUARD_LOST');
+  };
+  assertGuards();
+  const after = leaseBytes(next);
+  if (prior.buffer.equals(after)) return;
+  const beforeRename = () => {
+    assertGuards();
+    const now = nowOf(options);
+    if (isExpired(record, now) || now >= deadline) throw leaseWriteError('protected-lease-write-expired');
+    const current = readAuthoredLease(file);
+    if (!current || current.stat.dev !== prior.stat.dev || current.stat.ino !== prior.stat.ino
+        || !current.buffer.equals(prior.buffer)) throw leaseWriteError('protected-lease-write-unstable');
+  };
+  const assertWritten = () => {
+    assertGuards();
+    if (!readAuthoredLease(file)?.buffer.equals(after)) throw leaseWriteError('protected-lease-write-unstable');
+  };
+  const proof = Object.freeze({});
+  let invoked = false, completed = false, duplicate = false, failure;
+  const publishLease = () => {
+    if (!leaseWrites.has(proof)) throw leaseWriteError('protected-lease-write-proof-required');
+    if (invoked) {
+      duplicate = true;
+      throw leaseWriteError('protected-lease-write-already-published');
+    }
+    invoked = true;
+    try {
+      beforeRename();
+      publish(file, next, options, guard, { bytes: after, beforeRename });
+      assertWritten();
+      completed = true;
+    } catch (error) { failure = error; throw error; }
+  };
+  const binding = { owner, unit, generation, path: path.relative(owner, file).split(path.sep).join('/') };
+  leaseWrites.set(proof, { binding, before: prior.buffer, after, publishLease, assertGuards });
+  try {
+    const answer = options.authorWrite(proof, publishLease);
+    if (answer instanceof Promise) answer.catch(() => {});
+    if (typeof answer?.then === 'function') throw leaseWriteError('protected-lease-write-sync-required');
+    if (invoked && !completed) throw failure;
+    if (duplicate) throw leaseWriteError('protected-lease-write-already-published');
+    if (!completed) throw leaseWriteError('protected-lease-write-publication-required');
+    assertWritten();
+  } finally { leaseWrites.delete(proof); }
+}
+
 function openProtectedWindow(cwd, unitInput, ownerToken, generation, options = {}) {
   const duration = options.durationMs;
   // The bound follows the largest tier safety ceiling plus grace (forge-worker-timeout.js),
@@ -376,6 +563,10 @@ function openProtectedWindow(cwd, unitInput, ownerToken, generation, options = {
   // Cost: an owner that dies inside the window holds the lease until its deadline
   // (up to ~91 min on tier max); the exit stays explicit: forge-unit-lease --recover.
   if (!Number.isInteger(duration) || duration <= 0 || duration > MAX_PROTECTED_WINDOW_MS) throw new Error('forge-unit-lease: invalid protected duration');
+  const authored = options.authorWrite !== undefined;
+  if (authored && (typeof options.authorWrite !== 'function' || options.authorWrite.constructor?.name === 'AsyncFunction')) {
+    throw leaseWriteError('protected-lease-write-sync-required');
+  }
   const unit = normalizeUnitKey(unitInput), file = leaseFile(cwd, unit);
   const token = opaque(ownerToken, 'owner_token', true), gen = opaque(generation, 'generation', true);
   const key = protectedKey(cwd, unit);
@@ -395,11 +586,18 @@ function openProtectedWindow(cwd, unitInput, ownerToken, generation, options = {
   }
   const opened = withGuard(cwd, unit, guard => {
     const now = nowOf(options), deadline = now + duration;
-    const read = readLease(file);
-    if (!validRecord(read.record, unit) || !sameOwner(read.record, token, gen)) return result(false, 'owner-mismatch');
-    if (isExpired(read.record, now)) return result(false, 'expired-awaiting-grace');
-    const next = { ...read.record, heartbeat_at: now, expires_at: Math.max(read.record.expires_at, deadline) };
-    publish(file, next, options, guard);
+    const owner = authored ? fs.realpathSync.native(cwd) : null;
+    const physicalFile = authored ? leaseFile(owner, unit) : file;
+    const prior = authored ? readAuthoredLease(physicalFile) : null;
+    let record;
+    if (authored) {
+      try { record = prior ? JSON.parse(prior.buffer.toString('utf8')) : null; } catch { record = null; }
+    } else record = readLease(file).record;
+    if (!validRecord(record, unit) || !sameOwner(record, token, gen)) return result(false, 'owner-mismatch');
+    if (isExpired(record, now)) return result(false, 'expired-awaiting-grace');
+    const next = { ...record, heartbeat_at: now, expires_at: Math.max(record.expires_at, deadline) };
+    if (authored) authorProtectedLeaseWrite({ owner, unit, generation: gen, file: physicalFile, prior, record, next, deadline, options, guard });
+    else publish(file, next, options, guard);
     return result(true, 'renewed', { generation: gen, deadline_at: deadline });
   });
   if (!opened.ok) return opened;
@@ -497,6 +695,10 @@ if (require.main === module) cliMain();
 module.exports = {
   PROTOCOL_VERSION, DEFAULT_TTL_MS, DEFAULT_GRACE_MS, REASON_CODES,
   normalizeUnitKey, leasesDir, leaseFile, mutexName, acquire, observe,
-  heartbeat, release, recover, publicLease, validRecord, readLease, openProtectedWindow, assertProtectedWindow,
+  heartbeat, release, recover, publicLease, validRecord, readLease, openProtectedWindow, assertProtectedWindow, inspectProtectedLeaseWrite,
   withTerminalGuard, assertTerminalGuard, inspectTerminal, releaseTerminal, inspectInterrupted, releaseInterrupted,
 };
+Object.defineProperty(module.exports, 'assertRetainedInterruptedLease', { value(cwd, unit, pin, phase, activeBytes) {
+  inspectRetainedInterruptedLease(cwd, unit, pin, phase, activeBytes);
+  return true;
+} });
