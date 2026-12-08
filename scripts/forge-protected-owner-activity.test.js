@@ -428,6 +428,7 @@ async function assertHostCoordinationReconciliation() {
 // Pool stale-slot reaps reached a root's events.jsonl before the resource sink
 // was forwarded to the pool. Only their exact shape joins the triplet grammar.
 async function poolReapSuffixCases(){
+  const {POOL_MAX_CEILING}=require('./forge-resource-pool');
   const reap=(ts,slot)=>({ts,kind:'stale-lease-reaped',slot:'resource-pool/slot-'+slot,reason:'stale-lease-reaped'});
   const at=n=>new Date(Date.now()-60000+n).toISOString();
   const triple=n=>[{ts:at(n),kind:'resource-admission',reason:'platform-unsupported:win32',source:'platform-degraded',workers:2,pressureLevel:null},
@@ -435,12 +436,15 @@ async function poolReapSuffixCases(){
     {ts:at(n+3),kind:'resource-pool-released',granted:2,reason:'pool-released'}];
   const accepted=[
     ['sixteen reaps alone',Array.from({length:16},(_,i)=>reap(at(i),i))],
+    ['last valid slot',[reap(at(0),POOL_MAX_CEILING-1)]],
     ['reap inside an acquire triplet',[triple(0)[0],reap(at(1),0),...triple(0).slice(1)]]];
   const refused=[
     ['extra key',[{...reap(at(0),0),owner:'x'}]],
     ['foreign reason',[{...reap(at(0),0),reason:'other'}]],
     ['foreign slot',[{...reap(at(0),0),slot:'other/slot-0'}]],
     ['leading zero slot',[{...reap(at(0),0),slot:'resource-pool/slot-01'}]],
+    ['first out-of-range slot',[reap(at(0),POOL_MAX_CEILING)]],
+    ['noncanonical timestamp',[reap(at(0).slice(0,10),0)]],
     ['duplicate slot',[reap(at(0),3),reap(at(1),3)]],
     ['incomplete triplet beside reaps',[reap(at(0),0),...triple(1).slice(0,2)]],
     ['time going back',[reap(at(5),0),reap(at(1),1)]]];

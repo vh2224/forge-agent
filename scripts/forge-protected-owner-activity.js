@@ -917,8 +917,10 @@ function rootAppendView(request, options = {}) {
   }
   const reaped = rows.filter(row => row.kind === 'stale-lease-reaped');
   for (const row of reaped) {
+    const slot = typeof row.slot === 'string' && /^resource-pool\/slot-(0|[1-9]\d{0,3})$/.exec(row.slot);
     if (Object.keys(row).sort().join(',') !== 'kind,reason,slot,ts' || row.reason !== 'stale-lease-reaped'
-        || typeof row.slot !== 'string' || !/^resource-pool\/slot-(?:0|[1-9]\d{0,3})$/.test(row.slot)) fail('root-append-events-invalid');
+        || !slot || Number(slot[1]) >= require('./forge-resource-pool').POOL_MAX_CEILING
+        || new Date(Date.parse(row.ts)).toISOString() !== row.ts) fail('root-append-events-invalid');
   }
   if (new Set(reaped.map(row => row.slot)).size !== reaped.length) fail('root-append-events-invalid');
   const triplets = rows.filter(row => row.kind !== 'stale-lease-reaped');
