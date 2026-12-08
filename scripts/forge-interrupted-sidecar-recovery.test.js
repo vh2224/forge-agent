@@ -231,8 +231,14 @@ async function main() {
       assert.equal(deferralObserved, true);
       assert(!fs.existsSync(deferral), 'deferral clears only after the canonical controller witness');
       const vault = tree.retainedCustodyVault(preparation);
-      await waitFor(() => !fs.readdirSync(vault).some(name => name.endsWith('.dpapi')),
-        'fixture custodian releasing its enrollment after terminal acknowledgement');
+      try {
+        await waitFor(() => !fs.readdirSync(vault).some(name => name.endsWith('.dpapi')),
+          'fixture custodian releasing its enrollment after terminal acknowledgement');
+      } catch (error) {
+        const diagnostics = path.join(path.dirname(vault), 'custody-fixture-diagnostic.jsonl');
+        if (fs.existsSync(diagnostics)) console.error(fs.readFileSync(diagnostics, 'utf8').slice(-8192));
+        throw error;
+      }
     }
     assert.equal(fs.readFileSync(path.join(request.cwd, 'same.txt'), 'utf8'), 'partial\n');
     assert.equal(fs.readFileSync(originalLocal, 'utf8'), 'local edits before initial dispatch\n');

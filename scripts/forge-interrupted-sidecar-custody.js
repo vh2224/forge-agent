@@ -14,9 +14,12 @@ const KEY = /^[a-f0-9]{64}$/;
 const DOMAIN = 'forge-interrupted-sidecar-custody-v1';
 const STORE = String.raw`
 $ErrorActionPreference='Stop'
+[Console]::Error.WriteLine('forge-fixture-script-started')
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Security
+[Console]::Error.WriteLine('forge-fixture-reading-input')
 $p=[Console]::In.ReadToEnd()|ConvertFrom-Json
+[Console]::Error.WriteLine('forge-fixture-input-read')
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
 function Physical([string]$name) {
   $current=[IO.Path]::GetFullPath($name)
@@ -76,6 +79,7 @@ if($p.op-ceq 'create'){
   exit 0
 }
 PrivateAcl $file $false
+[Console]::Error.WriteLine('forge-fixture-reading-protected-record')
 $info=Get-Item -LiteralPath $file
 if($info.Length-le 0-or$info.Length-gt 16384){throw 'size'}
 $raw=[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($file),$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
@@ -94,6 +98,10 @@ function fixtureDiagnostic(root, facts) {
   try { fs.appendFileSync(path.join(root, 'custody-fixture-diagnostic.jsonl'), JSON.stringify(facts) + '\n'); } catch {}
 }
 
+function diagnosticStoreStages(stderr = '') {
+  return [...new Set(stderr.match(/forge-fixture-(script-started|reading-input|input-read|reading-protected-record)/g) || [])];
+}
+
 function store(op, id, fixtureRoot, enrollment, expectedDirectory) {
   if (process.platform !== 'win32' || !KEY.test(id)) return null;
   try {
@@ -106,6 +114,7 @@ function store(op, id, fixtureRoot, enrollment, expectedDirectory) {
     const stderr = result.stderr || '';
     const tags = [...stderr.matchAll(/(?:^|[>\r\n])(reparse|owner|inheritance|empty-acl|acl|request|vault-location|missing|size|changed)(?=[<\r\n]|_x|$)/g)];
     fixtureDiagnostic(fixtureRoot, { stage: 'store', op, status: result.status,
+      powershell_stages: diagnosticStoreStages(stderr),
       code: ['ETIMEDOUT', 'ENOBUFS', 'ENOENT', 'EACCES', 'EPERM'].includes(result.error?.code) ? result.error.code : null,
       tags: [...new Set(tags.map(match => match[1]))],
       cryptographic: /CryptographicException|ProtectedData|Key not valid/i.test(stderr),
@@ -117,6 +126,36 @@ function store(op, id, fixtureRoot, enrollment, expectedDirectory) {
     fixtureDiagnostic(fixtureRoot, { stage: 'store-exception', op, code });
     return null;
   }
+}
+
+function storeFromRetainer(op, id, fixtureRoot, enrollment, expectedDirectory) {
+  return new Promise(resolve => {
+    try {
+      const { exe, env } = trustedWindowsRuntime();
+      const child = cp.spawn(exe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(STORE, 'utf16le').toString('base64')],
+        { cwd: path.dirname(exe), env, encoding: 'utf8', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '', reason = null;
+      const timeout = setTimeout(() => { reason = 'timeout'; child.kill(); }, 7000);
+      child.once('error', () => { reason = 'spawn'; });
+      child.stdin.on('error', () => { reason ||= 'input'; });
+      child.stdout.setEncoding('utf8').on('data', chunk => {
+        stdout += chunk;
+        if (stdout.length > 16384) { reason = 'overflow'; child.kill(); }
+      });
+      child.stderr.setEncoding('utf8').on('data', chunk => { if (stderr.length < 16384) stderr += chunk; });
+      child.once('close', status => {
+        clearTimeout(timeout);
+        fixtureDiagnostic(fixtureRoot, { stage: 'async-store', op, status, reason, powershell_stages: diagnosticStoreStages(stderr) });
+        let parsed = null;
+        if (!reason && status === 0) try { parsed = JSON.parse(stdout); } catch {}
+        resolve(parsed);
+      });
+      child.stdin.end(JSON.stringify({ op, id, fixtureRoot, expectedDirectory, enrollment: enrollment && JSON.stringify(enrollment) }));
+    } catch {
+      fixtureDiagnostic(fixtureRoot, { stage: 'async-store-exception', op });
+      resolve(null);
+    }
+  });
 }
 
 function authenticate(key, challenge, payload, signature) {
@@ -245,11 +284,11 @@ function nativeRetainer() {
     delete process.env.FORGE_RETAINED_CUSTODY_NONCE;
     delete process.env.FORGE_RETAINED_CUSTODY_FIXTURE;
     delete process.env.FORGE_RETAINED_CUSTODY_VAULT;
-    const removeEnrollment = () => {
+    const removeEnrollment = async () => {
     fixtureDiagnostic(fixtureRoot, { stage: 'retainer-cleanup', id_valid: KEY.test(id), nonce_valid: /^[a-f0-9]{32}$/.test(nonce) });
       if (!KEY.test(id) || !/^[a-f0-9]{32}$/.test(nonce)) return;
-      const registered = store('read', id, fixtureRoot, undefined, expectedDirectory);
-      if (registered?.scope_sha256 === id && registered.nonce === nonce) store('remove', id, fixtureRoot, registered, expectedDirectory);
+      const registered = await storeFromRetainer('read', id, fixtureRoot, undefined, expectedDirectory);
+      if (registered?.scope_sha256 === id && registered.nonce === nonce) await storeFromRetainer('remove', id, fixtureRoot, registered, expectedDirectory);
     };
     try {
     fixtureDiagnostic(fixtureRoot, { stage: 'retainer-start' });
