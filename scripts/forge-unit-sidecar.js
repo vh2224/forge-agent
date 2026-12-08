@@ -4815,6 +4815,7 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     const replayed = await deliveryHelper.replay({ request: executionRequest, recovery, runtime, nativeOptions });
     if (replayed) return replayed;
   }
+  if (runtime.artifactAdvisoryReview !== undefined) fail('artifact-advisory-replay-only');
   return require('./forge-attempt-recovery').recoverAttempt({ ...recovery, request,
     nativeJournalFile: runtime.nativeLifecycle?.journal?.file,
     ...(recovery.nativeRepackage ? { nativeRepackage: { ...recovery.nativeRepackage,
