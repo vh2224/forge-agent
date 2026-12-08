@@ -550,5 +550,50 @@ function mkTmpDirNoop() {
   }
 })();
 
+// A stale pool slot reaped during admission is resource telemetry too: with an
+// explicit sink (the verifier's protected-root path) or noEvents, the pool's
+// stale-lease-reaped line must never be appended to the project's events.jsonl.
+(function testStaleReapHonorsResourceEventSink() {
+  const strict = require('node:assert/strict');
+  const pool = require('./forge-resource-pool');
+  for (const mode of ['sink', 'no-events', 'no-sink']) {
+    const dir = mkTmpDir(), poolDir = path.join(dir, 'pool');
+    const events = path.join(dir, '.gsd', 'forge', 'events.jsonl');
+    const sentinel = '{"retained":true}\n', lines = [];
+    let handle;
+    try {
+      fs.mkdirSync(path.dirname(events), { recursive: true });
+      fs.writeFileSync(events, sentinel);
+      // A crashed holder: one slot acquired an hour ago and never released.
+      const past = Date.now() - 60 * 60 * 1000;
+      const stale = pool.acquireSlots(1, { poolDir, ncpu: 2, commandTimeoutMs: 5000, now: () => past, noEvents: true });
+      strict.equal(stale.slots.length, 1, 'fixture holds one slot');
+      const sink = mode === 'sink' ? line => { lines.push(line); } : undefined;
+      const opts = { cwd: dir, poolDir, env: { FORGE_RESOURCES_PRESSURE: '1' },
+        ncpu: 2, commandTimeoutMs: 5000, noEvents: mode === 'no-events', resourceEventSink: sink };
+      resetResourceCache();
+      const acquired = acquireCommandBudget(opts);
+      handle = acquired.pool?.handle;
+      strict.equal(acquired.admit, true);
+      strict.equal(releaseCommandBudget(handle, opts).ok, true);
+      handle = null;
+      const onDisk = fs.readFileSync(events, 'utf8');
+      if (mode === 'no-sink') {
+        strict(onDisk.slice(sentinel.length).split('\n').filter(Boolean).some(x => JSON.parse(x).kind === 'stale-lease-reaped'),
+          'without a sink the reap keeps its legacy project trace');
+      } else {
+        strict.equal(onDisk, sentinel, 'reap must not write the project events.jsonl when a sink or noEvents is set');
+        const kinds = lines.map(x => JSON.parse(x).kind);
+        if (mode === 'sink') strict(kinds.includes('stale-lease-reaped'), 'reap event goes to the sink');
+        else strict.deepEqual(kinds, []);
+      }
+      pass('stale reap honors resource event sink ' + mode);
+    } finally {
+      if (handle) releaseCommandBudget(handle, { cwd: dir, poolDir, noEvents: true });
+      cleanup(dir);
+    }
+  }
+})();
+
 process.stdout.write(`\nResults: ${passes} passed, ${fails} failed\n`);
 process.exitCode = fails > 0 ? 1 : 0;
