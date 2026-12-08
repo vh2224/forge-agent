@@ -18,10 +18,12 @@ $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 [Console]::Error.WriteLine('forge-fixture-encoding-set')
 [void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')
+[void][Reflection.Assembly]::Load('System.Web.Extensions, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
+$json=[Web.Script.Serialization.JavaScriptSerializer]::new()
 [Console]::Error.WriteLine('forge-fixture-reading-input')
-$requestLine=[Console]::In.ReadLine()
+$requestLine=[Console]::In.ReadToEnd()
 [Console]::Error.WriteLine('forge-fixture-line-read')
-$p=$requestLine|ConvertFrom-Json
+$p=$json.DeserializeObject($requestLine)
 [Console]::Error.WriteLine('forge-fixture-input-read')
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
 function Physical([string]$name) {
@@ -34,7 +36,7 @@ function Physical([string]$name) {
 }
 function PrivateAcl([string]$name,[bool]$requireProtection) {
   Physical $name
-  $acl=Get-Acl -LiteralPath $name
+  $acl=if([IO.Directory]::Exists($name)){[IO.Directory]::GetAccessControl($name)}else{[IO.File]::GetAccessControl($name)}
   if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value-cne$sid.Value){throw 'owner'}
   if($requireProtection-and-not$acl.AreAccessRulesProtected){throw 'inheritance'}
   $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
@@ -51,7 +53,7 @@ if($p.expectedDirectory-and-not[string]::Equals($dir,$p.expectedDirectory,[Strin
 if($p.op-ceq 'locate'){
   if([IO.Directory]::Exists($dir)){PrivateAcl $dir $true}
   elseif([IO.File]::Exists($dir)){throw 'vault-type'}
-  [Console]::Out.Write((@{directory=$dir}|ConvertTo-Json -Compress))
+  [Console]::Out.Write($json.Serialize(@{directory=$dir}))
   exit 0
 }
 if(-not[IO.Directory]::Exists($dir)){
@@ -83,7 +85,7 @@ if($p.op-ceq 'create'){
 }
 PrivateAcl $file $false
 [Console]::Error.WriteLine('forge-fixture-reading-protected-record')
-$info=Get-Item -LiteralPath $file
+$info=[IO.FileInfo]::new($file)
 if($info.Length-le 0-or$info.Length-gt 16384){throw 'size'}
 $raw=[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($file),$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
 try{
@@ -111,7 +113,7 @@ function store(op, id, fixtureRoot, enrollment, expectedDirectory) {
     const { exe, env } = trustedWindowsRuntime();
     const result = cp.spawnSync(exe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(STORE, 'utf16le').toString('base64')], {
       cwd: path.dirname(exe), env, input: JSON.stringify({ op, id, fixtureRoot, expectedDirectory,
-        enrollment: enrollment && JSON.stringify(enrollment) }) + '\n',
+        enrollment: enrollment && JSON.stringify(enrollment) }),
       encoding: 'utf8', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], timeout: 7000, maxBuffer: 16384,
     });
     const stderr = result.stderr || '';
