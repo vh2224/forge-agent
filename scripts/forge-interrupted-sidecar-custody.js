@@ -26,11 +26,11 @@ function Physical([string]$name) {
     $current=if($null-eq$parent){$null}else{$parent.FullName}
   }
 }
-function PrivateAcl([string]$name,[bool]$directory) {
+function PrivateAcl([string]$name,[bool]$requireProtection) {
   Physical $name
   $acl=Get-Acl -LiteralPath $name
   if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value-cne$sid.Value){throw 'owner'}
-  if($directory-and-not$acl.AreAccessRulesProtected){throw 'inheritance'}
+  if($requireProtection-and-not$acl.AreAccessRulesProtected){throw 'inheritance'}
   $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
   if($rules.Count-eq 0){throw 'empty-acl'}
   foreach($rule in $rules){
@@ -63,9 +63,14 @@ if($p.op-ceq 'create'){
   $raw=[Text.Encoding]::UTF8.GetBytes([string]$p.enrollment)
   try{
     $blob=[Security.Cryptography.ProtectedData]::Protect($raw,$entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
-    $stream=[IO.File]::Open($file,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    $acl=[Security.AccessControl.FileSecurity]::new()
+    $acl.SetOwner($sid)
+    $acl.SetAccessRuleProtection($true,$false)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
+    $stream=[IO.FileStream]::new($file,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,
+      [IO.FileShare]::None,4096,[IO.FileOptions]::None,$acl)
     try{$stream.Write($blob,0,$blob.Length);$stream.Flush($true)}finally{$stream.Dispose()}
-    PrivateAcl $file $false
+    PrivateAcl $file $true
   }finally{[Array]::Clear($raw,0,$raw.Length)}
   [Console]::Out.Write('{}')
   exit 0
