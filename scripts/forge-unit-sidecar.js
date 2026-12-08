@@ -4689,6 +4689,10 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     ? require('./forge-task-execution').withAutoPlanGateAdapter(planGate, value, action) : action();
   const asOriginal = gateSync, asSuccessorSync = gateSync, asSuccessor = gateAsync;
   const canonical = require('./forge-attempt-recovery').canonicalRequest(request);
+  if (runtime.artifactAdvisoryReview !== undefined
+    && (canonical.scope !== 'milestone' || canonical.unitType !== 'execute-task' || canonical.phase !== 'execute')) {
+    fail('artifact-advisory-replay-only');
+  }
   if (canonical.scope === 'milestone' && canonical.unitType === 'execute-task') {
     require('./forge-owner-transport-window').assertNoPendingSidecarRetirement(canonical.contextRoot);
     assertMilestoneDispatchOpen(canonical);

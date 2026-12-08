@@ -660,7 +660,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   const verificationExtra=verificationContinuation===undefined?null:verificationContinuations.get(verificationContinuation);
   if(verificationContinuation!==undefined&&(!verificationExtra||!savedManifest||documentary||coveragePolicy||supplementalCoverage
     ||verificationExtra.request_digest!==roots.digest(wireRequest)||verificationExtra.manifest_digest!==roots.digest(savedManifest)))fail('verification-continuation-capability-required');
-  if(artifactAdvisoryReview!==undefined&&(!savedManifest||documentary||coveragePolicy||supplementalCoverage))fail('artifact-advisory-capability-required');
+  if(artifactAdvisoryReview!==undefined&&(!savedManifest||documentary||coveragePolicy||supplementalCoverage||verificationExtra))fail('artifact-advisory-capability-required');
   const artifactReview=artifactAdvisoryReview===undefined?null:api('forge-native-artifact-advisory').read(artifactAdvisoryReview,{request:wireRequest,manifest:savedManifest});
   const loc=side.locations(r),inventory=api('forge-delivery').inventoryPlan(plan,r.planFile,loc.rules[loc.delivery.input].unit);
   // Same derivation as the sidecar helpers: validated IDs only, never worker paths.

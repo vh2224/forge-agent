@@ -110,14 +110,49 @@ function importedBindings(test, artifact, tokens) {
   }
   return bindings;
 }
+function shadowsBinding(tokens, name) {
+  return tokens.some((token,index)=>{
+    if(['const','let','var','function','class'].includes(token)){
+      const start=tokens[index+1];
+      if(start===name)return true;
+      if(start==='{'){
+        const end=matchingBrace(tokens,index+1);
+        return end>index&&bindingNames(tokens.slice(index+2,end)).includes(name);
+      }
+    }
+    if(token==='=>'&&tokens[index-1]===name)return true;
+    if((token==='=>'||token==='{')&&tokens[index-1]===')'){
+      let depth=1, start=index-2;
+      while(start>=0&&depth){
+        if(tokens[start]===')')depth++;
+        if(tokens[start]==='(')depth--;
+        if(depth)start--;
+      }
+      return start>=0&&tokens.slice(start+1,index-1).includes(name)
+        &&(token==='=>'||tokens[start-1]==='catch'||tokens[start-2]==='function');
+    }
+    return false;
+  });
+}
+function exercisesBinding(tokens, name, isConstructor) {
+  if(shadowsBinding(tokens,name))return false;
+  return tokens.some((token,i)=>{
+    if(token!==name||tokens[i-1]==='.')return false;
+    if(isConstructor)return tokens[i-1]==='new'&&tokens[i+1]==='('
+      ||tokens.slice(i-4,i).join(' ')==='Object . create ('
+        &&tokens.slice(i+1,i+3).join(' ')==='. prototype';
+    return tokens[i+1]==='('||tokens[i+1]==='.'
+      &&IDENTIFIER.test(tokens[i+2]||'')&&tokens[i+3]==='(';
+  });
+}
 function reviewedCase(test,artifact,name,constructorName) {
   const tokens=testTokens(test.text), titles=name.split(' > ');
   const cases=titles.flatMap((_,i)=>namedCase(tokens,titles.slice(i).join(' > ')));
   const selected=cases.length===1?cases[0]:null;
   if(!selected||!selected.body.some((token,i)=>
     (token==='expect'&&selected.body[i+1]==='(')||(token==='assert'&&['.','('].includes(selected.body[i+1]))))return false;
-  if(constructorName)return roots.key(test.file)===roots.key(artifact.file)&&selected.body.includes(constructorName);
-  return importedBindings(test,artifact,tokens.slice(0,selected.start)).some(binding=>selected.body.includes(binding));
+  if(constructorName)return roots.key(test.file)===roots.key(artifact.file)&&exercisesBinding(selected.body,constructorName,true);
+  return importedBindings(test,artifact,tokens.slice(0,selected.start)).some(binding=>exercisesBinding(selected.body,binding,false));
 }
 function intentionalNoop(artifact,flags) {
   if(flags.length!==1)return false;
@@ -239,7 +274,7 @@ function create({request,returnedReceiptFile,captureFile,assertAuthority,attestS
     const gate=capture.gate.roots.find(e=>e.root_id===artifact.q.root_id);
     if(!sameWorkspace(gate,envelope))fail('artifact-advisory-capture-stale');
     const candidates=[];
-    for(const evidence of item.evidence||[]){
+    for(const evidence of sharedNoop||fixtureConstructor?[]:item.evidence||[]){
       const match=/^node ([A-Za-z0-9_./-]+\.[cm]?js)$/.exec(evidence.check||'');
       if(evidence.root_id!==artifact.q.root_id||!match||!text(evidence.stdout_line)||generic(evidence.stdout_line))continue;
       const check=gate.result.checks.find(c=>c.command===evidence.check);

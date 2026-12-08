@@ -73,6 +73,8 @@ FixtureAccount.prototype.active = true;`;
     const copy = Object.assign(Object.create(Object.getPrototypeOf(account)), account);
     assert.equal(copy.active, true);
     assert.equal(Object.hasOwn(copy, 'active'), false);`;
+  const unrelated = helper ? 'assert.equal({ attach: 7 }.attach, 7);'
+    : 'assert.equal({ FixtureAccount: 7 }.FixtureAccount, 7);';
   return `const assert = require('node:assert/strict');
 ${declarations}
 describe(${JSON.stringify(VITEST_SUITE)}, () => {
@@ -80,7 +82,7 @@ describe(${JSON.stringify(VITEST_SUITE)}, () => {
     ${body}
   });
   test(${JSON.stringify(UNRELATED_CASE)}, () => {
-    assert.equal(2 + 2, 4);
+    ${unrelated}
   });
 });
 `;
@@ -224,6 +226,8 @@ async function vitestNoop() {
     assert.throws(() => advisory.read(dossier), /capability-required/);
     const capability = advisory.create(args);
     assert.throws(() => advisory.read(JSON.parse(JSON.stringify(capability))), /capability-required/);
+    await assert.rejects(() => side.recoverUnitSidecar({ ...f.request, scope: 'standalone-task', phase: 'plan', unitType: 'plan-task' },
+      f.recovery, { artifactAdvisoryReview: capability }), /artifact-advisory-replay-only/);
     fs.appendFileSync(test, '\n// drift after independent review');
     await assert.rejects(() => f.replay(capability), /source-changed/);
     fs.writeFileSync(test, before.get(test));
