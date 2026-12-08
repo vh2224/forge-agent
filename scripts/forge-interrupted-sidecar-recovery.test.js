@@ -18,22 +18,25 @@ const WORKFLOW = { workflow_id: 'fixture-activity', mode: 'step' };
 async function coordinator(requestFile, ready, temp, producerMode) {
   const request = JSON.parse(fs.readFileSync(requestFile));
   const activity = require('./forge-protected-owner-activity');
+  const tree = require('./forge-process-tree');
   require('./forge-xllm').runExecute = async config => {
     const at = new Date().toISOString();
     fs.writeFileSync(config.resultFile, JSON.stringify({ status: 'running', protocol_version: 2,
       pid: null, adapter_pid: process.pid, heartbeat_interval_ms: 15000, dispatch_id: config.dispatchId,
       input_tokens: 1, token_method: 'heuristic-chars-4', start_sha: 'fixture', started_at: at, updated_at: at }));
     config.onBeforeSpawn?.();
-    const worker = activity.currentScope().spawn(process.execPath,
-      ['-e', 'const fs=require("node:fs");fs.writeFileSync("same.txt","partial\\n");fs.writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000);', ready],
-      { cwd: request.cwd, stdio: 'ignore', windowsHide: true });
+    const args = ['-e', 'const fs=require("node:fs");fs.writeFileSync("same.txt","partial\\n");fs.writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000);', ready];
+    const options = { cwd: request.cwd, stdio: 'ignore', windowsHide: true, env: {} };
+    const plan = tree.internals.planCustody(process.execPath, args, options);
+    assert.equal(plan.supported, true, 'recovery fixture admission: ' + plan.reason);
+    const worker = activity.currentScope().spawn(process.execPath, args, options);
     // The real core observer rewrites the raw started receipt. Native
     // enrollment pins the immutable receipt fields, and recovery pins its last bytes.
     config.onProgress({ pid: worker.pid });
     fs.writeFileSync(ready + '.reported', String(process.pid));
     return new Promise((_resolve, reject) => worker.once('error', reject));
   };
-  const processTreePreparation = await require('./forge-process-tree').prepareCustody({ temp });
+  const processTreePreparation = await tree.prepareCustody({ temp });
   const holder = setInterval(() => {}, 1000);
   try { await sidecar.runUnitSidecar(request, { processTreePreparation, retainedInterruptedProducer: producerMode === 'producer' }); }
   finally { clearInterval(holder); }

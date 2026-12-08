@@ -96,7 +96,7 @@ function exerciseManagedProducer(handle, lab, stage) {
 async function coordinator(lab, producerMode = null) {
   const preparation = await prepare(lab);
   const worker = tree.startAttemptTree({ ...inputs(lab), preparation, command: process.execPath, args: [__filename, 'worker', lab],
-    retainedProducer: producerMode !== null, options: { cwd: lab, stdio: 'ignore', windowsHide: true } });
+    retainedProducer: producerMode !== null, options: { cwd: lab, stdio: 'ignore', windowsHide: true, env: {} } });
   if (process.env.FORGE_614_NATIVE_DIAGNOSTIC === '1') process.stderr.write('spawned ' + worker.child.pid + '\n');
   assert.equal(worker.tree.mode, 'custody');
   worker.child.on('error', error => {
@@ -126,7 +126,7 @@ async function coordinator(lab, producerMode = null) {
 async function heldCoordinator(lab, holdMode) {
   const preparation = await prepare(lab);
   const attempt = tree.startAttemptTree({ ...inputs(lab), preparation, command: process.execPath, args: [__filename, 'worker', lab],
-    retainedProducer: true, holdForProducer: true, options: { cwd: lab, stdio: 'ignore', windowsHide: true } });
+    retainedProducer: true, holdForProducer: true, options: { cwd: lab, stdio: 'ignore', windowsHide: true, env: {} } });
   const exited = new Promise(resolve => attempt.child.on('close', resolve));
   attempt.child.on('error', error => process.stderr.write(String(error.code || error) + '\n'));
   const marker = path.join(lab, 'running.json');
@@ -211,10 +211,14 @@ function stdioCloser(lab) {
 async function checkTransportStdio(lab, preparation) {
   const description = inputs(lab);
   const release = path.join(lab, 'release-stdio');
+  const command = stdioCloser(lab);
+  // This synthetic executable needs only the Windows spawn defaults.
+  const options = { cwd: lab, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: {} };
+  const plan = tree.internals.planCustody(command, [release], options);
+  assert.equal(plan.supported, true, `stdio fixture admission: ${plan.reason}`);
   const normal = tree.startAttemptTree({ ...description, resultFile: path.join(lab, 'normal'),
     binding: { ...description.binding, dispatch_id: 'fixture-614-normal' }, preparation,
-    command: stdioCloser(lab), args: [release],
-    options: { cwd: lab, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true } });
+    command, args: [release], options });
   const exit = new Promise(resolve => normal.child.once('close', resolve));
   const outputs = new Map();
   try {

@@ -19,7 +19,7 @@ const MAP_FILE = path.join(SCRIPTS, '..', 'docs', 'issue-440', 'canonical-result
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const fileSha = file => fs.existsSync(file) ? sha(fs.readFileSync(file)) : null;
 
-// Measured before any T05 source edit (owner pin record 2026-11-22T01:09:17Z).
+// T05 canonical result pins, with the xllm file measured after the #614 custody update.
 const PINS = Object.freeze({
   functions: Object.freeze({
     assembleExecuteResult: '397fe3c62742d00eac50ca41aa659d18a5ee6bfabf09a120f4b3d1a0bf4b02f8',
@@ -27,7 +27,7 @@ const PINS = Object.freeze({
     validateExecuteResult: 'dea6127a07ac421dfddd993a0c25d05c129cccbfd2c48eabc71a082bddf36627',
   }),
   files: Object.freeze({
-    'scripts/forge-xllm.js': '064e2adb0f9fd0c24eac8ef0de122b096f0cb86662ac456a59d9932c77e5be49',
+    'scripts/forge-xllm.js': '75c8167eb16d02da7e3539b18abdc7cede36aee9ee150c535304ab2b27b616e4',
     'scripts/forge-sidecar-verification-repair.js': 'e61088c9a6d94983eb67873982e08769a0a23767d28ff59a7a7289016687cb7b',
   }),
 });

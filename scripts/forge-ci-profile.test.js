@@ -15,12 +15,16 @@ const runner = require('./run-tests.js');
 // Observe actual public dependency calls while keeping their real behavior.
 const called = {};
 const originals = [];
+let historicalSourceSuites;
 for (const [module, names] of [[shards, ['buildShardProfile', 'validateShardProfile', 'parseShardPlanLine', 'planShards']],
   [suiteProfiles, ['parseSuiteProfile']], [release, ['expandJobs']],
   [bounded, ['readBoundedStableFile']], [runner, ['discoverTests']]]) {
   for (const name of names) {
     const original = module[name]; originals.push([module, name, original]);
-    module[name] = (...args) => { called[name] = (called[name] || 0) + 1; return original(...args); };
+    module[name] = (...args) => {
+      called[name] = (called[name] || 0) + 1;
+      return module === runner && historicalSourceSuites ? historicalSourceSuites : original(...args);
+    };
   }
 }
 delete require.cache[require.resolve('./forge-ci-profile.js')];
@@ -287,8 +291,19 @@ try {
 
   test('published planning overlay feeds weighted and positional estimates identically', () => {
     const base = shards.loadShardProfile(path.join(__dirname, 'ci-profiles/issue-461-d046.json'));
-    const units = require('./forge-ci-units').expandSuites(runner.discoverTests([])), suites = units.map(unit => unit.id);
-    const report = collector.buildProfileReport({ shard_profile: base, partitions: [{ platform: 'win32', count: 8 }], partition_suites: true });
+    const { expandSuites } = require('./forge-ci-units');
+    const overlay = require('./ci-profiles/issue-467-planning-r4.json');
+    const overlayIds = new Set(overlay.suite_ids);
+    const sources = runner.discoverTests([]);
+    const matching = sources.filter(source => expandSuites([source]).every(unit => overlayIds.has(unit.id)));
+    const suites = expandSuites(matching).map(unit => unit.id);
+    assert.deepEqual([...suites].sort(), [...overlay.suite_ids].sort());
+    const options = { shard_profile: base, partitions: [{ platform: 'win32', count: 8 }], partition_suites: true };
+    if (matching.length !== sources.length) assert.throws(() => collector.buildProfileReport(options), { code: 'shard-planning-overrides-invalid' });
+    let report;
+    historicalSourceSuites = matching;
+    try { report = collector.buildProfileReport(options); }
+    finally { historicalSourceSuites = undefined; }
     const prediction = report.predictions[0], overrides = shards.loadPlanningOverrides(base, 'win32', suites), row = base.doc.platforms.win32;
     assert.deepEqual(prediction.planning_overrides, overrides);
     const positional = shards.planShards({ suites, index: 0, count: 8, platform: 'win32' });
