@@ -368,7 +368,8 @@ async function assertHostCoordinationReconciliation() {
     ['different session', JSON.stringify({ ...shape, session_id: 'other-claude-session' }), scoped, invalidSignal],
     ['different run', JSON.stringify({ ...shape, milestone: 'M002' }), scoped, invalidSignal],
     ['legacy fallback', JSON.stringify({ ...shape, milestone: null }), scoped, invalidSignal],
-    ['wrong scope', JSON.stringify(shape), '.gsd/forge/compact-signal-other.json', decisionRequired],
+    // A scoped name is now read as a possible foreign signal: the owner's session under another name is invalid.
+    ['wrong scope', JSON.stringify(shape), '.gsd/forge/compact-signal-other.json', invalidSignal],
     ['other host', JSON.stringify(shape), scoped, decisionRequired, 'codex'],
   ];
   for (const [label, bytes, target, refusal, host = 'claude'] of badSignals) await support.fixture(async f => {
@@ -423,6 +424,30 @@ async function assertHostCoordinationReconciliation() {
     finally { if (release) release(); }
     support.unchanged(f, h);
   });
+  // An operator conversation without a run compacting in the same owner: its exact
+  // run-less pair is operator-reviewable; every other shape stays refused.
+  const foreignSession = 'operator-conversation', foreignPath = '.gsd/forge/compact-signal-' + foreignSession + '.json';
+  const foreignShape = { recovered_at: Date.now() - 1000, milestone: null, worker: null, session_id: foreignSession };
+  const foreignCases = [
+    ['foreign run-less pair', [[foreignPath, foreignShape], [global, foreignShape]], null],
+    ['foreign scoped only', [[foreignPath, foreignShape]], null],
+    ['owner pair then foreign global', [['owner'], [foreignPath, foreignShape], [global, foreignShape]], null],
+    ['foreign signal naming a run', [[foreignPath, { ...foreignShape, milestone: 'M001' }], [global, { ...foreignShape, milestone: 'M001' }]], invalidSignal],
+    ['foreign file of another session', [['.gsd/forge/compact-signal-someone-else.json', foreignShape], [global, foreignShape]], invalidSignal],
+    ['foreign extra field', [[foreignPath, { ...foreignShape, extra: true }], [global, { ...foreignShape, extra: true }]], invalidSignal],
+    ['global unlike any signal', [[foreignPath, foreignShape], [global, { ...foreignShape, recovered_at: 1 }]], invalidSignal],
+  ];
+  for (const [label, writes, refusal] of foreignCases) await support.fixture(async f => {
+    const h = support.historical(f, { host: 'claude' });
+    for (const [target, value] of writes) {
+      if (target === 'owner') postCompact(f); else put(path.join(f.owner, target), JSON.stringify(value));
+    }
+    assert.throws(() => activity.createOwnerReconciliation(options(h)), decisionRequired, label + ' without approval');
+    if (refusal) assert.throws(() => activity.createOwnerReconciliation(options(h, approve(f, h))), refusal, label);
+    else activity.assertOwnerReconciliationReady(activity.createOwnerReconciliation(options(h, approve(f, h))), h.request);
+    support.unchanged(f, h);
+  });
+  console.log('PASS foreign run-less PostCompact pair is operator-reviewable; other foreign shapes stay refused');
   console.log('PASS issue591 exact Claude PostCompact pair; invalid and foreign signals, deletions, and file-lock artifacts stay refused');
 }
 // Pool stale-slot reaps reached a root's events.jsonl before the resource sink
