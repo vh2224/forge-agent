@@ -277,6 +277,190 @@ async function main() {
   untouched(sameInactive,{hostRuntime:'codex',expectedRecordSha256:runs.inspectOwnerResume(sameInactive,id,{hostRuntime:'codex'}).record_sha256},'owner-resume-workspace-quiescent-attestation-required');
   const lockTarget=negativeFixture('file-lock');fs.mkdirSync(path.join(lockTarget,'.gsd/forge/file-locks'),{recursive:true});fs.writeFileSync(path.join(lockTarget,'.gsd/forge/file-locks/unknown.json'),'{}');
   untouched(lockTarget,resumeOptions(lockTarget),'owner-resume-file-lock-present');
+
+  const filelock = require('./forge-filelock'), lockMutex = require('./forge-lock');
+  const lockDir = target => path.join(target, '.gsd/forge/file-locks');
+  const evidenceDir = target => path.join(target, '.gsd/forge/file-lock-recovery');
+  function stoppedLock(target, file, overrides = {}) {
+    const { runId = id, sessionId = runs.get(target, id).session_id, expired = true } = overrides;
+    const lock = filelock.acquireFileLock(target, file, runId, sessionId,
+      { ttlMs: 60000, now: () => Date.now() - (expired ? 3600000 : 0) });
+    assert.equal(lock.acquired, true);
+    return lock;
+  }
+  function lockImages(target) {
+    return fs.readdirSync(lockDir(target)).sort().map(name => ({
+      name, bytes: fs.readFileSync(path.join(lockDir(target), name)),
+    }));
+  }
+  function failRename(target, shouldFail, invoke) {
+    const rename = fs.renameSync;
+    fs.renameSync = (source, destination) => {
+      if (typeof destination === 'string' && destination.startsWith(target) && shouldFail(source, destination)) {
+        throw Object.assign(new Error('synthetic rename refusal'), { code: 'EIO' });
+      }
+      return rename(source, destination);
+    };
+    try { return invoke(); } finally { fs.renameSync = rename; }
+  }
+  for (const [label, overrides] of [['foreign-session', { sessionId: 'foreign-lock-owner' }],
+    ['unexpired', { expired: false }], ['foreign-run', { runId: 'M002' }]]) {
+    const target = negativeFixture('stopped-lock-with-' + label);
+    stoppedLock(target, 'eligible.js');
+    stoppedLock(target, 'excluded.js', overrides);
+    const before = lockImages(target);
+    untouched(target, resumeOptions(target), 'owner-resume-file-lock-present');
+    assert.deepEqual(lockImages(target), before);
+    assert(!fs.existsSync(evidenceDir(target)));
+  }
+
+  const oversizedTransfer = negativeFixture('stopped-lock-oversized');
+  stoppedLock(oversizedTransfer, 'oversized.js');
+  const oversized = path.join(lockDir(oversizedTransfer), fs.readdirSync(lockDir(oversizedTransfer))[0]);
+  fs.appendFileSync(oversized, Buffer.alloc(1024 * 1024, ' '));
+  untouched(oversizedTransfer, resumeOptions(oversizedTransfer), 'owner-resume-file-lock-present');
+  assert(!fs.existsSync(evidenceDir(oversizedTransfer)));
+
+  const aliasTransfer = negativeFixture('stopped-lock-noncanonical-alias');
+  stoppedLock(aliasTransfer, 'aliased.js');
+  const aliasedLock = path.join(lockDir(aliasTransfer), fs.readdirSync(lockDir(aliasTransfer))[0]);
+  const alias = { ...JSON.parse(fs.readFileSync(aliasedLock, 'utf8')), file_path: 'aliased.js' };
+  fs.writeFileSync(aliasedLock, JSON.stringify(alias));
+  untouched(aliasTransfer, resumeOptions(aliasTransfer), 'owner-resume-file-lock-present');
+  assert.deepEqual(JSON.parse(fs.readFileSync(aliasedLock, 'utf8')), alias);
+
+  const guardedTransfer = negativeFixture('stopped-lock-guard-busy', { active: true });
+  stoppedLock(guardedTransfer, 'first.js');
+  stoppedLock(guardedTransfer, 'second.js');
+  const guardedBefore = lockImages(guardedTransfer);
+  const secondName = guardedBefore[1].name.slice(3, -5);
+  const busyGuard = lockMutex.acquireProcessSync(guardedTransfer, 'filelock-' + secondName + '-v2',
+    { retries: 1, ttlMs: 5000, now: () => Date.now() - 60000 });
+  try {
+    untouched(guardedTransfer, resumeOptions(guardedTransfer), 'owner-resume-file-lock-present');
+    assert(lockMutex.assertOwned(busyGuard), 'a live operation guard remains owned after its TTL');
+    assert.deepEqual(lockImages(guardedTransfer), guardedBefore);
+    assert(!fs.existsSync(evidenceDir(guardedTransfer)));
+  } finally { busyGuard.release(); }
+  const guardedOptions = resumeOptions(guardedTransfer), guardedRegistry = recordHash(guardedTransfer);
+  failRename(guardedTransfer, (_source, destination) => destination === runs.runFile(guardedTransfer, id), () => {
+    assert.throws(() => runs.resumeOwner(guardedTransfer, id, guardedOptions), { code: 'EIO' });
+  });
+  assert.equal(recordHash(guardedTransfer), guardedRegistry, 'failed CAS preserves the old owner');
+  assert.deepEqual(lockImages(guardedTransfer), guardedBefore, 'failed CAS never moves a lock');
+  assert(!fs.existsSync(evidenceDir(guardedTransfer)));
+  const guardedDone = runs.resumeOwner(guardedTransfer, id, guardedOptions);
+  assert.equal(guardedDone.status, 'transferred');
+  assert.equal(guardedDone.record.session_id, session);
+  assert.deepEqual(guardedDone.record.owner_resume_history.at(-1).archived_file_locks, guardedBefore.map(entry => sha(entry.bytes)));
+  assert.deepEqual(fs.readdirSync(lockDir(guardedTransfer)), []);
+
+  const uncertainTransfer = negativeFixture('stopped-lock-cas-receipt-lost', { active: true });
+  stoppedLock(uncertainTransfer, 'only.js');
+  const uncertainBefore = lockImages(uncertainTransfer), storageRename = fs.renameSync;
+  const uncertainOptions = resumeOptions(uncertainTransfer);
+  fs.renameSync = (source, destination) => {
+    storageRename(source, destination);
+    if (destination === runs.runFile(uncertainTransfer, id)) {
+      throw Object.assign(new Error('synthetic lost CAS response'), { code: 'EIO' });
+    }
+  };
+  try {
+    assert.throws(() => runs.resumeOwner(uncertainTransfer, id, uncertainOptions), { code: 'owner-resume-file-lock-cleanup-pending' });
+  } finally { fs.renameSync = storageRename; }
+  assert.deepEqual(lockImages(uncertainTransfer), uncertainBefore, 'uncertain CAS defers all archival to verified retry');
+  assert.equal(runs.get(uncertainTransfer, id).session_id, session);
+  const afterUncertain = runs.resumeOwner(uncertainTransfer, id, resumeOptions(uncertainTransfer));
+  assert.equal(afterUncertain.status, 'transferred');
+  assert.deepEqual(afterUncertain.record.owner_resume_history[0].archived_file_locks, uncertainBefore.map(entry => sha(entry.bytes)));
+
+  const interruptedTransfer = negativeFixture('stopped-lock-second-archive-failure', {
+    active: true, pending_questions: [{ id: 'retained-lock-question', status: 'pending', question: 'keep this record' }],
+  });
+  stoppedLock(interruptedTransfer, 'first.js');
+  stoppedLock(interruptedTransfer, 'second.js');
+  const originalOptions = resumeOptions(interruptedTransfer), original = lockImages(interruptedTransfer);
+  let archives = 0;
+  failRename(interruptedTransfer, (_source, destination) => {
+    if (!destination.includes('.recovery-owner-')) return false;
+    const beforeArchive = runs.get(interruptedTransfer, id);
+    assert.equal(beforeArchive.session_id, session, 'the ownership CAS precedes every archive');
+    assert.equal(beforeArchive.owner_resume_history.at(-1).file_lock_cleanup.locks.length, 2);
+    return ++archives === 2;
+  }, () => {
+    assert.throws(() => runs.resumeOwner(interruptedTransfer, id, originalOptions), { code: 'owner-resume-file-lock-cleanup-pending' });
+  });
+  assert.equal(archives, 2);
+  assert.deepEqual(lockImages(interruptedTransfer), [original[1]]);
+  const partialEvidence = fs.readdirSync(evidenceDir(interruptedTransfer));
+  assert.equal(partialEvidence.length, 1);
+  const archivedFile = path.join(evidenceDir(interruptedTransfer), partialEvidence[0]);
+  assert.deepEqual(fs.readFileSync(archivedFile), original[0].bytes);
+  assert.throws(() => runs.ensureStepRun(interruptedTransfer, id, 'codex'), { code: 'owner-resume-file-lock-cleanup-pending' });
+  const refusedBegin = request({ unit: 'execute-task/T02', idempotency_key: 'stopped-lock-cleanup-refuses-begin' });
+  assert.throws(() => controller.begin(interruptedTransfer, refusedBegin, options),
+    { code: 'owner-resume-file-lock-cleanup-required' });
+  assert(!fs.existsSync(lease.leaseFile(interruptedTransfer, refusedBegin.unit)), 'pending cleanup prevents a new worker lease');
+
+  const recoveryView = runs.inspectOwnerResume(interruptedTransfer, id, { hostRuntime: 'codex' });
+  assert.equal(recoveryView.status, 'same-owner-file-lock-cleanup-required');
+  assert.deepEqual(recoveryView.required_attestations, ['workspace-quiescent']);
+  untouched(interruptedTransfer, originalOptions, 'owner-resume-snapshot-changed');
+  const retry = { hostRuntime: 'codex', confirmWorkspaceQuiescent: true, expectedRecordSha256: recoveryView.record_sha256 };
+  assert.throws(() => runs.updateWith(interruptedTransfer, id, () => ({ owner_resume_history: [] })),
+    { code: 'owner-resume-file-lock-cleanup-pending' });
+  assert.throws(() => runs.remove(interruptedTransfer, id), { code: 'owner-resume-file-lock-cleanup-pending' });
+  assert.equal(recordHash(interruptedTransfer), recoveryView.record_sha256);
+  runs.add(interruptedTransfer, { id: 'M002', kind: 'milestone', session_id: 'independent-ended-run', active: false, last_heartbeat: 1 });
+  assert.deepEqual(runs.cleanupStale(interruptedTransfer, 1), ['M002']);
+  assert.equal(recordHash(interruptedTransfer), recoveryView.record_sha256, 'independent stale cleanup keeps the pending transfer');
+  const importedCleanupTarget = ownerFixture('codex', 'stopped-lock-imported-cleanup');
+  const importedHistory = runs.get(interruptedTransfer, id).owner_resume_history;
+  const importedTargetBefore = recordHash(importedCleanupTarget);
+  const injected = spawnSync(process.execPath, [path.join(__dirname, 'forge-runs.js'), '--update', id,
+    '--observed-owner', '--host-runtime', 'codex', '--json', JSON.stringify({ owner_resume_history: importedHistory }),
+    '--cwd', importedCleanupTarget], { encoding: 'utf8', env: process.env, windowsHide: true });
+  assert.notEqual(injected.status, 0);
+  assert.match(injected.stderr, /owner-resume-file-lock-authority-required/);
+  assert.equal(recordHash(importedCleanupTarget), importedTargetBefore);
+  identity('foreign');
+  try {
+    const inspection = runs.inspectOwnerResume(interruptedTransfer, id, { hostRuntime: 'codex' });
+    assert.equal(inspection.status, 'transfer-required');
+    assert.equal(inspection.file_lock_cleanup_pending, true);
+    assert.deepEqual(inspection.required_attestations, ['owner-stopped', 'workspace-quiescent']);
+    untouched(interruptedTransfer, retry, 'owner-resume-owner-stop-attestation-required');
+  }
+  finally { identity(); }
+  const remainder = path.join(lockDir(interruptedTransfer), original[1].name);
+  const newLock = { ...JSON.parse(original[1].bytes.toString()), owner_token: 'different-live-lock', renewed_at: Date.now() };
+  fs.writeFileSync(remainder, JSON.stringify(newLock));
+  untouched(interruptedTransfer, retry, 'owner-resume-file-lock-cleanup-pending');
+  assert.deepEqual(JSON.parse(fs.readFileSync(remainder)), newLock, 'replay never archives a replacement');
+  assert.deepEqual(fs.readdirSync(evidenceDir(interruptedTransfer)), partialEvidence);
+  fs.writeFileSync(remainder, original[1].bytes);
+
+  const recovered = spawnSync(process.execPath, [path.join(__dirname, 'forge-runs.js'), '--resume-owner', id,
+    '--expected-record-sha256', recoveryView.record_sha256, '--confirm-workspace-quiescent', '--observed-owner',
+    '--confirm-owner-stopped', '--host-runtime', 'codex', '--cwd', interruptedTransfer],
+  { encoding: 'utf8', windowsHide: true, env: { ...process.env, CODEX_THREAD_ID: 'foreign-thread' } });
+  assert.equal(recovered.status, 0, recovered.stderr);
+  const recoveredRecord = JSON.parse(recovered.stdout).record;
+  assert.equal(recoveredRecord.session_id, 'foreign-thread');
+  assert.equal(recoveredRecord.owner_resume_history.length, 2, 'each stopped owner has exactly one transfer');
+  assert.equal(recoveredRecord.owner_resume_history[0].file_lock_cleanup, undefined);
+  assert.deepEqual(recoveredRecord.owner_resume_history[0].archived_file_locks, original.map(entry => sha(entry.bytes)));
+  assert.equal(recoveredRecord.owner_resume_history[1].previous_session_sha256, sha(session));
+  assert.equal(recoveredRecord.owner_resume_history[1].file_lock_cleanup, undefined);
+  assert.deepEqual(recoveredRecord.pending_questions, [{ id: 'retained-lock-question', status: 'pending', question: 'keep this record' }]);
+  assert.deepEqual(fs.readdirSync(lockDir(interruptedTransfer)), []);
+  assert.equal(fs.readdirSync(evidenceDir(interruptedTransfer)).length, 2);
+  assert.deepEqual(fs.readFileSync(archivedFile), original[0].bytes);
+  identity('foreign');
+  try { assert.equal(runs.ensureStepRun(interruptedTransfer, id, 'codex').session_id, 'foreign-thread'); }
+  finally { identity(); }
+  console.log('PASS #621 exact stopped-owner locks, all-lock preflight, pre-CAS refusal and replay after partial post-CAS archival');
+
   const debris=negativeFixture('transaction-debris');fs.writeFileSync(path.join(controller.transactionDir(debris),'unknown.tmp'),'unknown');
   untouched(debris,resumeOptions(debris),'owner-resume-transactions-unknown');
   const noBoundary=setup('prior-legacy-with-binding');runs.update(noBoundary,id,{owner_session_source:'CODEX_THREAD_ID',active:false});

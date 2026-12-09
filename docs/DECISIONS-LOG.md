@@ -1322,3 +1322,15 @@ The opt-in Windows profile starts the signed Codex App Server suspended inside a
 The keeper authenticates each publication process by its native identity. It serializes publication epochs and identity-checked moves of the scoped mutexes and lease. Immutable plans are addressed by digest, so a stopped publisher cannot reserve a plan without a native pin. The live Doctor can reconcile a committed owner transfer, verify the registry alias and retire only the exact packages left by an earlier publisher.
 
 The keeper has a three-minute initial enrollment window for the recovery publisher and a one-hour total limit after the tree exits once a publisher authenticates. Shutdowns that also end the keeper use the separate boot-bound administrative procedure. Attempts from before enrollment cannot retroactively obtain this proof.
+
+## 2026-12-09 — Resume a stopped owner with expired file locks (#621)
+
+An active run with a retained claim can keep the expired locks of its stopped owner session. The normal owner transfer now inventories those exact locks under their guards. In the same registry update that transfers ownership, it saves the inventory and the cleanup operation identity. The original locks remain in place until the new ownership record is committed.
+
+The new owner can retry pending cleanup using a fresh run snapshot and observed workspace quiescence. If that owner has also stopped, a subsequent owner can finish the pending cleanup and take ownership after attesting both facts. Each move preserves the exact original bytes in a deterministic archive. A changed lock stops cleanup, and an archived member is recognized on replay. New units wait until cleanup finishes. The tests cover refusal before the registry write, a failure during the second archive, and recovery from another session with one archive already present.
+
+## 2026-12-09 — Publish returned plans on a resumed native slice (#623)
+
+A resumed planner can confirm that the existing plans already satisfy the current inputs. The native invocation now asks for the complete slice and task plan contents and uses the plan artifact receipt to publish them. The receipt binds the returned bytes to the original invocation and the exact controller begin. The owner checks that the planner made no direct changes to the slice, validates its returned plans and publishes the active plan generation, including when the plans are unchanged.
+
+The regression exercises the supervised invocation on both host adapters, a byte-identical result, a changed task plan, a refused direct write, and retained publication replay. An earlier started publisher still requires its own original evidence for recovery.

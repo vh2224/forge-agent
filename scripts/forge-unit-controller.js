@@ -47,7 +47,7 @@ const TIME_ADMISSION_CODES = Object.freeze(['time-unit-not-admitted', 'time-task
   'time-task-dependency-unknown', 'time-task-dependency-cycle', 'time-task-identity-ambiguous', 'time-roadmap-selection-missing',
   'time-review-disabled-incompatible', 'time-review-mode-unknown']);
 const REASON_CODES = Object.freeze([
-  'selected', 'no-next-unit', 'prefs-invalid', 'transaction-pending',
+  'selected', 'no-next-unit', 'prefs-invalid', 'transaction-pending', 'owner-resume-file-lock-cleanup-required',
   'lease-required', 'lease-owner-mismatch', 'transition-committed',
   'already-committed', 'handoff-ready', 'boundary-missing', 'unit-incomplete', 'decomposition-verification-required',
   'boundary-not-transferable', 'lease-active', 'invalid-request',
@@ -1982,6 +1982,9 @@ function beginInside(cwd, request, options, extra = {}) {
   const hostRuntime = forgeRuntime.normalizeHostRuntime(input.host_runtime === undefined ? input.hostRuntime : input.host_runtime);
   const key = transactionKey(input, 'begin', unit);
   const existing = lookupRecord(cwd, 'transaction', key);
+  if (!existing && forgeRuns.get(cwd, input.milestone)?.owner_resume_history?.at(-1)?.file_lock_cleanup) {
+    throw new ControllerError('owner-resume-file-lock-cleanup-required', 'finish the stopped-owner transfer before starting a unit');
+  }
   if (input.question_resume_from !== undefined) {
     const origin = serialBoundary && readPauseOrigin(cwd, input.question_resume_from);
     if (origin?.kind !== 'question' || origin.paused.milestone !== input.milestone || origin.paused.unit.key !== unit.key
