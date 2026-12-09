@@ -54,6 +54,7 @@ function liveAuthority({ assertAuthority, attestStoppedWriter, readPendingQuesti
 // Static relative-import reachability inside one code root. Bounded, no
 // execution and no module resolution beyond literal relative specifiers.
 const STEM = /\.(?:[cm]?[jt]sx?)$/;
+const SELF_TEST = /(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 function reaches(rootPath, fromRelative, targetRelative) {
   const target = targetRelative.replace(STEM, ''), seen = new Set([fromRelative]);
   let frontier = [fromRelative];
@@ -172,10 +173,13 @@ function reviewed(state, challenge, review) {
           || !native().isObservedTestLine(verification.result.checks[item.check_index], line)) fail('sidecar-artifact-advisory-evidence-unobserved');
       let test;
       try { test = roots.resolvePath(state.contract, item.test_path, { legacy: state.contract.code_roots.length === 1 }); } catch { fail('sidecar-artifact-advisory-test-invalid'); }
-      if (test.root_id !== q.root_id || test.path === q.path || !line.includes(path.posix.basename(test.path))) fail('sidecar-artifact-advisory-test-unnamed');
+      // A test-file artifact is its own witness: the observed named line of that
+      // same test file proves it ran; no import graph can reach a test file.
+      const selfTest = test.root_id === q.root_id && test.path === q.path && SELF_TEST.test(q.path);
+      if (test.root_id !== q.root_id || test.path === q.path && !selfTest || !line.includes(path.posix.basename(test.path))) fail('sidecar-artifact-advisory-test-unnamed');
       const testFile = path.resolve(root.path, test.path);
       if (roots.key(fs.realpathSync.native(testFile)) !== roots.key(testFile)) fail('sidecar-artifact-advisory-source-link');
-      if (!reaches(root.path, test.path, q.path)) fail('sidecar-artifact-advisory-test-unrelated');
+      if (!selfTest && !reaches(root.path, test.path, q.path)) fail('sidecar-artifact-advisory-test-unrelated');
       return { check_index: item.check_index, stdout_line: line, test_path: roots.qualified(test), test_sha256: hash(readStable(testFile, MAX_SOURCE)) };
     });
     if (new Set(evidence.map(e => JSON.stringify([e.check_index, e.stdout_line]))).size !== evidence.length) fail('sidecar-artifact-advisory-review-binding');
