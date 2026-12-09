@@ -8,6 +8,55 @@ const { git } = require('./forge-git-process');
 const { readBoundedStableFile } = require('./forge-autonomy-sources');
 const fail = () => { throw Object.assign(new Error('delivery-source-policy-unproven'), { code: 'delivery-source-policy-unproven' }); };
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const SVN_SOURCE_LIMIT = 256;
+const SVN_SOURCE_BYTES = 8 * 1024 * 1024;
+const literalSource = value => typeof value === 'string' && value.length <= 1024 && !/[\\:\x00-\x1f*?\[\]]/.test(value)
+  && value.split('/').every(part => part && part !== '.' && part !== '..' && !/^\.(?:git|svn|gsd)$/i.test(part));
+
+function captureSvnSources(root, snapshot, declared) {
+  if (snapshot.vcs !== 'svn' || !declared?.length) return;
+  const state = snapshot.svn_state;
+  if (!state?.coverage?.complete || !Array.isArray(state.baseline?.inventory) || !Array.isArray(state.entries)) fail();
+  const key = require('./forge-code-roots').key;
+  const dirty = new Set(snapshot.pre_dirty.map(row => key(row.path)));
+  const trackedFiles = new Set(state.baseline.inventory.filter(row => row.kind === 'file').map(row => key(row.path)));
+  const observed = new Map(state.entries.map(row => [key(row.path), row]));
+  // SVN's strict census folds Windows path casing. Keep the case used by the
+  // plan for the evidence identifier and use the physical key for membership.
+  const paths = [...new Map(declared.filter(file => literalSource(file) && !dirty.has(key(file)) && trackedFiles.has(key(file)))
+    .map(file => [key(file), file])).values()].sort();
+  if (paths.length > SVN_SOURCE_LIMIT) fail();
+  let remaining = SVN_SOURCE_BYTES;
+  const files = paths.map(relative => {
+    const absolute = path.join(root, relative);
+    const result = readBoundedStableFile(absolute, remaining, { expectedReal: absolute });
+    if (result.error || result.stat.nlink !== 1) fail();
+    remaining -= result.buffer.length;
+    const row = observed.get(key(relative));
+    const hash = crypto.createHash('sha256').update(result.buffer).digest('hex');
+    if (row?.kind !== 'file' || row.status?.item !== 'normal' || row.hash !== hash) fail();
+    return { path: relative, hash };
+  });
+  if (!files.length) return;
+  const body = { schema_version: 1, revision: snapshot.start_sha, workspace_sha256: digest(snapshot.pre_dirty), files };
+  return { ...body, sha256: digest(body) };
+}
+
+function readSvnSources(envelope) {
+  const { sha256, ...body } = envelope.svn_source_bindings || {};
+  if (Object.keys(body).sort().join() !== 'files,revision,schema_version,workspace_sha256'
+      || body.schema_version !== 1 || !/^\d+(?::\d+)?$/.test(body.revision || '') || body.revision !== envelope.revision
+      || body.workspace_sha256 !== digest(envelope.workspace) || sha256 !== digest(body)
+      || !Array.isArray(body.files) || !body.files.length || body.files.length > SVN_SOURCE_LIMIT) fail();
+  const key = require('./forge-code-roots').key;
+  const dirty = new Set(envelope.workspace.map(row => key(row.path))), bindings = new Map();
+  for (const row of body.files) {
+    if (!row || Object.keys(row).sort().join() !== 'hash,path' || !literalSource(row.path)
+        || dirty.has(key(row.path)) || bindings.has(key(row.path)) || !/^[a-f0-9]{64}$/.test(row.hash || '')) fail();
+    bindings.set(key(row.path), row.hash);
+  }
+  return bindings;
+}
 function ignoredInventory(root) {
   try {
     const paths = git(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', '.',
@@ -104,4 +153,4 @@ function irrelevantRule(rule, pattern) {
   if (!a || !b || [a,b].some(value => value.split('/').some(part => !part || part === '.' || part === '..'))) return false;
   return a !== b && !a.startsWith(b + '/') && !b.startsWith(a + '/');
 }
-module.exports = { capture, irrelevantRule };
+module.exports = { capture, captureSvnSources, readSvnSources, irrelevantRule };

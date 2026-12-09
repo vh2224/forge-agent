@@ -238,7 +238,10 @@ function verifyDirtyUnchanged(preview, bundle) {
   const dirty = current.entries.filter((entry) => IN_FLIGHT_KINDS.includes(entry.kind)
     && inScope(entry.path.replace(/\\/g, '/'), preview.scope));
   const expected = bundle ? bundle.manifest.entries : [];
-  const key = (entry) => `${entry.path}\0${entry.kind}\0${entry.code}`;
+  const key = (entry) => {
+    const name = process.platform === 'win32' ? entry.path.replace(/\\/g, '/') : entry.path;
+    return `${name}\0${entry.kind}\0${entry.code}`;
+  };
   if (dirty.length !== expected.length || dirty.map(key).sort().join('\n') !== expected.map(key).sort().join('\n')) {
     throw new Error('dirty-scope-drift');
   }

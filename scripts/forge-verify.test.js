@@ -17,7 +17,7 @@
 
 'use strict';
 
-const { parsePlanVerify } = require('./forge-verify.js');
+const { parsePlanVerify, runVerificationGate } = require('./forge-verify.js');
 
 // ── Test runner boilerplate (mirrors forge-verifier.test.js) ──────────────────
 
@@ -106,6 +106,48 @@ test('quoted string value is unquoted', () => {
   assertEqual(parsePlanVerify(fm('verify: "npm test"')), 'npm test', 'double-quoted');
   assertEqual(parsePlanVerify(fm("verify: 'npm test'")), 'npm test', 'single-quoted');
 });
+
+test('double-quoted YAML decodes shell quotes and keeps Windows path separators', () => {
+  const command = 'node check.cjs --out "C:\\folder with spaces\\snapshot"';
+  const scalar = JSON.stringify(command);
+  assertEqual(parsePlanVerify(fm('verify: ' + scalar)), command, 'single-line scalar');
+  assertEqual(parsePlanVerify(fm('verify: [' + scalar + ', npm test]')), command + ' && npm test', 'inline item');
+  assertEqual(parsePlanVerify(fm('verify:\n  - ' + scalar + '\n  - npm test')), command + ' && npm test', 'block item');
+  assertEqual(parsePlanVerify(fm("verify: '" + command + "'")), command, 'literal single-quoted scalar');
+});
+
+test('double-quoted YAML does not turn literal control escapes into command delimiters', () => {
+  assertEqual(parsePlanVerify(fm('verify: "node check.cjs\\nnode next.cjs"')),
+    'node check.cjs\\nnode next.cjs', 'literal newline escape');
+});
+
+test('verification runs a YAML-quoted command with one space-containing argument', () => {
+  const command = 'node -e "if (process.argv[1] !== \'path with spaces\') process.exit(17)" "path with spaces"';
+  const planVerify = parsePlanVerify(fm('verify: ' + JSON.stringify(command)));
+  const result = runVerificationGate({ cwd: __dirname, taskPlanVerify: planVerify });
+  assertEqual(result.checks.length, 1, 'one command selected');
+  assertEqual(result.checks[0].exitCode, 0, 'shell receives the intact argument without literal quotes');
+});
+
+test('single-quoted YAML decodes doubled apostrophes in commands', () => {
+  const command = 'node check.cjs --match "cliente\'s branch" --path "C:\\folder with spaces"';
+  const scalar = "'" + command.replaceAll("'", "''") + "'";
+  assertEqual(parsePlanVerify(fm('verify: ' + scalar)), command, 'single-line scalar');
+  assertEqual(parsePlanVerify(fm('verify: [' + scalar + ', npm test]')), command + ' && npm test', 'inline item');
+  assertEqual(parsePlanVerify(fm('verify:\n  - ' + scalar + '\n  - npm test')), command + ' && npm test', 'block item');
+  const unquoted = command + ' --strict';
+  assertEqual(parsePlanVerify(fm('verify: ' + unquoted)), unquoted, 'unquoted shell command');
+});
+
+test('verification runs a single-quoted YAML command containing JavaScript literals', () => {
+  const command = 'node -e "if (process.argv[1] !== \'path with spaces\') process.exit(17)" "path with spaces"';
+  const scalar = "'" + command.replaceAll("'", "''") + "'";
+  const planVerify = parsePlanVerify(fm('verify: ' + scalar));
+  const result = runVerificationGate({ cwd: __dirname, taskPlanVerify: planVerify });
+  assertEqual(result.checks.length, 1, 'one command selected');
+  assertEqual(result.checks[0].exitCode, 0, 'shell receives valid JavaScript and an intact argument');
+});
+
 
 console.log('parsePlanVerify — inline array');
 

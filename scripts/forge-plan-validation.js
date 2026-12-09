@@ -1696,10 +1696,18 @@ function assertDecompositionPause(cwd, scope, parentSha256) {
 function assertTaskNotCompleted(cwd, collected, scope, id) {
   const line = listedTaskLines(collected.slice_plan.content).find(row => row.id === id);
   const records = milestoneTransactions(cwd, scope.milestone), unitKey = `execute-task/${id}`;
-  const completed = (line && line.checked) || records.some(record => record.action === 'complete'
+  const completed = (line && line.checked && !pausedLegacyContainer()) || records.some(record => record.action === 'complete'
     && record.phase === 'committed' && record.unit.key === `execute-task/${id}` && isObject(record.result) && record.result.status === 'succeeded'
     && completedInSlice(record));
   if (completed) refuse('plan-mutation-task-completed', `${id} is completed; amend-writes amends only a task that has not completed`, { task_id: id });
+  function pausedLegacyContainer() {
+    const chain = readMutationChain(physicalMutationOwner(cwd), scope.milestone, scope.slice);
+    const intent = chain.records.find(row => row.kind === 'intent' && row.operation === 'decompose'
+      && row.parent_task_id === id && chain.records[row.sequence]?.kind === 'admission');
+    if (!intent) return false;
+    const mutation = readDecompositionAdmission(cwd, mutationRefOf(intent));
+    return require('./forge-unit-controller').hasPausedLegacyParent(cwd, mutation);
+  }
   function completedInSlice(completion) {
     // Completion may advance active_slice. Attribute the task to its unique durable
     // begin, using the same lineage fields as the controller's scopedCompletion.
@@ -2007,7 +2015,42 @@ function readDecompositionAdmission(cwd, mutationRef) {
 
 // ── Exports ───────────────────────────────────────────────────────────────────
 
-function admittedDecompositions(cwd, scope) {
+// A legacy correction can use a later, canonical writes-only amendment without
+// substituting that amendment for the original decomposition admission.
+function legacyCorrectionPlan(cwd, mutation, originalPlan) {
+  const { milestone, slice, parent_task_id: task } = mutation;
+  const owner = physicalMutationOwner(cwd), chain = readMutationChain(owner, milestone, slice);
+  const current = readOwnerTaskPlan(cwd, { milestone, slice, task });
+  const original = typeof originalPlan === 'string' ? withoutDecomposed(originalPlan) : null;
+  if (current.status !== 'ok' || typeof original !== 'string'
+      || sha256(Buffer.from(original, 'utf8')) !== mutation.parent_plan_sha256) {
+    refuse('plan-mutation-parent-altered', 'the original decompose parent is not preserved');
+  }
+  const originalDigest = sha256(Buffer.from(originalPlan, 'utf8'));
+  if (current.sha256 === originalDigest) return { plan_sha256: current.sha256, amendment_sha256: null };
+
+  const amendment = chain.records.find(row => row.kind === 'intent' && row.operation === 'amend-writes'
+    && row.changed_task_ids.length === 1 && row.changed_task_ids[0] === task
+    && row.before.task_plans.some(entry => entry.id === task && entry.sha256 === originalDigest)
+    && chain.records.slice(0, row.sequence - 1).some(admission => admission.record_sha256 === mutation.admission_sha256));
+  const admitted = amendment && chain.records[amendment.sequence];
+  // Compare the unmodified text as well as the admitted semantic declaration.
+  // This narrow path supports explicit list-form writes only.
+  const writes = /^(writes:[ \t]*\r?\n)(?:[ \t]+-[^\r\n]*\r?\n)+/m;
+  const beforeWrites = writes.exec(originalPlan), afterWrites = writes.exec(current.content);
+  if (admitted?.kind !== 'admission' || admitted.operation !== 'amend-writes'
+      || !admitted.evidence.source.task_plans.some(entry => entry.id === task && entry.sha256 === current.sha256)
+      || !beforeWrites || !afterWrites
+      || originalPlan.replace(writes, '$1') !== current.content.replace(writes, '$1')) {
+    refuse('plan-mutation-parent-altered', 'legacy correction requires the exact admitted writes amendment');
+  }
+  if (assertSliceGeneration(cwd, { milestone, slice }).status !== 'current') {
+    refuse('plan-mutation-parent-altered', 'legacy correction amendment is not in the current plan generation');
+  }
+  return { plan_sha256: current.sha256, amendment_sha256: admitted.record_sha256 };
+}
+
+function admittedDecompositions(cwd, scope, options = {}) {
   const input = scopeOf(scope, ['owner', 'milestone', 'slice'], ['milestone', 'slice']), owner = physicalMutationOwner(cwd);
   const chain = readMutationChain(owner, input.milestone, input.slice), out = [];
   for (const intent of chain.records.filter(row => row.kind === 'intent' && row.operation === 'decompose')) {
@@ -2015,8 +2058,13 @@ function admittedDecompositions(cwd, scope) {
     const current = readOwnerTaskPlan(cwd, { milestone: input.milestone, slice: input.slice, task: intent.parent_task_id });
     const prior = intent.before.task_plans.find(row => row.id === intent.parent_task_id);
     const restored = current.status === 'ok' ? withoutDecomposed(current.content) : null;
-    if (!prior || restored === null || sha256(Buffer.from(restored, 'utf8')) !== prior.sha256) refuse('plan-mutation-parent-altered', 'admitted decompose parent changed');
-    out.push(readDecompositionAdmission(cwd, mutationRefOf(intent)));
+    const admission = readDecompositionAdmission(cwd, mutationRefOf(intent));
+    if (!prior || restored === null || sha256(Buffer.from(restored, 'utf8')) !== prior.sha256) {
+      if (current.status !== 'ok' || options.legacyCorrectionPlanMatches?.(admission, current.sha256) !== true) {
+        refuse('plan-mutation-parent-altered', 'admitted decompose parent changed');
+      }
+    }
+    out.push(admission);
   }
   return deepFreeze(out);
 }
@@ -2024,7 +2072,8 @@ function admittedDecompositions(cwd, scope) {
 module.exports = {
   REQUIREMENT, REQUIREMENT_SHA256, MAX_PLAN_BYTES, TRANSACTION_FIELDS, CODES,
   isScopeSegment: safeId, // the one milestone/slice segment grammar an enrollment can carry
-  validateNewSlicePlan, validateSlicePlanStructure, collectOwnerSlicePlan, readOwnerTaskPlan, buildPlanGeneration, verifyPlanGeneration,
+  validateNewSlicePlan, validateSlicePlanStructure, collectOwnerSlicePlan, readOwnerTaskPlan, buildPlanGeneration,
+  verifyPlanGeneration, legacyCorrectionPlan,
   planGenerationIntegrity, buildPlanValidation, verifyPlanValidation, semanticDigest, assertCurrentGeneration,
   classifySliceGeneration, assertSliceGeneration,
   MUTATION_OPERATIONS, beginOwnerPlanMutation, finishOwnerPlanMutation, inspectOwnerPlanMutations, readDecompositionAdmission, admittedDecompositions,

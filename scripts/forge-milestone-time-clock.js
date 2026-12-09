@@ -222,6 +222,15 @@ function capturedSourceHash(options, envelope, relative, root, required) {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entries[0].hash)) fail('delivery-current-source-binding-missing');
     return entries[0].hash;
   }
+  const isSvn = options.executionContract?.code_roots.some(row => row.id === envelope.root_id && row.vcs === 'svn');
+  if (isSvn && envelope.svn_source_bindings) {
+    cache.svnSources ||= new WeakMap();
+    if (!cache.svnSources.has(envelope)) {
+      cache.svnSources.set(envelope, require('./forge-delivery-source-policy').readSvnSources(envelope));
+    }
+    const captured = cache.svnSources.get(envelope).get(require('./forge-code-roots').key(relative));
+    if (captured) return captured;
+  }
   if (options[ENDPOINT_REMOVALS]?.has(relative) && !required(relative)
       && revisionSourceMode(options, codeRoot, envelope.revision, relative) === null) return null;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(envelope.revision)) fail('delivery-current-source-binding-missing');
