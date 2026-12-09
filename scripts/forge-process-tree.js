@@ -1784,6 +1784,9 @@ function proveDescendantsStopped(input = {}) {
 }
 
 const RETAINED_KEYS = ['owner', 'request_sha256', 'receipt_sha256', 'claim_sha256', 'begin_key', 'begin_sha256', 'coordination_generation'];
+const REVIEW_FIX_RETAINED_DIGESTS = ['request_sha256', 'receipt_sha256', 'claim_sha256', 'admission_identity_sha256',
+  'reset_sha256', 'worker_profile_sha256'];
+const REVIEW_FIX_RETAINED_KEYS = ['profile', 'owner', ...REVIEW_FIX_RETAINED_DIGESTS];
 
 function retainedFailure() {
   const error = new ProcessTreeError('process-tree-custody-failed');
@@ -1794,18 +1797,29 @@ function retainedFailure() {
 function retainedScope({ recordFile, binding, roots, retainedOrigin }) {
   if (!path.isAbsolute(recordFile) || !validBinding(binding) || !Array.isArray(roots) || roots.length === 0
       || roots.some(root => typeof root !== 'string' || !path.isAbsolute(root))
-      || !retainedOrigin || Object.keys(retainedOrigin).length !== RETAINED_KEYS.length
+      || !retainedOrigin || typeof retainedOrigin !== 'object') retainedFailure();
+  const reviewFix = binding.unit.startsWith('review-fix/');
+  const scopeKeys = reviewFix ? REVIEW_FIX_RETAINED_KEYS : RETAINED_KEYS;
+  if (reviewFix) {
+    // Review-fix has an admission and reset state of its own. A fake execution
+    // BEGIN or unit lease cannot establish its retained process scope.
+    if (!closedKeys(retainedOrigin, scopeKeys) || retainedOrigin.profile !== 'svn-review-fix-v1'
+        || !/^review-fix\/[^/\0]+$/.test(binding.unit) || binding.lease_generation !== null
+        || !REVIEW_FIX_RETAINED_DIGESTS.every(key => nonzeroSha(retainedOrigin[key]))) retainedFailure();
+  } else if (Object.keys(retainedOrigin).length !== RETAINED_KEYS.length
       || RETAINED_KEYS.some(key => !Object.hasOwn(retainedOrigin, key))
       || typeof retainedOrigin.begin_key !== 'string' || !retainedOrigin.begin_key || retainedOrigin.begin_key.length > 256
       || typeof retainedOrigin.coordination_generation !== 'string' || !retainedOrigin.coordination_generation
       || retainedOrigin.coordination_generation.length > 256
-      || typeof retainedOrigin.owner !== 'string' || !path.isAbsolute(retainedOrigin.owner)
-      || !['request_sha256', 'receipt_sha256', 'claim_sha256', 'begin_sha256'].every(key => HEX64.test(retainedOrigin[key]))) retainedFailure();
+      || !['request_sha256', 'receipt_sha256', 'claim_sha256', 'begin_sha256'].every(key => HEX64.test(retainedOrigin[key]))) {
+    retainedFailure();
+  }
+  if (typeof retainedOrigin.owner !== 'string' || !path.isAbsolute(retainedOrigin.owner)) retainedFailure();
   const physical = roots.map(root => fs.realpathSync.native(root).toLowerCase());
   if (fs.realpathSync.native(retainedOrigin.owner).toLowerCase() !== physical[0]) retainedFailure();
   validateTargets([recordFile], roots);
   return digest({ record: recordKey(recordFile), roots: physical, binding: canonicalBinding(binding),
-    scope: Object.fromEntries(RETAINED_KEYS.map(key => [key, key === 'owner' ? physical[0] : retainedOrigin[key]])) });
+    scope: Object.fromEntries(scopeKeys.map(key => [key, key === 'owner' ? physical[0] : retainedOrigin[key]])) });
 }
 
 function createRetainedEnrollment(input) {

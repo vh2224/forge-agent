@@ -434,7 +434,11 @@ function captureMultiAttemptSnapshot(repoRoots, options = {}) {
  * Capture START_SHA + the pre-dirty snapshot and write BOTH in ONE atomic write.
  * @returns {object} the written state
  */
-function initState(stateFile, { cwd, attempt, repoRoots, executionContract, svnReviewScope }) {
+function initState(stateFile, { cwd, attempt, repoRoots, executionContract, svnReviewScope, captureSvnReview }) {
+  if (captureSvnReview && (!['scoped', 'whole'].includes(captureSvnReview) || !svnReviewScope
+      || executionContract || repoRoots?.length !== 1)) {
+    throw new Error('isolated single-root SVN review scope required');
+  }
   if (executionContract) {
     const roots = require('./forge-code-roots');
     const contract = roots.validateContract(executionContract, { revalidate: true });
@@ -460,7 +464,8 @@ function initState(stateFile, { cwd, attempt, repoRoots, executionContract, svnR
     writeJsonAtomic(stateFile, state);
     return state;
   }
-  const snapshot = captureAttemptSnapshot(cwd, { attemptId: attempt, svnReviewScope });
+  const snapshot = captureAttemptSnapshot(cwd, { attemptId: attempt,
+    svnReviewScope: captureSvnReview === 'whole' ? undefined : svnReviewScope });
   const state = {
     attempt: attempt == null ? 1 : attempt,
     start_sha: snapshot.start_sha,
@@ -470,7 +475,12 @@ function initState(stateFile, { cwd, attempt, repoRoots, executionContract, svnR
     code_dir: snapshot.code_dir,
     transient_retry_count: 0,
     vcs: snapshot.vcs,
+    ...(captureSvnReview ? { svn_state: snapshot.svn_state } : {}),
   };
+  if (captureSvnReview) {
+    if (!snapshot.svn_state || !vcs.validateSvnStrictSnapshot(snapshot.svn_state)) throw new Error('strict SVN review snapshot required');
+    return state;
+  }
   writeJsonAtomic(stateFile, state);
   return state;
 }

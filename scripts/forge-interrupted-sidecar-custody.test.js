@@ -19,9 +19,13 @@ const ZERO = '0'.repeat(64);
 const PROOF_SHA_FIELDS = ['record_sha256', 'journal_sha256', 'binding_sha256', 'retained_origin_sha256'];
 const EPOCH_BINDING = Object.freeze({ operation_sha256: digest('exact publication operation'), actor_sha256: digest('exact publication actor') });
 
-function inputs(lab) {
+function inputs(lab, reviewFix = false) {
   const owner = path.join(lab, 'owner'), code = path.join(lab, 'code');
   const resultFile = path.join(lab, 'attempt');
+  if (reviewFix) return { binding: { ...binding, unit: 'review-fix/S01', lease_generation: null }, resultFile,
+    recordFile: resultFile + '.process-tree.jsonl', roots: [owner, code], retainedOrigin: { profile: 'svn-review-fix-v1', owner,
+      request_sha256: 'b'.repeat(64), receipt_sha256: 'c'.repeat(64), claim_sha256: 'd'.repeat(64),
+      admission_identity_sha256: 'e'.repeat(64), reset_sha256: 'f'.repeat(64), worker_profile_sha256: '9'.repeat(64) } };
   return { binding, resultFile, recordFile: resultFile + '.process-tree.jsonl', roots: [owner, code],
     retainedOrigin: { owner, request_sha256: 'b'.repeat(64), receipt_sha256: 'c'.repeat(64),
       claim_sha256: 'd'.repeat(64), begin_key: 'fixture-begin-614', begin_sha256: 'e'.repeat(64),
@@ -123,9 +127,9 @@ async function coordinator(lab, producerMode = null) {
   await delay(60000);
 }
 
-async function heldCoordinator(lab, holdMode) {
+async function heldCoordinator(lab, holdMode, reviewFix = false) {
   const preparation = await prepare(lab);
-  const attempt = tree.startAttemptTree({ ...inputs(lab), preparation, command: process.execPath, args: [__filename, 'worker', lab],
+  const attempt = tree.startAttemptTree({ ...inputs(lab, reviewFix), preparation, command: process.execPath, args: [__filename, 'worker', lab],
     retainedProducer: true, holdForProducer: true, options: { cwd: lab, stdio: 'ignore', windowsHide: true, env: {} } });
   const exited = new Promise(resolve => attempt.child.on('close', resolve));
   attempt.child.on('error', error => process.stderr.write(String(error.code || error) + '\n'));
@@ -263,7 +267,7 @@ function sendFixtureWire(preparation, enrolled, frame, peer) {
 
 async function recover(lab, readMode) {
   const preparation = await prepare(lab);
-  const proof = tree.proveRetainedDescendantsStopped({ ...inputs(lab), preparation });
+  const proof = tree.proveRetainedDescendantsStopped({ ...inputs(lab, readMode === 'recover-review-fix'), preparation });
   const answer = { status: proof.status, evidence: proof.evidence };
   if (proof.status === 'stopped') {
     const repeated = tree.assertDescendants(proof.handle);
@@ -344,15 +348,15 @@ async function producerMain(producerMode) {
   }
 }
 
-async function heldMain(holdMode) {
+async function heldMain(holdMode, reviewFix = false) {
   if (process.platform !== 'win32') return console.log('SKIP Windows native retained Job Object required');
   const temp = fs.realpathSync.native(os.tmpdir());
   const lab = fs.realpathSync.native(fs.mkdtempSync(path.join(temp, 'forge-614-native-custody-')));
   assert.equal(path.dirname(lab), temp);
-  const description = inputs(lab);
+  const description = inputs(lab, reviewFix);
   for (const directory of description.roots) fs.mkdirSync(directory);
   const preparation = await prepare(lab);
-  const owned = cp.spawn(process.execPath, [__filename, 'coordinator-hold-' + holdMode, lab],
+  const owned = cp.spawn(process.execPath, [__filename, reviewFix ? 'coordinator-hold-review-fix' : 'coordinator-hold-' + holdMode, lab],
     { cwd: lab, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
   const exited = new Promise(resolve => owned.once('close', resolve));
   let stderr = '', original = null;
@@ -400,6 +404,27 @@ async function heldMain(holdMode) {
     assert.equal(fs.existsSync(path.join(lab, 'running.json')), didRelease);
     if (didRelease) assert.equal(tree.readRetainedProducerHead(stopped.handle).rows, holdMode === 'stop' ? 2 : 1);
     else assert.throws(() => tree.readRetainedProducerHead(stopped.handle), { code: 'process-tree-custody-unproved' });
+    if (reviewFix) {
+      const inspect = (overrides = {}) => tree.proveRetainedDescendantsStopped({ ...description, ...overrides, preparation });
+      for (const field of ['request_sha256', 'receipt_sha256', 'claim_sha256', 'admission_identity_sha256', 'reset_sha256', 'worker_profile_sha256']) {
+        assert.equal(inspect({ retainedOrigin: { ...description.retainedOrigin, [field]: WRONG } }).status, 'unknown', field);
+      }
+      assert.equal(inspect({ retainedOrigin: { ...description.retainedOrigin, profile: 'unrecognized-profile' } }).status, 'unknown');
+      assert.equal(inspect({ retainedOrigin: { ...description.retainedOrigin, begin_key: 'borrowed-execute-begin' } }).status, 'unknown');
+      assert.equal(inspect({ retainedOrigin: inputs(lab).retainedOrigin }).status, 'unknown');
+      assert.equal(inspect({ binding: { ...description.binding, lease_generation: 3 } }).status, 'unknown');
+      assert.equal(inspect({ binding }).status, 'unknown');
+      const foreign = path.join(lab, 'foreign');
+      fs.mkdirSync(foreign);
+      assert.equal(inspect({ roots: [description.roots[0], foreign] }).status, 'unknown');
+      assert.equal(inspect({ retainedOrigin: { ...description.retainedOrigin, owner: foreign } }).status, 'unknown');
+      const fresh = JSON.parse(cp.execFileSync(process.execPath, [__filename, 'recover-review-fix', lab], {
+        cwd: lab, encoding: 'utf8', windowsHide: true, timeout: 20000 }));
+      assert.equal(fresh.status, 'stopped');
+      assert.deepEqual(PROOF_SHA_FIELDS.map(field => fresh.evidence[field]), PROOF_SHA_FIELDS.map(field => stopped.evidence[field]));
+      assert.equal(tree.proveDescendantsStopped(description).status, 'unknown');
+      console.log('PASS SVN review-fix identity binds admission, reset, worker profile and physical roots through exact held custody');
+    }
     console.log('PASS native suspended producer startup ' + holdMode + ' and exact worker lifecycle');
   } finally {
     if (owned.exitCode === null && owned.signalCode === null) owned.kill();
@@ -673,7 +698,10 @@ async function main(late = true) {
     originalPeer = { pid: initialJournal[0].supervisor_pid, created: initialJournal[0].supervisor_created };
     const enrollments = fs.readdirSync(path.join(lab, 'ForgeInterruptedSidecar-v1'));
     assert.equal(enrollments.length, 1);
-    assert.match(enrollments[0], /^[a-f0-9]{64}\.dpapi$/);
+    const physical = description.roots.map(root => fs.realpathSync.native(root).toLowerCase());
+    const legacyScope = digest({ record: description.recordFile.toLowerCase(), roots: physical, binding: description.binding,
+      scope: { ...description.retainedOrigin, owner: physical[0] } });
+    assert.equal(enrollments[0], `${legacyScope}.dpapi`, 'the historical execute-task scope digest stays byte-compatible');
     assert.equal(inspect().status, 'alive');
     assert.equal(inspect({ retainedOrigin: { ...description.retainedOrigin, receipt_sha256: 'f'.repeat(64) } }).status, 'unknown');
     assert.equal(inspect({ retainedOrigin: { ...description.retainedOrigin, coordination_generation: 'different-lock' } }).status, 'unknown');
@@ -762,12 +790,14 @@ async function main(late = true) {
 
 const work = mode === 'coordinator' ? coordinator(directory) : mode === 'worker' ? worker(directory)
   : mode === 'coordinator-confirmed' || mode === 'coordinator-pending' ? coordinator(directory, mode.slice('coordinator-'.length))
+  : mode === 'coordinator-hold-review-fix' ? heldCoordinator(directory, 'release', true)
   : ['coordinator-hold-release', 'coordinator-hold-loss', 'coordinator-hold-timeout', 'coordinator-hold-stop'].includes(mode)
     ? heldCoordinator(directory, mode.slice('coordinator-hold-'.length))
-  : mode === 'grandchild' ? delay(55000) : ['recover', 'readpins', 'readproducer'].includes(mode) ? recover(directory, mode)
+  : mode === 'grandchild' ? delay(55000) : ['recover', 'readpins', 'readproducer', 'recover-review-fix'].includes(mode) ? recover(directory, mode)
   : mode === 'test-producer' ? producerMain('confirmed') : mode === 'test-producer-pending' ? producerMain('pending')
+  : mode === 'test-hold-review-fix' ? heldMain('release', true)
   : ['test-hold-release', 'test-hold-loss', 'test-hold-timeout', 'test-hold-stop'].includes(mode) ? heldMain(mode.slice('test-hold-'.length))
   : ['epoch-candidate', 'epoch-competitor', 'epoch-retry'].includes(mode) ? epochCandidate(directory, mode)
   : mode === 'test-publication-epoch' ? epochMain()
-  : main(mode !== 'test-active');
+  : main(mode !== 'test-active').then(() => mode === undefined && process.platform === 'win32' ? heldMain('release', true) : undefined);
 work.catch(error => { console.error(error); process.exitCode = 1; });

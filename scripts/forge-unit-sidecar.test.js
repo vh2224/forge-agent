@@ -2302,38 +2302,96 @@ async function reviewFixSvnScopedState() {
   } finally { xllm.runFix = originalRunFix; vcs.captureDirty = originalCapture; lab.cleanup(); }
 }
 
-async function reviewFixSvnInterruptedRecovery() {
+async function reviewFixSvnInterruptedRecovery(profile = 'legacy') {
   const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
   const recovery = require('./forge-attempt-recovery'), roots = require('./forge-code-roots'), runs = require('./forge-runs');
   const xllm = require('./forge-xllm'), originalRunFix = xllm.runFix;
+  const launched = profile.startsWith('launch-'), prelaunch = profile.startsWith('pre-launch'), whole = profile.endsWith('-whole');
+  if (whole && process.platform !== 'win32') return;
   if (!require('./forge-svn-lab').hasSvnToolchain()) {
     console.log('SKIP interrupted review-fix SVN diagnostics: svn and svnadmin are required'); return;
   }
   const lab = require('./forge-code-roots.test').fixture('svn');
+  let privateChannel, successorChannel, reservationMarker;
   try {
     const reviewFile = path.join(lab.owner, '.gsd/milestones/M001/slices/S01/S01-REVIEW.md');
     fs.mkdirSync(path.dirname(reviewFile), { recursive: true });
     fs.writeFileSync(reviewFile, '# Review\n\n### R1 — bug\n- **Veredito:** CONCEDED\n');
     fs.writeFileSync(path.join(lab.owner, '.gsd/milestones/M001/M001-ROADMAP.md'), '# Roadmap\n\n- [ ] **S01: Work** `depends:[]`\n');
     fs.writeFileSync(path.join(lab.owner, '.gsd/forge-prefs.jsonc'), JSON.stringify({ tier_models: Object.fromEntries(
-      ['light', 'standard', 'heavy', 'max'].map(tier => [tier, ['claude-sonnet-5', 'gpt-6-sol']])) }));
-    const contract = roots.singleContract(lab.owner, lab.a), runId = 'fixture-svn-review';
+      ['light', 'standard', 'heavy', 'max'].map(tier => [tier,
+        launched && whole ? ['claude-sonnet-5', 'claude-opus-4-8', 'gpt-6-sol'] : ['claude-sonnet-5', 'gpt-6-sol']])) }));
+    const contract = roots.singleContract(lab.owner, lab.a), runId = profile === 'legacy' ? 'fixture-svn-review' : 'M001';
     const claim = { schema_version: 2, generation: crypto.randomUUID(), execution_contract: contract,
       paths: [{ root_id: contract.primary_root_id, path: 'same.txt' }] };
     runs.add(lab.owner, { id: runId, kind: 'milestone', session_id: 'fixture', write_claim: claim });
     const request = resolveContext({ unitType: 'review-fix', milestoneId: 'M001', sliceId: 'S01', cwd: lab.a, contextRoot: lab.owner,
       resultFile: path.join(lab.dir, 'interrupted-svn-review.json'), workflowId: 'fixture', dispatchId: 'fix-svn-interrupted',
       constraints: { auto_commit: false }, execution_contract: contract, runId, claim, gates: { claim: 'proceed', security: 'not-applicable' },
+      ...(profile !== 'legacy' ? { pending_questions: [{ id: 'fixture-question', question: 'Continue the same correction?' }] } : {}),
       reviewFix: { boundary: 'slice', decision: 'proceed', claimPaths: ['same.txt'],
         items: [{ r: 'R1', path: 'same.txt', claim: 'broken', action: 'repair', verdict: { resolution: 'conceded', severity: 'high', reachable: 'yes', reproduced: 'yes', in_scope: 'yes' } }] } });
     const operatorFile = path.join(lab.a, 'operator.txt');
     fs.writeFileSync(operatorFile, 'preexisting local work\n');
-    const producer = require('node:child_process').spawnSync(process.execPath, ['-e', `
+    const command = require('./forge-code-roots.test').command;
+    if (profile !== 'legacy') command('svn', ['propset', 'forge:fixture', 'original', 'same.txt'], lab.a);
+    const runProducer = cutoff => require('node:child_process').spawnSync(process.execPath, ['-e', `
       const fs = require('node:fs');
-      require('./forge-xllm').runFix = async () => process.exit(91);
-      require('./forge-unit-sidecar').runUnitSidecar(JSON.parse(fs.readFileSync(0, 'utf8')))
+      const request = JSON.parse(fs.readFileSync(0, 'utf8'));
+      if (${whole}) {
+        const Module = require('node:module'), load = Module._load;
+        Module._load = function (name, parent, ...rest) {
+          if (name === './forge-review-fix-custody' && parent?.filename.endsWith('forge-unit-sidecar.js')) {
+            return { run: (_, receipt, assertLive, action) => { assertLive(); return action(); } };
+          }
+          return load.call(this, name, parent, ...rest);
+        };
+      }
+      if (process.argv[1] === 'before-receipt') {
+        const write = fs.writeFileSync;
+        fs.writeFileSync = (file, ...args) => {
+          if (file === request.resultFile + '.receipt.json') process.exit(92);
+          return write(file, ...args);
+        };
+      }
+      const sidecar = require('./forge-unit-sidecar');
+      require('./forge-xllm').runFix = async options => {
+        const startedAt = new Date().toISOString();
+        const beat = pid => fs.writeFileSync(options.resultFile, JSON.stringify({ status: 'running', protocol_version: 2,
+          pid, adapter_pid: process.pid, heartbeat_interval_ms: 15000, dispatch_id: options.dispatchId, input_tokens: 3,
+          token_method: 'heuristic-chars-4', start_sha: '1', started_at: startedAt, updated_at: startedAt }));
+        if (${profile !== 'legacy'}) beat(null);
+        if (${launched}) {
+          const launch = require('./forge-review-fix-prelaunch').markLaunch;
+          if (${whole}) launch(request, true);
+          else require('node:assert/strict').throws(() => launch(request, true), { code: 'review-fix-recovery-writable-coverage-incomplete' });
+          options.onBeforeSpawn();
+          beat(process.pid);
+        }
+        if (${prelaunch}) {
+          const assert = require('node:assert/strict');
+          const recover = () => sidecar.recoverUnitSidecar(request, {
+            stateFile: request.resultFile + '.recovery.json', receiptFile: request.resultFile + '.receipt.json',
+          });
+          await assert.rejects(recover(), { code: 'review-fix-recovery-coordinator-unproved' });
+          const originalKill = process.kill;
+          try {
+            process.kill = () => { throw Object.assign(new Error('fixture observation unavailable'), { code: 'EPERM' }); };
+            await assert.rejects(recover(), { code: 'review-fix-recovery-coordinator-unproved' });
+          } finally { process.kill = originalKill; }
+        }
+        process.exit(91);
+      };
+      sidecar.runUnitSidecar(request, { retainedReviewFixCustody: ${whole} })
         .catch(error => { console.error(error.code || error.message); process.exitCode = 1; });
-    `], { cwd: __dirname, input: JSON.stringify(request), encoding: 'utf8', timeout: 60000, windowsHide: true });
+    `, cutoff], { cwd: __dirname, input: JSON.stringify(request), encoding: 'utf8', timeout: 60000, windowsHide: true });
+    if (profile === 'pre-launch') {
+      const beforeReceipt = runProducer('before-receipt');
+      assert.strictEqual(beforeReceipt.status, 92, beforeReceipt.error?.message || beforeReceipt.stderr);
+      assert(!fs.existsSync(request.resultFile + '.receipt.json'));
+      assert(!fs.existsSync(request.resultFile + '.reset-state.json'));
+    }
+    const producer = runProducer('before-provider');
     assert.strictEqual(producer.status, 91, producer.error?.message || producer.stderr);
     const receiptFile = request.resultFile + '.receipt.json', stateFile = request.resultFile + '.recovery.json';
     const receipt = JSON.parse(fs.readFileSync(receiptFile));
@@ -2342,11 +2400,305 @@ async function reviewFixSvnInterruptedRecovery() {
     assert.strictEqual(require('./forge-surgical-reset').readState(receipt.reset_state_file).vcs, 'svn');
     let probeCalls = 0;
     xllm.runFix = async () => assert.fail('a diagnostic must not launch a sidecar');
-    const recover = () => sidecar.recoverUnitSidecar(request, { stateFile, receiptFile }, {
+    const recover = runtime => sidecar.recoverUnitSidecar(request, { stateFile, receiptFile }, {
       processProbe() { probeCalls += 1; return 'stopped'; }, invokeNative() { assert.fail('a diagnostic must not invoke a native worker'); },
+      ...runtime,
     });
     const original = [receiptFile, receipt.reset_state_file, reviewFile, path.join(lab.a, 'same.txt'), operatorFile,
       path.join(lab.owner, '.gsd/forge/events.jsonl')].map(file => [file, fs.readFileSync(file)]);
+    const heartbeat = profile !== 'legacy' ? fs.readFileSync(request.resultFile) : null;
+    if (profile !== 'legacy') {
+      assert.strictEqual(receipt.review_fix_prelaunch?.schema_version, 1);
+      privateChannel = receipt.review_fix_prelaunch.channel_file;
+      reservationMarker = path.join(path.dirname(privateChannel), `review-fix-reservation-${roots.digest(request.dispatchId)}.json`);
+      const alternateState = request.resultFile + '.alternate-recovery.json';
+      await assert.rejects(sidecar.recoverUnitSidecar(request, { stateFile: alternateState, receiptFile }),
+        { code: 'review-fix-recovery-state-target-invalid' });
+      assert(!fs.existsSync(alternateState));
+      const reset = require('./forge-surgical-reset');
+      const baseline = reset.readState(receipt.reset_state_file);
+      assert(require('./forge-vcs').validateSvnStrictSnapshot(baseline.svn_state));
+      assert.strictEqual(baseline.svn_state.coverage.scope,
+        whole ? 'all-local-descendants' : require('./forge-vcs').SVN_REVIEW_PROFILE);
+      const competing = { ...request, resultFile: path.join(lab.dir, 'competing-review.json') };
+      await assert.rejects(sidecar.runUnitSidecar(competing), { code: 'review-fix-recovery-admission-already-bound' });
+      assert(!fs.existsSync(competing.resultFile + '.receipt.json'));
+      if (launched) {
+        await assert.rejects(recover(), { code: 'review-fix-recovery-launch-possible', provider_called: 'unknown' });
+        const returnedFile = `${request.resultFile}.returned.json`;
+        const returned = Buffer.from(JSON.stringify({ version: 1, dispatch_id: request.dispatchId,
+          request_fingerprint: receipt.fingerprint, result: { status: 'done', items: [] },
+          trust: 'transport-normalized; unit-validation-pending' }));
+        fs.writeFileSync(returnedFile, returned, { flag: 'wx' });
+        const bound = Buffer.from(JSON.stringify({ ...receipt, returned_response: {
+          version: 1, sha256: roots.digest(returned), bytes: returned.length, channel: 'resultFile.returned.json', unit_validation: 'pending',
+        } }));
+        fs.writeFileSync(receiptFile, bound);
+        await assert.rejects(recover(), { code: 'review-fix-recovery-returned-response-requires-replay', provider_called: 'unknown' });
+        assert(fs.readFileSync(receiptFile).equals(bound));
+        assert(fs.readFileSync(returnedFile).equals(returned));
+        fs.unlinkSync(returnedFile);
+        fs.writeFileSync(receiptFile, original[0][1]);
+        fs.writeFileSync(request.resultFile, JSON.stringify({ status: 'done' }));
+        await assert.rejects(recover(), { code: 'review-fix-recovery-returned-response-unbound' });
+        fs.writeFileSync(request.resultFile, heartbeat);
+        const competingWriter = request.resultFile + '.recovery-writer.json';
+        fs.writeFileSync(competingWriter, '{}', { flag: 'wx' });
+        await assert.rejects(recover(), { code: 'review-fix-recovery-competing-attempt' });
+        fs.unlinkSync(competingWriter);
+        const Module = require('node:module'), load = Module._load;
+        const terminalFile = request.resultFile + '.review-fix-interrupted-stopped.json';
+        const proof = { handle: Object.freeze({}), rootReleased: true, originSha256: 'a'.repeat(64) };
+        let observation = 'active', checks = 0;
+        const fakeCustody = {
+          observe: async (originalRequest, originalReceipt, receiptSha) => {
+            assert.strictEqual(originalRequest.dispatchId, request.dispatchId);
+            assert.strictEqual(originalReceipt.recovery_identity_sha256, receipt.recovery_identity_sha256);
+            assert.strictEqual(receiptSha, roots.digest(original[0][1]));
+            if (observation === 'active') {
+              throw Object.assign(new Error('fixture keeper still sees an active writer'), {
+                code: 'review-fix-custody-writers-active', provider_called: 'unknown',
+              });
+            }
+            if (observation === 'changed-receipt') fs.writeFileSync(receiptFile, JSON.stringify({ ...receipt, fixture_race: true }));
+            if (observation === 'changed-heartbeat') {
+              fs.writeFileSync(request.resultFile, JSON.stringify({ ...JSON.parse(heartbeat), updated_at: '2026-12-10T00:00:00Z' }));
+            }
+            return proof;
+          },
+          recheck: seen => {
+            assert.strictEqual(seen, proof);
+            assert(require('./forge-owner-transport-window').currentPublicationGuard(lab.owner, true));
+            checks += 1;
+            return { status: 'stopped', evidence: { active: observation === 'changed-writers' ? 1 : 0, root_released: true } };
+          },
+        };
+        try {
+          Module._load = function (name, parent, ...rest) {
+            if (name === './forge-review-fix-custody' && path.basename(parent?.filename || '') === 'forge-review-fix-prelaunch.js') {
+              return fakeCustody;
+            }
+            return load.call(this, name, parent, ...rest);
+          };
+          await assert.rejects(recover(), { code: 'review-fix-custody-writers-active', provider_called: 'unknown' });
+          observation = 'changed-receipt';
+          await assert.rejects(recover(), { code: 'review-fix-recovery-original-proof-unavailable' });
+          fs.writeFileSync(receiptFile, original[0][1]);
+          observation = 'changed-heartbeat';
+          await assert.rejects(recover(), { code: 'review-fix-recovery-original-proof-unavailable' });
+          fs.writeFileSync(request.resultFile, heartbeat);
+          observation = 'changed-writers';
+          await assert.rejects(recover(), { code: 'review-fix-custody-stop-unproved' });
+          observation = 'stopped';
+          command('svn', ['propset', 'forge:fixture', 'changed', 'same.txt'], lab.a);
+          await assert.rejects(recover(), { code: 'review-fix-recovery-baseline-changed' });
+          command('svn', ['propset', 'forge:fixture', 'original', 'same.txt'], lab.a);
+          if (whole) {
+            try {
+              fs.writeFileSync(operatorFile, 'out-of-claim change after interrupted launch');
+              await assert.rejects(recover(), { code: 'review-fix-recovery-baseline-changed' });
+            } finally { fs.writeFileSync(operatorFile, original[4][1]); }
+          }
+          assert(!fs.existsSync(terminalFile));
+          assert.deepStrictEqual(await recover(), { action: 'review-fix-interrupted-stopped', original_phase: 'started',
+            dispatch_id: request.dispatchId, receipt_sha256: roots.digest(original[0][1]), provider_called: 'unknown', already_closed: false,
+            ...(!whole ? { reason_code: 'review-fix-recovery-writable-coverage-incomplete' } : {}) });
+          const disposed = fs.readFileSync(terminalFile);
+          assert.strictEqual(JSON.parse(disposed).custody_origin_sha256, proof.originSha256);
+          assert.strictEqual(JSON.parse(disposed).heartbeat_sha256, roots.digest(heartbeat));
+          assert.strictEqual((await recover()).already_closed, true);
+          assert(fs.readFileSync(terminalFile).equals(disposed));
+          assert.strictEqual(checks, 3);
+          assert(!fs.existsSync(stateFile), 'a stopped disposition alone grants no recovery');
+
+          if (!whole) {
+            const insufficient = await recover({ recoveryAuthorization: { reference: 'fixture:incomplete-writable-coverage', adapter: {
+              readStandingAuthorization() { assert.fail('scoped release cannot enter recovery authorization'); },
+            } } });
+            assert.strictEqual(insufficient.reason_code, 'review-fix-recovery-writable-coverage-incomplete');
+            assert(!fs.existsSync(stateFile));
+          } else {
+            const authorization = recovery.createAuthority(reference => ({
+              reference, status: 'resolved', answer: 'authorize', resolved_at: new Date().toISOString(),
+            }));
+            let revoked = false;
+            const reference = 'fixture:review-fix-stopped';
+            const runtime = { activeCapabilities: { available: true, tool: 'spawn_agent', source: 'fixture',
+              models: ['gpt-6-sol'], reasoning_efforts: [request.route.effort], fork_turns: ['none'] },
+            recoveryAuthorization: { reference, adapter: {
+              readStandingAuthorization() { if (revoked) throw Object.assign(new Error('revoked'), { code: 'recovery-authorization-revoked' }); return {}; },
+              issueRecoveryException: (ref, scope) => authorization.issue(ref, scope),
+            } } };
+            const answers = [{ id: 'fixture-question', answer: 'Continue' }];
+            const follow = (extra = {}, input = {}) => sidecar.recoverUnitSidecar(request, { stateFile, receiptFile, ...input }, { ...runtime, ...extra });
+            assert.strictEqual((await follow()).action, 'pending-questions');
+            const onlyOriginal = { ...runtime.recoveryAuthorization, adapter: { ...runtime.recoveryAuthorization.adapter,
+              issueRecoveryException: (ref, scope) => authorization.issue(ref, { ...scope, routes: [recovery.routeKey(request.route)] }),
+            } };
+            const exhausted = await follow({ recoveryAuthorization: onlyOriginal }, { answers });
+            assert.deepStrictEqual([exhausted.action, exhausted.reason_code], ['stop', 'recovery-candidates-exhausted']);
+            const withoutNative = await follow({ activeCapabilities: { available: false } });
+            assert.deepStrictEqual([withoutNative.action, withoutNative.reason_code], ['stop', 'recovery-candidates-exhausted']);
+            assert(withoutNative.rejected.some(row => row.reason_code === 'review-fix-recovery-successor-custody-required'));
+            assert.strictEqual(JSON.parse(fs.readFileSync(stateFile)).reservations?.length || 0, 0);
+            const handoff = await follow();
+            assert.strictEqual(handoff.action, 'invoke');
+            assert.strictEqual(handoff.original_provider_called, 'unknown');
+            assert.strictEqual(handoff.route.model_resolved, 'gpt-6-sol');
+            assert.strictEqual(handoff.route.effort, request.route.effort);
+            assert.strictEqual(handoff.route.tier, request.route.tier);
+            assert.strictEqual(handoff.result.action, 'invoke-native');
+            const reservationBytes = fs.readFileSync(stateFile);
+            const marker = JSON.parse(fs.readFileSync(reservationMarker));
+            assert.strictEqual(marker.receipt_sha256, roots.digest(original[0][1]));
+            assert.strictEqual(marker.state_sha256, roots.digest(reservationBytes));
+            assert.strictEqual(marker.reservation_sha256, handoff.reservation_sha256);
+            try {
+              fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(reservationBytes), reservations: [] }));
+              await assert.rejects(follow(), { code: 'review-fix-recovery-competing-attempt' });
+            } finally { fs.writeFileSync(stateFile, reservationBytes); }
+            let calls = 0;
+            const worker = async (next, binding, guard) => {
+              calls += 1;
+              assert.strictEqual(next.reviewFixRecoveryOf, request.dispatchId);
+              assert.strictEqual(binding.args.model, 'gpt-6-sol');
+              const fix = require('./forge-review-fix').prepareNativeReviewFix({ ...next, vcs: 'svn' });
+              assert.strictEqual(fix.admission.recovery_of, request.dispatchId);
+              // The native successor may change its claim after admission. Its
+              // post-write authority continues checking the original immutable proof.
+              const claimedFile = path.join(lab.a, 'same.txt');
+              try { fs.writeFileSync(claimedFile, 'fixture correction'); guard.assertAuthority(); }
+              finally { fs.writeFileSync(claimedFile, original[3][1]); }
+              return { status: 'done' };
+            };
+            const refusedAtEntry = async code => {
+              const rejected = await handoff.result.invoke(worker);
+              assert.deepStrictEqual([rejected.ok, rejected.reason_code, rejected.provider_called], [false, code, false]);
+            };
+            observation = 'changed-writers';
+            await refusedAtEntry('review-fix-custody-stop-unproved');
+            observation = 'stopped';
+            revoked = true;
+            await refusedAtEntry('recovery-authorization-revoked');
+            revoked = false;
+            command('svn', ['propset', 'forge:fixture', 'changed', 'same.txt'], lab.a);
+            await refusedAtEntry('review-fix-recovery-baseline-changed');
+            command('svn', ['propset', 'forge:fixture', 'original', 'same.txt'], lab.a);
+            assert.strictEqual(calls, 0);
+            assert.strictEqual((await handoff.result.invoke(worker)).ok, true);
+            await refusedAtEntry('review-fix-recovery-already-entered');
+            await assert.rejects(follow(), { code: 'review-fix-recovery-competing-attempt' });
+            assert.strictEqual(calls, 1);
+            const record = JSON.parse(fs.readFileSync(stateFile));
+            assert.strictEqual(record.reservations.length, 1);
+            assert.strictEqual(record.reservations[0].route_key, recovery.routeKey(handoff.route));
+            assert.strictEqual(record.attempts[0].provider_called, 'unknown');
+            assert.strictEqual(record.attempts[0].receipt_sha256, roots.digest(original[0][1]));
+            assert.strictEqual(record.pending_questions[0].status, 'resolved');
+            assert(fs.readFileSync(terminalFile).equals(disposed));
+          }
+        } finally { Module._load = load; }
+        const bytes = fs.readFileSync(privateChannel);
+        fs.writeFileSync(privateChannel, bytes.subarray(0, bytes.indexOf(10) + 1));
+        await assert.rejects(recover(), { code: 'review-fix-recovery-launch-possible', provider_called: 'unknown' });
+      } else {
+        for (const changed of [{ route: { ...receipt.route, model_resolved: 'gpt-6-sol' } }, { input_pending_questions: [] }]) {
+          fs.writeFileSync(receiptFile, JSON.stringify({ ...receipt, ...changed }));
+          await assert.rejects(recover(), { code: 'review-fix-recovery-original-proof-unavailable' });
+        }
+        fs.writeFileSync(receiptFile, original[0][1]);
+        fs.writeFileSync(receipt.reset_state_file, JSON.stringify({ ...baseline, attempt: 'foreign-attempt' }));
+        await assert.rejects(recover(), { code: 'review-fix-recovery-original-proof-unavailable' });
+        fs.writeFileSync(receipt.reset_state_file, original[1][1]);
+        command('svn', ['propset', 'forge:fixture', 'changed', 'same.txt'], lab.a);
+        await assert.rejects(recover(), { code: 'review-fix-recovery-baseline-changed' });
+        command('svn', ['propset', 'forge:fixture', 'original', 'same.txt'], lab.a);
+        const returnedFile = `${request.resultFile}.returned.json`;
+        fs.writeFileSync(returnedFile, 'retained output', { flag: 'wx' });
+        await assert.rejects(recover(), { code: 'review-fix-recovery-returned-response-unbound' });
+        fs.unlinkSync(returnedFile);
+        assert.deepStrictEqual(await recover(), { action: 'review-fix-prelaunch-closed', original_phase: 'started',
+          dispatch_id: request.dispatchId, receipt_sha256: roots.digest(original[0][1]), provider_called: false, already_closed: false });
+        assert.strictEqual((await recover()).already_closed, true);
+      }
+      assert.strictEqual(probeCalls, 0, 'a caller callback never decides pre-launch closure');
+      if (prelaunch) assert(!fs.existsSync(stateFile));
+      for (const [file, bytes] of original) assert.deepStrictEqual(fs.readFileSync(file), bytes, path.basename(file));
+      assert.deepStrictEqual(runs.get(lab.owner, runId).write_claim, claim);
+      if (heartbeat) assert(fs.readFileSync(request.resultFile).equals(heartbeat));
+      else assert(!fs.existsSync(request.resultFile));
+      if (prelaunch) {
+        const authorize = recovery.createAuthority(reference => ({
+          reference, status: 'resolved', answer: 'authorize', resolved_at: new Date().toISOString(),
+        }));
+        const runtime = { recoveryAuthorization: { reference: 'fixture:pre-launch', adapter: {
+          readStandingAuthorization: () => ({}), issueRecoveryException: (reference, scope) => authorize.issue(reference, scope),
+        } } };
+        const answer = [{ id: 'fixture-question', answer: 'Yes' }];
+        const follow = answers => sidecar.recoverUnitSidecar(request, { stateFile, receiptFile, answers }, runtime);
+        let calls = 0, wrapped = 0, custodySuccessor;
+        xllm.runFix = async options => {
+          calls += 1;
+          assert(options.dispatchId.startsWith(request.dispatchId + '-recovery-'));
+          assert.strictEqual(options.model, request.route.model_resolved);
+          options.onBeforeSpawn();
+          if (whole) {
+            assert.strictEqual(wrapped, 1, 'whole pre-launch recovery keeps the original launch profile');
+            assert.strictEqual(fs.readFileSync(successorChannel, 'utf8').trim().split('\n').length, 1);
+            require('./forge-review-fix-prelaunch').markLaunch(custodySuccessor, true);
+          }
+          const reservationBytes = fs.readFileSync(stateFile);
+          const committed = JSON.parse(fs.readFileSync(reservationMarker));
+          assert.strictEqual(committed.receipt_sha256, roots.digest(original[0][1]));
+          assert.strictEqual(committed.state_sha256, roots.digest(reservationBytes));
+          try {
+            fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(reservationBytes), reservations: [] }));
+            await assert.rejects(follow(answer), { code: 'review-fix-recovery-competing-attempt' });
+          } finally { fs.writeFileSync(stateFile, reservationBytes); }
+          return { status: 'done', summary: 'fixture', items: [{ r: 'R1', outcome: 'skipped', verified: false }],
+            verified_paths: [], files_changed: [], pre_dirty: [], vcs: 'svn' };
+        };
+        assert.strictEqual((await follow()).action, 'pending-questions');
+        // Recovery can stop after recording the interruption and before saving the input questions.
+        fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(stateFile)), pending_questions: [] }));
+        assert.strictEqual((await follow()).action, 'pending-questions');
+        assert.strictEqual(calls, 0);
+        let successor;
+        const Module = require('node:module'), load = Module._load;
+        try {
+          if (whole) Module._load = function (name, parent, ...rest) {
+            if (name === './forge-review-fix-custody' && path.basename(parent?.filename || '') === 'forge-unit-sidecar.js') {
+              return { run(next, started, assertLive, action) {
+                wrapped += 1;
+                custodySuccessor = next;
+                successorChannel = started.review_fix_prelaunch.channel_file;
+                assert.strictEqual(next.reviewFixRecoveryOf, request.dispatchId);
+                const nextState = require('./forge-surgical-reset').readState(started.reset_state_file);
+                assert.strictEqual(nextState.svn_state.coverage.scope, 'all-local-descendants');
+                assertLive();
+                return action();
+              } };
+            }
+            return load.call(this, name, parent, ...rest);
+          };
+          successor = await follow(answer);
+        } finally { Module._load = load; }
+        assert.strictEqual(successor.action, 'invoke', successor.reason_code);
+        assert.strictEqual(successor.result.status, 'done');
+        assert.strictEqual(calls, 1);
+        const state = JSON.parse(fs.readFileSync(stateFile));
+        assert.strictEqual(state.reservations.length, 1);
+        assert.strictEqual(state.attempts[0].provider_called, false);
+        assert.strictEqual(state.attempts[0].receipt_sha256, roots.digest(original[0][1]));
+        assert.strictEqual(state.pending_questions[0].status, 'resolved');
+        const events = fs.readFileSync(path.join(lab.owner, '.gsd/forge/events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+        assert.strictEqual(events.filter(event => event.event === 'review-fix-admission' && event.decision === 'admitted').length, 1);
+        assert(fs.readFileSync(receiptFile).equals(original[0][1]));
+        assert(fs.readFileSync(receipt.reset_state_file).equals(original[1][1]));
+      }
+      console.log(`PASS interrupted SVN review-fix profile: ${profile}`);
+      return;
+    }
     await assert.rejects(recover(), { code: 'review-fix-recovery-state-missing' });
     assert.strictEqual(probeCalls, 0);
     assert(!fs.existsSync(stateFile));
@@ -2378,7 +2730,13 @@ async function reviewFixSvnInterruptedRecovery() {
     assert.deepStrictEqual(runs.get(lab.owner, runId).write_claim, claim);
     assert(!fs.existsSync(request.resultFile));
     console.log('PASS interrupted milestone review-fix SVN: named missing state and baseline, original receipt and local work preserved');
-  } finally { xllm.runFix = originalRunFix; lab.cleanup(); }
+  } finally {
+    xllm.runFix = originalRunFix;
+    if (privateChannel) fs.unlinkSync(privateChannel);
+    if (successorChannel) fs.unlinkSync(successorChannel);
+    if (reservationMarker && fs.existsSync(reservationMarker)) fs.unlinkSync(reservationMarker);
+    lab.cleanup();
+  }
 }
 
 async function reviewFixAdmissionContracts() {
@@ -2490,7 +2848,9 @@ async function runScenarios() {
     if (!selectedScenario || selectedScenario === '--review-fix-admission') await reviewFixAdmissionContracts();
     if (!selectedScenario || selectedScenario === '--review-fix-recovery') {for(const standalone of [false,true])for(const contractBearing of [false,true])await reviewFixRecoveryContracts(standalone,contractBearing);
       await reviewFixRecoveryContracts(false,true,true); await reviewFixSvnScopedState();}
-    if (!selectedScenario || ['--review-fix-recovery', '--review-fix-svn-interruption'].includes(selectedScenario)) await reviewFixSvnInterruptedRecovery();
+    if (!selectedScenario || ['--review-fix-recovery', '--review-fix-svn-interruption'].includes(selectedScenario)) {
+      for (const profile of ['legacy', 'pre-launch', 'launch-scoped', 'launch-whole', 'pre-launch-whole']) await reviewFixSvnInterruptedRecovery(profile);
+    }
     if (!selectedScenario || selectedScenario === '--delivery-publication-limits') await deliveryPublicationLimits();
     if (!selectedScenario || selectedScenario === '--recovery-contracts') await recoveryContracts();
     if (!selectedScenario || selectedScenario === '--pre-spawn-sidecar') await preSpawnRecoveryContracts();

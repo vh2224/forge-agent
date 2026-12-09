@@ -3099,6 +3099,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   let verificationSuccessor = null;
   let transportReturned = false;
   let partialFixResult = false;
+  let retainedReviewFixJoined = false;
   let recoveryReady = runtime.assertRecoveryReady;
   let resumedPublication;
   let resumedTransportEntered = false;
@@ -3142,6 +3143,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       // enrolled plan-slice generation of a milestone execute-task, immediately before spawn.
       if (transport.mode === 'execute') assertExecutionPlanGeneration(r, root);
       assertResumedLaunch();
+      if (r.unitType === 'review-fix' && r.reviewFixRecoveryOf !== undefined) runtime.assertRecoveryAuthority?.();
     } catch (refusal) {
       if ((admissionRefusal(refusal) || planGenerationRefusal(refusal)) && refusal.provider_called === false) packagingRefusal = refusal;
       throw refusal;
@@ -3891,9 +3893,15 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     ? require('./forge-claude-permissions').createPolicy({ seal: verificationSeal, contract: r.execution_contract, identity: verificationIdentity, cwd,
       ...memberViewOption }) : null;
   // Review-fix policy admission (last gate), then the reset state.
+  const reviewPrelaunch = fix && require('./forge-review-fix-prelaunch').eligible(r,
+    runtime[RETAINED_REVIEW_FIX_SUCCESSOR] === true)
+    ? require('./forge-review-fix-prelaunch') : null;
+  let reviewPrelaunchPreparation;
   if (fix) {
     admitReviewFix(r, loc, fix, { root, dispatchId });
-    createReviewFixResetState(fix, { dispatchId });
+    const captureSvnReview = reviewPrelaunch ? (runtime.retainedReviewFixCustody === true ? 'whole' : 'scoped') : undefined;
+    const resetState = createReviewFixResetState(fix, { dispatchId, captureSvnReview });
+    if (reviewPrelaunch) reviewPrelaunchPreparation = reviewPrelaunch.prepare(r, fix.brief.identity, fix.stateFile, resetState);
   }
   // Issue 343 U0c: a new milestone plan-slice attempt records the owner's requirement
   // marker in its started receipt; an invalid begin enrollment refuses before any receipt.
@@ -3907,7 +3915,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     ? require('./forge-request-retention').retain(r) : null;
   const startedAt = new Date().toISOString();
   // Exclusive creation arbitrates concurrent invocations of the same attempt.
-  const startedReceipt = writeStartedArtifactReceipt(r, root, fingerprint, receiptFile, {
+  const writeStarted = () => writeStartedArtifactReceipt(r, root, fingerprint, receiptFile, {
     phase: 'started', fingerprint, dispatch_id: dispatchId, before, started_at: startedAt,
     ...(retainedRequest ? { retained_request: retainedRequest } : {}),
     ...(retainInterruptedRequest ? { interrupted_sidecar_generation: custodyScope.retainedCoordinationGeneration() } : {}),
@@ -3919,8 +3927,10 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     input_pending_questions: r.pending_questions || [],
     request_fingerprint: r.preparationRequestFingerprint || null,
     preparation_identity: r.preparationIdentity || null,
+    ...(reviewPrelaunchPreparation ? { review_fix_prelaunch: reviewPrelaunchPreparation.origin } : {}),
     ...(fix ? { kind: 'review-fix', review_fix_identity: fix.brief.identity, reset_state_file: fix.stateFile,
       route_identity: routeIdentity(route, r.unitType), review_snapshot: fix.reviewSnapshot } : {}) });
+  const startedReceipt = reviewPrelaunchPreparation ? reviewPrelaunch.start(r, reviewPrelaunchPreparation, writeStarted) : writeStarted();
   resumedPublication = startedReceipt.resumed_publication_binding;
   await event('started', null, null, false, fix ? { boundary: loc.reviewFix.boundary, items_total: fix.items.length } : null);
   const dispatchEvent = require('./forge-dispatch-event').buildDispatchEvent({
@@ -3989,7 +3999,11 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
           && packaged.final_evidence.request?.status === 'observed') resumedTransportEntered = true;
       return observed;
     },
-    onBeforeSpawn: () => { admitFinalLaunch(); resumedTransportEntered = Boolean(resumedPublication); },
+    onBeforeSpawn: () => {
+      admitFinalLaunch();
+      if (reviewPrelaunch && runtime.retainedReviewFixCustody !== true) reviewPrelaunch.markLaunch(r);
+      resumedTransportEntered = Boolean(resumedPublication);
+    },
     hostRuntime: route.host_runtime, sidecarDeclared: true, model,
     effort: route.effort, timeoutSecs: ceilingFromRoute(route).seconds, resultFile, dispatchId,
     constraints: r.constraints || { auto_commit: false, deploy: false },
@@ -4504,9 +4518,16 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     } else if (transport.mode === 'fix') {
       // Scoped writing turn through the shared execute safety core. The worker
       // never commits; outside-claim, .gsd and a moved baseline are named failures.
-      enterTransport();
-      transportEntered = true;
-      result = await xllm.runFix({ ...options, brief: fix.brief, writableRoots: r.writableRoots });
+      const invokeFix = () => {
+        enterTransport();
+        transportEntered = true;
+        return xllm.runFix({ ...options, brief: fix.brief, writableRoots: r.writableRoots });
+      };
+      result = runtime.retainedReviewFixCustody === true
+        ? await require('./forge-review-fix-custody').run(r, startedReceipt, admitFinalLaunch, invokeFix,
+          runtime[RETAINED_REVIEW_FIX_SUCCESSOR] === true)
+        : await invokeFix();
+      retainedReviewFixJoined = runtime.retainedReviewFixCustody === true;
       transportReturned = true;
       partialFixResult = ['partial', 'blocked'].includes(result?.status);
       await preserveReturnedResponse(result);
@@ -4575,6 +4596,11 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       : (admissionRefusal(error) || planGenerationRefusal(error)) && transport.mode === 'execute' && providerCalled === false
         ? { possible_writes: false, reconciliation_required: false } : null;
     const phase = fix ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')).phase : null;
+    if (fix && runtime.retainedReviewFixCustody === true && !retainedReviewFixJoined && phase !== 'ready') {
+      // Keep the started receipt and retained channels for the independent
+      // custody observer. The owner cannot reset while a writer may be alive.
+      throw error;
+    }
     if (fix && phase !== 'ready') {
       // Only an attempt that never reached a durable validated result is reset;
       // a ready receipt keeps the worker's verified changes for replay. A refused
@@ -4687,9 +4713,9 @@ function admitReviewFix(request, loc, fix, context) {
 }
 
 function createReviewFixResetState(fix, context) {
-  require('./forge-surgical-reset').initState(fix.stateFile, { cwd: fix.cwd, attempt: context.dispatchId, repoRoots: fix.repoRoots,
+  return require('./forge-surgical-reset').initState(fix.stateFile, { cwd: fix.cwd, attempt: context.dispatchId, repoRoots: fix.repoRoots,
+    captureSvnReview: context.captureSvnReview,
     ...(fix.svnReviewScope ? { svnReviewScope: fix.svnReviewScope } : {}) });
-  return fix;
 }
 
 function reviewFixItemsTotal(request) {
@@ -4827,11 +4853,18 @@ function milestoneScopeMissing(request) {
   return request?.unitType === 'execute-task' && request.milestoneId
     && request.execution_contract && request.scope !== 'milestone';
 }
+
+const RETAINED_REVIEW_FIX_SUCCESSOR = Symbol('retained review-fix successor');
 function refuseMilestoneScope() {
   throw Object.assign(new Error('execution-request-scope-required'), { code: 'execution-request-scope-required', provider_called: false });
 }
 
 async function runUnitSidecar(request, runtime = {}) {
+  if (runtime.retainedReviewFixCustody === true
+      && (process.platform !== 'win32' || !require('./forge-review-fix-prelaunch').eligible(request,
+        runtime[RETAINED_REVIEW_FIX_SUCCESSOR] === true))) {
+    fail('review-fix-custody-profile-unsupported');
+  }
   if (runtime.retainedInterruptedCustody === true
       && (request?.scope !== 'milestone' || request.phase !== 'execute' || request.unitType !== 'execute-task'
         || request.route?.host_runtime !== 'claude' || request.route.worker_mode !== 'sidecar'
@@ -5048,6 +5081,15 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     asOriginal(executionRequest, () => validateRecoveryRequest(executionRequest, { verification: runtime.verification, nativeInvocation: request.route.worker_mode === 'native'
       ? require('./forge-native-invocation').buildNativeInvocation(nativeOptions(request.route)) : undefined }));
   }
+  let reviewFixPrelaunch;
+  if (canonical.unitType === 'review-fix') {
+    reviewFixPrelaunch = await require('./forge-review-fix-prelaunch').recover(executionRequest, recovery, () =>
+      validateRecoveryRequest(executionRequest, { verification: runtime.verification }));
+    if (reviewFixPrelaunch && (!(reviewFixPrelaunch.handle || reviewFixPrelaunch.stoppedHandle)
+        || !runtime.recoveryAuthorization && !recovery.exception)) {
+      return reviewFixPrelaunch.value;
+    }
+  }
   // Replay retains both authorities: the original must still be authorized
   // before the delivery helper opens its separate fresh successor scope.
   if (deliveryHelper) {
@@ -5056,6 +5098,8 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
   }
   if (runtime.artifactAdvisoryReview !== undefined) fail('artifact-advisory-replay-only');
   return require('./forge-attempt-recovery').recoverAttempt({ ...recovery, request,
+    reviewFixPrelaunch: reviewFixPrelaunch?.handle,
+    reviewFixStopped: reviewFixPrelaunch?.stoppedHandle,
     nativeJournalFile: runtime.nativeLifecycle?.journal?.file,
     ...(recovery.nativeRepackage ? { nativeRepackage: { ...recovery.nativeRepackage,
       nextJournalFile: runtime.nativeLifecycle?.journal?.file } } : {}),
@@ -5119,8 +5163,8 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     // recomputed here from the single source instead of trusting the argument.
     // The sixth argument is the recovery's single same-session resume (S05): only
     // a Claude sidecar route may carry it; runUnitSidecarCore revalidates the ref.
-    // The seventh argument (issue 440) is only passed by the opt-in abandonment branch: the
-    // admitted successor dispatch. It must be exactly derived from this parent by
+    // The seventh argument binds an admitted abandonment or stopped-review-fix
+    // successor. It must be exactly derived from this parent by
     // recoveryDispatchId; any other value is refused before the invocation.
     invoke: async (route, invocation, _ceiling, assertReady, reservationHash, resume, successor) => {
       if (resume != null && (route.worker_mode !== 'sidecar' || route.resolved_worker_engine !== 'claude')) fail('recovery-resume-route-invalid');
@@ -5212,10 +5256,11 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
         // phase adapters retain their existing public native outcome contract.
         const invokePhase = callback => {
           return require('./forge-native-invocation').invokeNative(nativeOptions(route), (args, binding, observer) => {
-            assertReady?.();
+            if (!assertReady?.enter) assertReady?.();
             asOriginal(routed, () => validateRecoveryRequest(routed, { verification: runtime.verification, nativeInvocation: binding }));
             require('./forge-milestone-time-admission').assertOwnerTransportEntry({ request: next, now: runtime.now });
             assertReady?.consumeInvocation?.(binding);
+            assertReady?.enter?.();
             return callback(next, { ...binding, args }, {
               assertAuthority: () => {
                 assertReady?.assertAuthority?.();
@@ -5239,7 +5284,12 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
         }
         return invoke(runtime.invokeNative);
       }
-      return asSuccessor(next, () => runUnitSidecar(next, { ...runtime, ...(assertReady?.appendOwnerEvent ? { assertRecoveryReady: assertReady } : {}) }));
+      return asSuccessor(next, () => runUnitSidecar(next, { ...runtime,
+        ...(reviewFixPrelaunch?.handle ? { retainedReviewFixCustody: reviewFixPrelaunch.preserveCustody === true,
+          [RETAINED_REVIEW_FIX_SUCCESSOR]: reviewFixPrelaunch.preserveCustody === true } : {}),
+        ...(reviewFixPrelaunch ? { assertRecoveryAuthority: assertReady } : {}),
+        ...(assertReady?.enter ? { assertRecoveryReady: assertReady.enter }
+          : assertReady?.appendOwnerEvent ? { assertRecoveryReady: assertReady } : {}) }));
     },
   });
 }
@@ -5288,12 +5338,14 @@ if (require.main === module) {
     if (!['--request', '--accept-native-memory'].includes(process.argv[2]) || !process.argv[3]) fail('request-file-required');
     const flags = process.argv.slice(4);
     const retainInterruption = flags.includes('--retain-interruption-custody');
-    if (flags.length && (!retainInterruption || process.argv[2] !== '--request' || flags.length !== 1)) {
+    const retainReviewFix = flags.includes('--retain-review-fix-custody');
+    if (flags.length && ((!retainInterruption && !retainReviewFix) || process.argv[2] !== '--request' || flags.length !== 1)) {
       fail('interrupted-sidecar-profile-unsupported');
     }
     const request = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
     return process.argv[2] === '--accept-native-memory' ? acceptNativeMemoryResult(request)
-      : runUnitSidecar(request, { announce, ...cliObservers(), retainedInterruptedCustody: retainInterruption });
+      : runUnitSidecar(request, { announce, ...cliObservers(), retainedInterruptedCustody: retainInterruption,
+        retainedReviewFixCustody: retainReviewFix });
   }).then(result => {
     process.stdout.write(`${JSON.stringify(result)}\n`);
   }).catch(error => { const retained = verificationFailureRef(error); if (retained) process.stderr.write(`[forge-verification-failure] ${JSON.stringify(retained)}\n`); process.stderr.write(`forge-unit-sidecar: ${error.code || 'sidecar-unit-failed'}\n`); process.exitCode = 1; });
