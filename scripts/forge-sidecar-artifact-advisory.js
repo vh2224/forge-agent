@@ -10,10 +10,11 @@
 // evidence is a `substantive` binding failed by a closed list of regex names are
 // eligible; every other unproven criterion refuses. Proof is structural existence
 // plus named lines actually observed in a passing sealed check of the same root,
-// whose named test statically reaches the artifact. Live owner callbacks and an
+// whose named test is the artifact itself or statically reaches it. Live owner callbacks and an
 // independent review adapter are required; imported JSON flags are never authority.
 // The original flags, plan, captures and source stay unchanged; no provider runs.
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
+const { stripVTControlCharacters } = require('node:util');
 const delivery = require('./forge-delivery'), roots = require('./forge-code-roots');
 
 const ADVISORY_REGEX_NAMES = new Set(['empty_function_body']);
@@ -21,6 +22,7 @@ const MAX_JSON = 8 * 1024 * 1024, MAX_SOURCE = 1024 * 1024, MAX_CRITERIA = 16, M
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const LIMIT = 'Flag heurística mantida visível; comportamento provado só por linhas nomeadas observadas em check selado aprovado da mesma raiz, com revisão independente; sem alegação de CI remoto ou UAT.';
 const EVIDENCE_LIMIT = 'Named line observed in a passing sealed local check whose named test statically reaches the artifact; independent review; no remote CI or UAT claim.';
+const SELF_TEST_LIMIT = 'Passing line for the exact artifact test file observed in a sealed local check; independent review; no remote CI or UAT claim.';
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -54,6 +56,20 @@ function liveAuthority({ assertAuthority, attestStoppedWriter, readPendingQuesti
 // Static relative-import reachability inside one code root. Bounded, no
 // execution and no module resolution beyond literal relative specifiers.
 const STEM = /\.(?:[cm]?[jt]sx?)$/;
+const SELF_TEST = /(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
+function namesPassingTestFile(check, line, relative) {
+  const displayed = typeof check.stdout === 'string' ? check.stdout.split(/\r?\n/) : [];
+  // Truncation inserts a marker after a byte prefix that can end mid-line.
+  if (displayed.at(-1) === '…[truncated]' && displayed.at(-2) === line && !displayed.slice(0, -2).includes(line)
+      && !native().isObservedTestLine({ ...check, stdout: undefined }, line)) return false;
+  const output = stripVTControlCharacters(line).trim();
+  const vitest = /^[✓√]\s+(.+?)\s+\((\d+) tests?(?:\s+\|\s+(\d+) skipped)?\)(?:\s+\d+(?:\.\d+)?\s*(?:ms|s))?$/.exec(output);
+  if (vitest && Number(vitest[2]) <= Number(vitest[3] || 0)) return false;
+  const jest = /^PASS\s+(.+?)(?:\s+\(\d+(?:\.\d+)?\s*(?:ms|s)\))?$/.exec(output);
+  const named = (vitest || jest)?.[1];
+  return named?.replace(/\\/g, '/').replace(/^\.\//, '') === relative;
+}
+
 function reaches(rootPath, fromRelative, targetRelative) {
   const target = targetRelative.replace(STEM, ''), seen = new Set([fromRelative]);
   let frontier = [fromRelative];
@@ -167,15 +183,20 @@ function reviewed(state, challenge, review) {
     const root = state.contract.code_roots.find(entry => entry.id === q.root_id);
     const evidence = row.evidence.map(item => {
       const line = item?.stdout_line;
-      if (!dossier.checks.some(c => c.check_index === item?.check_index) || typeof line !== 'string' || !line.trim() || /[\r\n\0]/.test(line)
+      if (!dossier.checks.some(c => c.check_index === item?.check_index)) fail('sidecar-artifact-advisory-evidence-unobserved');
+      const check = verification.result.checks[item.check_index];
+      if (typeof line !== 'string' || !line.trim() || /[\r\n\0]/.test(line)
           || Buffer.byteLength(line, 'utf8') > 2048 || native().isGlobalEvidenceLine(line)
-          || !native().isObservedTestLine(verification.result.checks[item.check_index], line)) fail('sidecar-artifact-advisory-evidence-unobserved');
+          || !native().isObservedTestLine(check, line)) fail('sidecar-artifact-advisory-evidence-unobserved');
       let test;
       try { test = roots.resolvePath(state.contract, item.test_path, { legacy: state.contract.code_roots.length === 1 }); } catch { fail('sidecar-artifact-advisory-test-invalid'); }
-      if (test.root_id !== q.root_id || test.path === q.path || !line.includes(path.posix.basename(test.path))) fail('sidecar-artifact-advisory-test-unnamed');
+      if (test.root_id !== q.root_id) fail('sidecar-artifact-advisory-test-unnamed');
+      const selfTest = test.path === q.path;
+      const named = selfTest ? SELF_TEST.test(q.path) && namesPassingTestFile(check, line, q.path) : line.includes(path.posix.basename(test.path));
+      if (!named) fail('sidecar-artifact-advisory-test-unnamed');
       const testFile = path.resolve(root.path, test.path);
       if (roots.key(fs.realpathSync.native(testFile)) !== roots.key(testFile)) fail('sidecar-artifact-advisory-source-link');
-      if (!reaches(root.path, test.path, q.path)) fail('sidecar-artifact-advisory-test-unrelated');
+      if (!selfTest && !reaches(root.path, test.path, q.path)) fail('sidecar-artifact-advisory-test-unrelated');
       return { check_index: item.check_index, stdout_line: line, test_path: roots.qualified(test), test_sha256: hash(readStable(testFile, MAX_SOURCE)) };
     });
     if (new Set(evidence.map(e => JSON.stringify([e.check_index, e.stdout_line]))).size !== evidence.length) fail('sidecar-artifact-advisory-review-binding');
@@ -194,7 +215,8 @@ function rewrite(state, review, dossiers, challenge) {
     const replaced = [{ ...structuredClone(original), source: { ...original.source, property: 'exists' }, advisory_disposition: structuredClone(advisory_disposition) },
       ...dossier.evidence.map(item => ({ ...structuredClone(selector), coverage: 'behavioral',
         source: { kind: 'verification', check_index: item.check_index, path: dossier.verification_source },
-        observed_test_lines: [item.stdout_line], evidence_limit: EVIDENCE_LIMIT, advisory_disposition: structuredClone(advisory_disposition) }))];
+        observed_test_lines: [item.stdout_line], evidence_limit: item.test_path === dossier.artifact_path ? SELF_TEST_LIMIT : EVIDENCE_LIMIT,
+        advisory_disposition: structuredClone(advisory_disposition) }))];
     next.bindings.splice(dossier.binding_index, 1, ...replaced);
   }
   const section = delivery.renderDeliveryMarkdown(state.stored, { detailReference: `./${state.unit.id}-DELIVERY.json`, summary: false });
