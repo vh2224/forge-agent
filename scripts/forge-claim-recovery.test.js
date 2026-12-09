@@ -10,12 +10,12 @@ const { recordClaim } = require('./forge-write-claim.js');
 
 let passed = 0; const roots = [];
 function test(name, fn) { try { fn(); passed++; process.stdout.write(`  ✓ ${name}\n`); } catch (e) { process.stderr.write(`  ✗ ${name}: ${e.stack}\n`); process.exitCode = 1; } }
-function fixture(id = 'T-recovery') {
+function fixture(id = 'T-recovery', vcs = 'git') {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-recovery-')); roots.push(cwd);
   const code = path.join(cwd, 'code'); fs.mkdirSync(code, { recursive: true }); fs.mkdirSync(path.join(cwd, '.gsd'), { recursive: true });
   runs.add(cwd, { id, kind: 'task', session_id: 's', active: true, last_heartbeat: 1 });
-  recordClaim(cwd, id, { at: 2, unit: 'execute-task/T01', source: 'manual', code_dir: code, paths: ['src'], vcs_baseline: { vcs: 'git', id: 'abc' } });
-  const common = { confirmWorkspaceQuiescent: true, io: { fsyncDir: () => {} }, findStuckClaims: () => ({ stuck: [{ id }] }), workingStatus: () => ({ ok: true, vcs: 'git', entries: [] }) };
+  recordClaim(cwd, id, { at: 2, unit: 'execute-task/T01', source: 'manual', code_dir: code, paths: ['src'], vcs_baseline: { vcs, id: vcs === 'svn' ? '1' : 'abc' } });
+  const common = { confirmWorkspaceQuiescent: true, io: { fsyncDir: () => {} }, findStuckClaims: () => ({ stuck: [{ id }] }), workingStatus: () => ({ ok: true, vcs, entries: [] }) };
   return { cwd, code, id, common };
 }
 function events(cwd) { const f = path.join(cwd, '.gsd', 'forge', 'events.jsonl'); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []; }
@@ -44,6 +44,37 @@ test('dirty apply cria bundle byte-preserving e verificado', () => {
 test('CAS stale aborta sem release', () => {
   const f = fixture(); const out = recovery.apply(f.cwd, f.id, { ...f.common, confirmOwnerStopped: true, recoverClaim: () => ({ ok: false, reason: 'stale-run' }) });
   assert.strictEqual(out.reason, 'stale-run'); assert.strictEqual(runs.get(f.cwd, f.id).active, true); assert.deepStrictEqual(events(f.cwd).map(e => e.event), ['claim-recovery-intent']);
+});
+test('SVN separator equivalence requires Windows and preserves the bundle evidence', () => {
+  const f = fixture('T-svn-dirty-separators', 'svn');
+  fs.mkdirSync(path.join(f.code, 'src'));
+  const bytes = Buffer.from([0, 255, 10, 13, 65]);
+  fs.writeFileSync(path.join(f.code, 'src', 'a.bin'), bytes);
+  const status = { ok: true, vcs: 'svn', entries: [{ path: 'src\\a.bin', kind: 'modified', code: 'M' }] };
+  const outcome = recovery.apply(f.cwd, f.id, { ...f.common, confirmOwnerStopped: true, workingStatus: () => status });
+  if (process.platform !== 'win32') {
+    assert.strictEqual(outcome.reason, 'dirty-scope-drift');
+    assert.strictEqual(runs.get(f.cwd, f.id).active, true);
+    return;
+  }
+  assert.strictEqual(outcome.ok, true, JSON.stringify(outcome));
+  assert.strictEqual(runs.get(f.cwd, f.id).active, false);
+  const bundle = path.join(f.cwd, outcome.bundle);
+  const [entry] = JSON.parse(fs.readFileSync(path.join(bundle, 'manifest.json'))).entries;
+  assert.strictEqual(entry.path, 'src/a.bin');
+  assert.strictEqual(entry.sha256, recovery.sha256(bytes));
+  assert.deepStrictEqual(fs.readFileSync(path.join(bundle, entry.payload)), bytes);
+});
+
+test('SVN separator aliases cannot create two entries for one dirty path', () => {
+  const f = fixture('T-svn-duplicate-dirty-path', 'svn');
+  fs.mkdirSync(path.join(f.code, 'src'));
+  fs.writeFileSync(path.join(f.code, 'src', 'a.bin'), 'original');
+  const entries = ['src/a.bin', 'src\\a.bin'].map(path => ({ path, kind: 'modified', code: 'M' }));
+  const outcome = recovery.apply(f.cwd, f.id, { ...f.common, confirmOwnerStopped: true,
+    workingStatus: () => ({ ok: true, vcs: 'svn', entries }) });
+  assert.strictEqual(outcome.reason, 'dirty-scope-drift');
+  assert.strictEqual(runs.get(f.cwd, f.id).active, true);
 });
 test('restore não sobrescreve divergência e extrai conflito idempotente', () => {
   const f = fixture(); fs.mkdirSync(path.join(f.code, 'src')); fs.writeFileSync(path.join(f.code, 'src', 'a.bin'), Buffer.from('old'));
