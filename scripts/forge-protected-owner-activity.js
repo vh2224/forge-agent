@@ -21,6 +21,18 @@ const ownerTransfers = new WeakMap();
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function fail(code) { throw Object.assign(new Error(code), { code }); }
 function currentScope() { return contexts.getStore() || null; }
+// One window covers every sealed check in sequence. A seal it cannot cover is
+// refused here, and the sidecar asks the same question before any provider call.
+function verificationWindowFor(seal) {
+  const commands = Array.isArray(seal?.roots) ? seal.roots.reduce((sum, root) => sum + (root.commands?.length || 0), 0) : 0;
+  if (!Number.isSafeInteger(seal?.command_timeout_ms) || seal.command_timeout_ms <= 0) fail('protected-owner-verification-window-invalid');
+  const wanted = require('./forge-worker-timeout').protectedWindowMs(Math.max(1, commands) * seal.command_timeout_ms);
+  if (!wanted.covers) fail('protected-owner-verification-window-limit');
+  return wanted;
+}
+function assertVerificationWindowFits(seal) {
+  if (currentScope()) verificationWindowFor(seal);
+}
 function assertPreflightAdmission() {
   const refusal = preflightRefusals.getStore();
   if (refusal) throw refusal;
@@ -344,11 +356,7 @@ async function withExecutionActivity(request, runtime, action) {
     verificationWindow(seal) {
       if (!join?.joined) fail('protected-owner-writer-unproven');
       assertLive();
-      const commands = Array.isArray(seal?.roots) ? seal.roots.reduce((sum, root) => sum + (root.commands?.length || 0), 0) : 0;
-      const commandMs = seal?.command_timeout_ms;
-      if (!Number.isSafeInteger(commandMs) || commandMs <= 0) fail('protected-owner-verification-window-invalid');
-      const wanted = timeout.protectedWindowMs(Math.max(1, commands) * commandMs);
-      if (!wanted.covers) fail('protected-owner-verification-window-limit');
+      const wanted = verificationWindowFor(seal);
       if (leaseWindow.borrowed) {
         if (leaseWindow.deadline_at - Date.now() < wanted.duration_ms) fail('protected-owner-verification-window-limit');
         return;
@@ -827,10 +835,7 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
     },
     verificationWindow(seal) {
       if (!joinedCustody || publicationWitness || publicationAttemptWitness) fail('protected-owner-writer-unproven');assertLive();
-      const commands = Array.isArray(seal?.roots) ? seal.roots.reduce((sum, root) => sum + (root.commands?.length || 0), 0) : 0;
-      if (!Number.isSafeInteger(seal?.command_timeout_ms) || seal.command_timeout_ms <= 0) fail('protected-owner-verification-window-invalid');
-      const wanted = timeout.protectedWindowMs(Math.max(1, commands) * seal.command_timeout_ms);
-      if (!wanted.covers) fail('protected-owner-verification-window-limit');
+      const wanted = verificationWindowFor(seal);
       if (leaseWindow.borrowed) { if (leaseWindow.deadline_at - Date.now() < wanted.duration_ms) fail('protected-owner-verification-window-limit');return; }
       windows.withMutation(owner, () => {
         leaseWindow.close();leaseWindow = lease.openProtectedWindow(owner, unit, token, generation, { durationMs: wanted.duration_ms });
@@ -1359,10 +1364,20 @@ function historicalDecisionRecord(view, relative, pins) {
       || identity.slice !== (r.sliceId ?? null) || identity.task !== r.taskId || identity.workflow_id !== r.milestoneId
       || identity.dispatch_id !== null || identity.request_fingerprint !== null || identity.receipt_phase !== null) return false;
   const purpose = /^(owner-delta|code-root-append)\/([a-f0-9]{64})$/.exec(identity.decision_set || '');
-  const questionId = purpose?.[1] === 'owner-delta' ? 'owner-delta-approval' : 'code-root-append-approval';
-  if (!purpose || answer.questions?.length !== 1 || answer.questions[0].id !== questionId
-      || answer.questions[0].status !== 'resolved' || !answer.questions[0].question.includes(purpose[2])
-      || roots.digest(answer.questions) !== roots.digest(state.questions)) return false;
+  // An approved verify-policy correction is itself an operator decision, asked as a
+  // functional question of this same task while the attempt was retained. Only
+  // under that correction, a fully resolved plain-set record of the exact task
+  // identity is admitted as data; unknown purpose/hash sets still refuse.
+  const functional = !purpose && view.policyCorrection === true && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(identity.decision_set || '');
+  if (functional) {
+    if (!Array.isArray(answer.questions) || !answer.questions.length || answer.questions.some(row => row?.status !== 'resolved')
+        || roots.digest(answer.questions) !== roots.digest(state.questions)) return false;
+  } else {
+    const questionId = purpose?.[1] === 'owner-delta' ? 'owner-delta-approval' : 'code-root-append-approval';
+    if (!purpose || answer.questions?.length !== 1 || answer.questions[0].id !== questionId
+        || answer.questions[0].status !== 'resolved' || !answer.questions[0].question.includes(purpose[2])
+        || roots.digest(answer.questions) !== roots.digest(state.questions)) return false;
+  }
   // Response polarity deliberately supplies no authority. The already validated
   // CURRENT owner approval covers both exact hashes, which stay in reviewed.
   pins.set(hash, { rows, questions_sha256: roots.digest(answer.questions) });
@@ -1615,7 +1630,7 @@ async function withReconciliationHandoff(request, runtime, action) {
   try { return await handoffs.run(entry, action); }
   finally { entry.consumed = true; }
 }
-module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, expectedProtectedOwner, reconciliationDecision,
+module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, assertVerificationWindowFits, expectedProtectedOwner, reconciliationDecision,
   createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff,
   codeRootAppendDecision, withOwnerReconciliationRead,
   resumeAttemptOwner, inspectAttemptResume, hookAppendProof };
