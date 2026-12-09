@@ -245,8 +245,10 @@ function cliLimits() {
   assert.equal(fresh.length, 1); assert(fresh[0].startsWith('[forge-agente]'));
   assert.doesNotThrow(() => sidecar.cliObservers({ write() { throw new Error('closed stderr'); } }).onPhase({ phase: 'executing' }));
   const source = fs.readFileSync(path.join(__dirname, 'forge-unit-sidecar.js'), 'utf8');
-  assert(source.includes('runUnitSidecar(request, { announce, ...cliObservers(), retainedInterruptedCustody: retainInterruption })'),
-    'main wires the default observers and the explicit custody opt-in');
+  const cliOptions = source.match(/runUnitSidecar\(request, \{ announce, \.\.\.cliObservers\(\),([^}]+)\}\)/)?.[1];
+  assert(cliOptions?.includes('retainedInterruptedCustody: retainInterruption')
+    && cliOptions.includes('retainedReviewFixCustody: retainReviewFix'),
+    'main wires the default observers and both explicit custody opt-ins');
   assert(source.includes("process.stderr.write(require('./forge-sidecar-calibration').progressLine(safe))"), '[forge-sidecar-progress] path unchanged');
   for (const literal of ['terminalResult', 'preflightExecutionVerification']) assert(source.includes(literal), literal);
   const deliverySource = fs.readFileSync(path.join(__dirname, 'forge-native-recovery-delivery.js'), 'utf8');

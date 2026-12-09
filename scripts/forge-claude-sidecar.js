@@ -650,7 +650,7 @@ function runOwnedChild({ cmd, args, cwd, env, timeoutMs, terminateChild, onHeart
   onLiveness, livenessIntervalMs = DEFAULT_LIVENESS_INTERVAL_MS, livenessPolicy,
   proofRoots = [], localProofIgnore = [], localProofFactory = null,
   localProofIntervalMs = DEFAULT_LOCAL_PROOF_INTERVAL_MS, progressIntervalMs = DEFAULT_PROGRESS_INTERVAL_MS,
-  provisionalControl = null, onBeforeSpawn }) {
+  provisionalControl = null, onBeforeSpawn, promptFile }) {
   if (signal?.aborted) return Promise.reject(sidecarError(CLAUDE_SIDECAR_REASON_CODES.CANCELLED));
   // All packaging/provisional/calibration work is complete at this boundary.
   // The trusted owner hook is synchronous; a refusal cannot launch a child.
@@ -662,13 +662,18 @@ function runOwnedChild({ cmd, args, cwd, env, timeoutMs, terminateChild, onHeart
     }
   } catch (error) { return Promise.reject(error); }
   let child;
+  const reviewCustody = require('./forge-review-fix-custody');
+  const retainedReview = reviewCustody.current();
   try {
     const memberScope = require('./forge-execution-batch').currentMemberProcessScope();
     const ownerScope = require('./forge-protected-owner-activity').currentScope();
     const spawnProvider = memberScope ? memberScope.spawn : ownerScope ? ownerScope.spawn : spawn;
-    child = spawnProvider(cmd, args, { cwd, shell: false, env, stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true, detached: process.platform !== 'win32' });
-  } catch (error) { return Promise.reject(String(error.code || '').startsWith('batch-') ? error : mapSpawnError(error)); }
+    const spawnOptions = { cwd, shell: false, env, stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true, detached: process.platform !== 'win32' };
+    child = retainedReview ? reviewCustody.launch(cmd, args, spawnOptions, promptFile) : spawnProvider(cmd, args, spawnOptions);
+  } catch (error) {
+    return Promise.reject(retainedReview || String(error.code || '').startsWith('batch-') ? error : mapSpawnError(error));
+  }
   try { provisionalControl?.start(child); } catch { provisionalControl = null; }
 
   return new Promise((resolve, reject) => {
@@ -801,7 +806,8 @@ function runOwnedChild({ cmd, args, cwd, env, timeoutMs, terminateChild, onHeart
       if (!terminationAttempted) {
         terminationAttempted = true;
         // A requested kill, including its fulfilled promise, never proves exit.
-        try { Promise.resolve(terminateChild(child)).catch(() => {}); } catch { /* still unobserved */ }
+        try { Promise.resolve(retainedReview ? reviewCustody.stop(child) : terminateChild(child)).catch(() => {}); }
+        catch { /* still unobserved */ }
       }
       finish(error);
     }
@@ -1258,9 +1264,16 @@ async function invokeClaudeSidecar(opts) {
   let cliVersion = null;
   const policyDiagnostics = [];
   const policy = model ? modelPolicy.transportSupport({ model, transport: 'claude-cli' }) : null;
+  const rawCommand = resolveClaudeCommand(sourceEnv);
+  const reviewCustody = require('./forge-review-fix-custody');
+  const custodyActive = reviewCustody.current();
+  if (custodyActive && rawCommand.prefixArgs.length) throw preSpawnRefusal('claude-sandbox-executable-unverified');
+  const verifiedCommand = custodyActive
+    ? require('./forge-claude-sandbox').verifiedExecutable(rawCommand.cmd, env) : null;
+  const launchCommand = verifiedCommand ? { cmd: verifiedCommand.file, prefixArgs: [] } : rawCommand;
   if ((policy && policy.min_version) || permissionPolicy) {
-    const probeCommand = resolveClaudeCommand(sourceEnv);
-    const probed = probeClaudeVersion(probeCommand.cmd, probeCommand.prefixArgs, cwd, sourceEnv,
+    if (verifiedCommand && !verifiedCommand.unchanged()) throw preSpawnRefusal('claude-sandbox-executable-unverified');
+    const probed = probeClaudeVersion(launchCommand.cmd, launchCommand.prefixArgs, cwd, sourceEnv,
       typeof options.probeRunner === 'function' ? options.probeRunner : spawnSync);
     if (permissionPolicy && !probed) throw preSpawnRefusal('claude-permission-cli-unverified');
     const verdict = modelPolicy.transportSupport({ model, transport: 'claude-cli', cliVersion: probed });
@@ -1297,7 +1310,7 @@ async function invokeClaudeSidecar(opts) {
     let instruction = CLAUDE_RESUME_INSTRUCTION;
     let promptFile = null;
     if (!resumeRef) {
-      tempDir = fs.mkdtempSync(path.join(cwd, TEMP_DIR_PREFIX));
+      tempDir = fs.mkdtempSync(path.join(custodyActive ? reviewCustody.promptRoot() : cwd, TEMP_DIR_PREFIX));
       promptFile = path.join(tempDir, 'prompt.txt');
       fs.writeFileSync(promptFile, prompt, { encoding: 'utf8', mode: 0o600 });
       instruction = 'Read the complete task prompt from this UTF-8 file: '
@@ -1307,7 +1320,8 @@ async function invokeClaudeSidecar(opts) {
       throw sidecarError(CLAUDE_SIDECAR_REASON_CODES.PROMPT_IO);
     }
 
-    const { cmd, prefixArgs } = resolveClaudeCommand(sourceEnv);
+    if (verifiedCommand && !verifiedCommand.unchanged()) throw preSpawnRefusal('claude-sandbox-executable-unverified');
+    const { cmd, prefixArgs } = launchCommand;
     const sessionTokens = resumeRef ? ['--resume', sessionId]
       : persistSession ? ['--session-id', sessionId] : ['--no-session-persistence'];
     if ((permissions.validatePolicy(options.permissionPolicy, {
@@ -1358,8 +1372,9 @@ async function invokeClaudeSidecar(opts) {
       calibration: readCalibration({ model, effort: effort || 'medium', phase }, options.calibrationOptions),
       onLiveness, livenessIntervalMs, livenessPolicy: options.livenessPolicy,
       proofRoots, localProofIgnore, localProofFactory, localProofIntervalMs, progressIntervalMs,
-      provisionalControl, onBeforeSpawn: options.onBeforeSpawn,
+      provisionalControl, onBeforeSpawn: options.onBeforeSpawn, promptFile,
     });
+    if (custodyActive) await reviewCustody.assertStopped();
     // The stream only confirms the Forge-generated id; it never replaces it.
     return finalizeOutput(output);
   } catch (error) {
@@ -1373,7 +1388,8 @@ async function invokeClaudeSidecar(opts) {
     // and a path-bearing message (S03 review R2). sidecarError() builds a fresh
     // message, so the original text never reaches the caller.
     primaryError = error && typeof error.code === 'string'
-      && CLAUDE_SIDECAR_REASON_CODE_SET.has(error.code)
+      && (CLAUDE_SIDECAR_REASON_CODE_SET.has(error.code) || custodyActive &&
+        (reviewCustody.isRefusal(error) || require('./forge-claude-sandbox').isRefusal(error)))
       ? error : sidecarError(CLAUDE_SIDECAR_REASON_CODES.PROMPT_IO);
     provisional.transferFailure(error, primaryError);
     if (provisional.describe(primaryError)?.private_ref) provisional.addFinalizer(primaryError, value => finalizeOutput(value, true), { cache: true });
@@ -1403,7 +1419,7 @@ async function invokeClaudeSidecar(opts) {
     throw primaryError;
   } finally {
     try { provisionalControl?.emptyCleanup(); } catch { /* private directory may retain failure evidence */ }
-    if (tempDir) {
+    if (tempDir && (!custodyActive || await reviewCustody.promptCanBeRemoved())) {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 10 });
       } catch {

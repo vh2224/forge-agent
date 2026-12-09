@@ -1334,3 +1334,11 @@ The new owner can retry pending cleanup using a fresh run snapshot and observed 
 A resumed planner can confirm that the existing plans already satisfy the current inputs. The native invocation now asks for the complete slice and task plan contents and uses the plan artifact receipt to publish them. The receipt binds the returned bytes to the original invocation and the exact controller begin. The owner checks that the planner made no direct changes to the slice, validates its returned plans and publishes the active plan generation, including when the plans are unchanged.
 
 The regression exercises the supervised invocation on both host adapters, a byte-identical result, a changed task plan, a refused direct write, and retained publication replay. An earlier started publisher still requires its own original evidence for recovery.
+
+## 2026-12-09 — Recover an interrupted SVN slice review-fix (#620)
+
+The started receipt binds the original review admission, held claim, and strict SVN snapshot. The coordinator records the launch boundary under the owner fence. When it stopped before launch, the recovery adapter can preserve the original receipt and authorize one reentry through the existing recovery gate. That reentry uses the original destination and review cycle.
+
+On a supported Windows Codex host, `--retain-review-fix-custody` on the unit sidecar request selects the MXC launch profile for this Claude CLI route. The signed worker receives the original model, effort and selected account after the launch environment is checked inside the sandbox. The keeper binds the suspended worker to the original review admission before release and retains the Job Object across coordinator exit. Verification waits for the Job Object to be empty.
+
+Recovery checks the original SVN and owner bytes and the live keeper. With no retained response to replay, it can record that the writer stopped while preserving the original receipt and unknown historical provider contact. After the worker was released, an authorized successor also requires the complete original snapshot over its writable SVN checkout. The successor can use a different eligible native destination under the original review cycle. Prior receipts without those original proofs retain their named refusals.

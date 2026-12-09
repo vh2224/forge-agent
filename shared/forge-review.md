@@ -1583,6 +1583,31 @@ RF_SIDECAR_EXIT=$?
    become items at the task boundary). It is not a provider failure: no retry, no other engine, no
    inline fix. For `review-fix-not-fix-now`, rebuild the request with the admissible items only.
 
+For an isolated milestone slice with one SVN `CODE_DIR`, an active v2 claim and an
+explicit Claude CLI sidecar route on Windows, append `--retain-review-fix-custody`
+to the `--request "$RF_REQUEST"` command above to enable retained custody. Keep
+the owner, checkout and directory containing the request and result disjoint.
+The profile requires the qualified signed Codex CLI 0.175.0 MXC launcher, signed
+Node and Claude executables, the active Codex config home and the selected Forge
+Claude account. It also needs a complete SVN snapshot of the checkout inside the
+configured snapshot bounds. If admission or the launch profile refuses, preserve that reason
+and the original evidence. Do not remove the flag and launch a second worker.
+
+Recover a `started` attempt through `recoverUnitSidecar`, with the original
+request, receipt and recovery state at `<resultFile>.recovery.json`. A receipt sealed before any possible launch
+can support one authorized reentry using its original admission, route and launch
+profile. After
+a possible launch, retained custody must prove the Job Object is empty, and
+recovery must recheck the original SVN snapshot, claim, owner and pending
+question. It records `review-fix-interrupted-stopped` and preserves the original
+`provider_called:unknown`. A new invocation needs standing authority or a valid
+exception and a different eligible native destination. A retained response takes
+precedence. A terminal transport file without its canonical response receipt,
+changed checkout, or missing original proof keeps the attempt for reconciliation.
+The keeper normally remains available for three minutes after the worker family
+stops. Recover while it is live. A later attempt or reboot without live custody
+cannot rely on the former process IDs to establish the same proof.
+
 The same branch serves Step 7b (`Refatorar agora`) and Step 9 with boundary `milestone-triage`
 (`RF_UNIT_ID={M###}`, one `review_file` per item) and the standalone task review with
 boundary `task`.

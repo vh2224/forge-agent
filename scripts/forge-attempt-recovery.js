@@ -54,6 +54,8 @@ const exceptions = new WeakMap();
 const candidateSets = new WeakMap();
 const environmentalRepairs = new WeakSet();
 const provedInterruptedReceipts = new WeakMap();
+const provedReviewFixPrelaunch = new WeakSet();
+const provedReviewFixStopped = new WeakSet();
 const linkedEntries = new WeakMap();
 const transitions = require('./forge-recovery-transition');
 function fail(code) { throw Object.assign(new Error(code), { code }); }
@@ -473,6 +475,9 @@ function createRecovery(options) {
       // candidate walk, and no other model.
       if (state.attempts.at(-1)?.reason_code === INPUT_REQUIRED_CODE) return { action: 'stop', reason_code: ANSWERED_CONTINUATION_STOP };
       const pendingReservation = state.reservations?.at(-1);
+      const provedPrelaunch = provedReviewFixPrelaunch.has(input);
+      const provedStopped = provedReviewFixStopped.has(input);
+      if ((provedPrelaunch || provedStopped) && pendingReservation) return { action: 'stop', reason_code: 'recovery-reservation-pending' };
       // An unmatched reservation has no recorded outcome: its invocation may still
       // be running, so neither exhaustion nor session cleanup can be concluded.
       if ((pendingReservation?.reason === 'anomalous-silence-same-target' || pendingReservation?.reason === RESUME_RESERVATION)
@@ -507,6 +512,8 @@ function createRecovery(options) {
       }
       let scope;
       if (input.exception) scope = exceptionFor(input.exception, state, clock());
+      if (provedStopped && (!scope || scope.request_identity_sha256 !== state.request_identity_sha256
+          || !/^[a-f0-9]{64}$/.test(scope.chain_sha256 || ''))) fail('review-fix-recovery-live-authority-required');
       const previous = state.attempts.at(-1);
       if (!previous) fail('recovery-previous-attempt-required');
       const preflight = input.adapterPreflight ? assertPreflight(input.adapterPreflight) : null;
@@ -522,7 +529,7 @@ function createRecovery(options) {
       // retry; ordinary one-time grants retain their historical retry policy.
       const standingNextCandidate = typeof scope?.authorization_profile === 'string' && scope.authorization_profile.length > 0
         && /^[a-f0-9]{64}$/.test(scope.authorization_source_sha256 || '');
-      const silenceRetry = !standingNextCandidate && previous.failure_class === 'silence'
+      const silenceRetry = !provedStopped && !standingNextCandidate && previous.failure_class === 'silence'
         && previous.observation?.silence?.cause === 'indeterminate' && scope
         && !(state.reservations || []).some(r => r.reason === 'anomalous-silence-same-target');
       const transition = input.transition ? transitions.assertLive(input.transition) : null;
@@ -553,7 +560,8 @@ function createRecovery(options) {
         routes = observed.routes.filter(candidate => (effective?.chain || original).some(member => member.id === (candidate.model_resolved || candidate.model)
           && member.engine === candidate.engine)
           && ![...attempted, ...(state.reservations || [])].some(a => a.route_key === routeKey(candidate)
-            || transition && (a.destination_key || a.route && transitions.destinationKey(a.route)) === transitions.destinationKey(candidate)));
+            || (transition || provedStopped) && (a.destination_key || a.route && transitions.destinationKey(a.route)) === transitions.destinationKey(candidate)));
+        if (provedPrelaunch) routes = observed.routes.filter(candidate => routeKey(candidate) === previous.route_key);
         // Stable partition: the first compatible native candidate wins; adapter
         // refusal falls through to the next candidate without provider contact.
         routes.sort((a, b) => Number(b.worker_mode === 'native') - Number(a.worker_mode === 'native'));
@@ -564,6 +572,9 @@ function createRecovery(options) {
       for (const candidate of routes) {
         if (!candidate.effort || !(candidate.model_resolved || candidate.model)) fail('recovery-explicit-route-required');
         if (scope && !scope.routes.includes(routeKey(candidate))) continue;
+        if (provedStopped && candidate.worker_mode !== 'native') {
+          rejected.push({ route_key: routeKey(candidate), reason_code: 'review-fix-recovery-successor-custody-required' }); continue;
+        }
         const policy = transition?.resolution?.effective || previous.route;
         if (candidate.effort !== policy.effort || candidate.tier !== policy.tier) {
           rejected.push({ route_key: routeKey(candidate), reason_code: 'recovery-tier-effort-changed' }); continue;
@@ -1146,10 +1157,25 @@ function createAbandonmentFlow({ options, request, inspection, session, clock })
 async function recoverAttempt(options) {
   const stateApi = require('./forge-xllm-state');
   validateStateTarget(options.stateFile, options.request, options.executionContract);
+  const originalAuthority = { ...options.request, ...options.executionAuthority };
+  const prelaunchApi = options.reviewFixPrelaunch === undefined ? null : require('./forge-review-fix-prelaunch');
+  const verifyPrelaunch = prelaunchApi && (() =>
+    prelaunchApi.assertClosed(options.reviewFixPrelaunch, originalAuthority, options.receiptFile));
+  const closed = verifyPrelaunch?.();
+  const stoppedApi = options.reviewFixStopped === undefined ? null : require('./forge-review-fix-prelaunch');
+  const verifyStopped = stoppedApi && (beforeWrite =>
+    stoppedApi.assertStopped(options.reviewFixStopped, originalAuthority, options.receiptFile, beforeWrite));
+  const stopped = verifyStopped?.(true);
+  if (stopped && (closed || options.abandonment !== undefined || options.transitions?.length || options.environmentalCorrection
+      || options.correction || options.resumeReservation || !options.recoveryAuthorization && !options.exception)) {
+    fail('review-fix-recovery-live-authority-required');
+  }
+  const provedOriginal = closed || stopped;
+  const processProbe = provedOriginal ? () => 'stopped' : options.processProbe;
   // Issue 440 (S02/T06): only the opt-in branch tolerates a state a host crash
   // never wrote (a started receipt); it is created by the first guarded save.
   const optIn = options.abandonment !== undefined;
-  const deferredState = optIn && !fs.existsSync(options.stateFile);
+  const deferredState = (optIn || provedOriginal) && !fs.existsSync(options.stateFile);
   let stateBytes = null;
   if (!deferredState) {
     try { stateBytes = fs.readFileSync(options.stateFile); }
@@ -1160,10 +1186,15 @@ async function recoverAttempt(options) {
       throw error;
     }
   }
-  const state = stateBytes ? validateState(JSON.parse(stateBytes.toString('utf8'))) : undefined;
+  let state = stateBytes ? validateState(JSON.parse(stateBytes.toString('utf8'))) : undefined;
   let expectedStateHash = stateBytes ? digest(stateBytes) : null;
   let expectedRoots = digest(options.executionContract || { cwd: options.request.cwd });
-  const inspection = inspectReceipt(options.receiptFile, { processProbe: options.processProbe, request: options.request });
+  const inspection = inspectReceipt(options.receiptFile, { processProbe, request: options.request });
+  if (provedOriginal) {
+    if (inspection.receipt_sha256 !== provedOriginal.receipt_sha256 || inspection.valid_saved_response) fail('review-fix-recovery-original-proof-unavailable');
+    if (closed) inspection.writer_possible = false;
+    inspection.roots_reconciled = true;
+  }
   const savedWriter = typeof options.inspectSavedResult === 'function' ? await options.inspectSavedResult() : null;
   if (savedWriter) {
     transitions.assertWriterObservation(savedWriter);
@@ -1176,7 +1207,7 @@ async function recoverAttempt(options) {
   // requires a held root contract. Preserve that historical identity only after
   // the actual unit adapter proves its already-completed reset, read-only.
   let assertLegacyReviewFix;
-  if (options.request.unitType === 'review-fix'
+  if (!provedOriginal && options.request.unitType === 'review-fix'
       && options.executionContract && !inspection.receipt.recovery_baseline
       && [digest({ cwd: options.request.cwd }),digest(options.executionContract)].includes(state.roots_sha256)
       && !inspection.valid_saved_response) {
@@ -1254,6 +1285,29 @@ async function recoverAttempt(options) {
       } finally { guard.release(); }
       preSpawn?.acceptPersist(value); transitionGuard?.acceptPersist(value);
     } });
+  if (provedOriginal) {
+    const recorded = session.inspect().attempts;
+    const original = inspection.receipt;
+    const reason = stopped ? 'review-fix-interrupted-stopped' : 'review-fix-interrupted-before-launch';
+    if (!recorded.length) {
+      if (session.inspect().reservations?.length) fail('review-fix-recovery-original-proof-unavailable');
+      session.record({ failure_class: 'interrupted', reason_code: reason,
+        layer: 'attempt-receipt', route: original.route, provider_called: provedOriginal.provider_called,
+        caller_request_sha256: callerRequestHash(options.request), receipt: options.receiptFile,
+        receipt_sha256: provedOriginal.receipt_sha256, result: options.request.resultFile, request_sha256: null, request_bytes: null,
+        context_sha256: null, context_bytes: null, budgets: {}, duration_ms: null });
+    } else if (recorded.length !== 1 || recorded[0].reason_code !== reason
+        || recorded[0].receipt_sha256 !== provedOriginal.receipt_sha256 || recorded[0].receipt !== options.receiptFile
+        || recorded[0].provider_called !== provedOriginal.provider_called || recorded[0].failure_class !== 'interrupted'
+        || recorded[0].route_key !== routeKey(original.route) || digest(recorded[0].route) !== digest(original.route)) {
+      fail('review-fix-recovery-original-proof-unavailable');
+    }
+    const previousQuestions = session.inspect().pending_questions;
+    const originalQuestions = original.input_pending_questions || [];
+    const questions = require('./forge-interaction').mergePendingQuestions(previousQuestions, originalQuestions);
+    if (digest(questions) !== digest(previousQuestions)) session.questions(originalQuestions);
+    state = session.inspect();
+  }
   // Persist a v1 -> v2 migration now, under the same guarded persist, so the
   // reservation hash read later (reservedStateHash) is always post-migration.
   if (session.state_migration) session.snapshot();
@@ -1265,7 +1319,9 @@ async function recoverAttempt(options) {
   // A handle on an unsupported unit/receipt is refused by name; the current path continues.
   const tagAbandonment = value => unsupportedAbandonment
     ? { ...value, abandonment: { status: 'not-applicable', reason_code: unsupportedAbandonment, provider_called: false } } : value;
-  const tag = value => tagAbandonment(tagMigration(deferredCleanup ? { ...value, deferred_session_cleanup: deferredCleanup } : value));
+  const tag = value => tagAbandonment(tagMigration({ ...value,
+    ...(deferredCleanup ? { deferred_session_cleanup: deferredCleanup } : {}),
+    ...(stopped ? { original_provider_called: 'unknown' } : {}) }));
   if (transitionGuard) { session.transition(transition.handle); inspection.roots_reconciled = true; }
   if (preSpawn) inspection.roots_reconciled = true;
   const abandonmentFlow = optIn && !unsupportedAbandonment
@@ -1275,7 +1331,7 @@ async function recoverAttempt(options) {
     const stop = await abandonmentFlow.prepare();
     if (stop) return tag(stop);
   }
-  if (!abandonmentFlow && !preSpawn && !transitionGuard && inspection.writer_possible !== false && !inspection.valid_saved_response && options.reconcile) {
+  if (!stopped && !abandonmentFlow && !preSpawn && !transitionGuard && inspection.writer_possible !== false && !inspection.valid_saved_response && options.reconcile) {
     const reset = await options.reconcile(inspection.receipt);
     const contract = options.executionContract || inspection.receipt.execution?.execution_contract || inspection.receipt.recovery_baseline?.execution_contract;
     const declared = contract && require('./forge-code-roots').validateContract(contract, { revalidate: true }).code_roots;
@@ -1341,6 +1397,8 @@ async function recoverAttempt(options) {
   preSpawn?.assertUnchanged();
   const nextInput = { inspection, candidateSet, correction, exception, transition: transition?.handle,
     validateInvocation: options.validateInvocation };
+  if (closed) provedReviewFixPrelaunch.add(nextInput);
+  if (stopped) provedReviewFixStopped.add(nextInput);
   // Abandonment → read-only controller admission of a successor in the same begin.
   if (abandonmentFlow?.abandoned()) {
     const admission = abandonmentFlow.admit();
@@ -1385,13 +1443,34 @@ async function recoverAttempt(options) {
     if (admitted.stop) return tag(admitted.stop);
     decision.abandonment = admitted.abandonment;
   }
+  let stoppedSuccessor;
+  if (stopped && typeof options.invoke !== 'function') fail('review-fix-recovery-adapter-required');
   if (!options.resumeReservation) {
     assertLegacyReviewFix?.();
+    verifyPrelaunch?.();
     const reserve = () => session.reserve(decision, correction?.request_sha256 || (abandonmentFlow
       ? session.inspect().attempts.at(-1)?.request_sha256 ?? null : state.attempts.at(-1).request_sha256),
       !!(preSpawn || transitionGuard) && options.externalNativeHandoff === true && decision.route.worker_mode === 'native');
-    const saved = transitionGuard ? transitionGuard.withLock(reserve) : reserve();
-    decision.reservation_sha256 = digest(saved.reservations.at(-1));
+    if (provedOriginal) {
+      const reserveWithAuthority = () => {
+        if (binding) binding.adapter.readStandingAuthorization(authorizedReference);
+        if (!exceptionFor(exception, session.inspect(), (options.clock || Date.now)()).routes.includes(routeKey(decision.route))) {
+          fail('recovery-exception-invalid');
+        }
+        return reserve();
+      };
+      if (stopped) {
+        stoppedSuccessor = stoppedApi.reserveStopped(options.reviewFixStopped, originalAuthority,
+          options.receiptFile, options.stateFile, decision.route, reserveWithAuthority);
+        decision.reservation_sha256 = stoppedSuccessor.reservation_sha256;
+      } else {
+        decision.reservation_sha256 = prelaunchApi.reserveClosed(options.reviewFixPrelaunch, originalAuthority,
+          options.receiptFile, options.stateFile, decision.route, reserveWithAuthority);
+      }
+    } else {
+      const saved = transitionGuard ? transitionGuard.withLock(reserve) : reserve();
+      decision.reservation_sha256 = digest(saved.reservations.at(-1));
+    }
   }
   if (typeof options.invoke !== 'function' && (preSpawn || transitionGuard) && options.externalNativeHandoff === true
       && !options.resumeReservation && decision.route.worker_mode === 'native') return tag({
@@ -1404,8 +1483,12 @@ async function recoverAttempt(options) {
   preSpawn?.assertUnchanged();
   let reservedStateHash = digest(require('fs').readFileSync(options.stateFile));
   const reservedRequestHash = callerRequestHash(options.request);
-  const assertAuthority = () => {
-    const live = inspectReceipt(options.receiptFile, { processProbe: options.processProbe, request: options.request });
+  const reservedRouteHash = provedOriginal ? digest(decision.route) : null;
+  const checkAuthority = beforeWrite => {
+    if (reservedRouteHash && digest(decision.route) !== reservedRouteHash) fail('review-fix-recovery-competing-attempt');
+    verifyPrelaunch?.();
+    verifyStopped?.(beforeWrite);
+    const live = inspectReceipt(options.receiptFile, { processProbe, request: options.request });
     if (callerRequestHash(options.request) !== reservedRequestHash
         || live.process_stopped !== true || live.receipt_sha256 !== inspection.receipt_sha256
         || digest(require('fs').readFileSync(options.stateFile)) !== reservedStateHash) fail('recovery-process-receipt-inspection-changed');
@@ -1413,8 +1496,9 @@ async function recoverAttempt(options) {
     if (exception) exceptionFor(exception, session.inspect(), (options.clock || Date.now)());
     transitionGuard?.assertAuthority();
   };
+  const assertAuthority = () => checkAuthority(false);
   const assertReady = Object.assign(() => {
-    assertAuthority();
+    checkAuthority(true);
     assertLegacyReviewFix?.();
     if (transitionGuard) transitionGuard.withLock(() => {});
     else preSpawn?.assertUnchanged();
@@ -1439,13 +1523,26 @@ async function recoverAttempt(options) {
       assertAuthority(); session.saveDeliveryReceipt(receipt); reservedStateHash = expectedStateHash;
     } } : {}),
     ...(transitionGuard ? { appendOwnerEvent: line => transitionGuard.appendOwnerEvent(line) } : {}) });
+  if (stopped) {
+    let entered = false;
+    assertReady.enter = () => {
+      try {
+        if (entered) fail('review-fix-recovery-already-entered');
+        assertReady();
+        entered = true;
+      } catch (error) {
+        error.provider_called = false;
+        throw error;
+      }
+    };
+  }
   const successorDispatch = decision.abandonment?.successor_admission?.dispatch_id;
   const invoke = () => {
     if (successorDispatch) abandonmentFlow.assertSuccessor(successorDispatch);
     return options.invoke(decision.route, decision.invocation, decision.sidecar_ceiling,
       assertReady, decision.reservation_sha256,
       decision.resume ? { ...decision.resume, session: resumeSession } : undefined,
-      ...(successorDispatch ? [{ dispatch_id: successorDispatch }] : []));
+      ...(successorDispatch ? [{ dispatch_id: successorDispatch }] : stoppedSuccessor ? [{ dispatch_id: stoppedSuccessor.dispatch_id }] : []));
   };
   // The adapter repeats assertReady at the actual native callback. Do not hold
   // the publication mutex while awaiting a provider or its publication.
