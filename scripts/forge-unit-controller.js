@@ -1355,6 +1355,23 @@ function readResumedArtifactHashes(cwd, begin) {
   if (!sidecar.validateArtifacts(shape, locations.allowed, locations.required, Infinity, locations.rules)) missingResumedPublication();
   return { locations, artifacts: observed.map(({ path, sha256 }) => ({ path, sha256 })) };
 }
+// A supervised-native publisher registered (started) but never sealed: the provider
+// returned without an admissible publication (for example every required artifact
+// kept its prior bytes). Pausing it is measured, not inferred: the live probe must
+// report the invocation stopped, the binding must be exactly this begin's and every
+// required artifact must still equal the `before` observed at registration, so
+// nothing was published. The started record stays as evidence; a later resume opens
+// a new begin with its own publisher record. Artifact receipts never take this path.
+function unpublishedSupervisedPublisher(cwd, begin, options) {
+  const start = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key, 'started'));
+  if (!start?.binding || start.binding.source !== 'supervised-native' || !Array.isArray(start.before)) return false;
+  if (sha(start.binding) !== sha(publisherBinding(cwd, begin, start.binding.dispatch_id, start.binding.source, start.binding.fingerprint))) return false;
+  if (typeof options?.processProbe !== 'function' || options.processProbe({ cwd, begin: clone(begin),
+    dispatch_id: start.binding.dispatch_id, purpose: 'unsettled-resumed-publisher' }) !== 'stopped') return false;
+  const current = observeResumedPublication(cwd, begin.milestone, begin.unit, begin.after.state.active_slice)
+    .observed.map(({ path, sha256 }) => ({ path, sha256 }));
+  return sha(current) === sha(start.before);
+}
 function sealResumedPublisher(cwd, binding, terminalChecksum, authoredArtifacts) {
   return require('./forge-owner-transport-window').withMutation(cwd, () => {
     const { begin, start, done } = assertResumedPublisher(cwd, binding);
@@ -2186,9 +2203,10 @@ function transitionInside(cwd, request, options, verifiedPartial = false) {
     if (success) resumedPublication = proveResumedPublication(cwd, resumedBegin);
     else if (!verifiedPartial && readPublisherRecord(publisherRecordFile(cwd, resumedBegin.idempotency_key, 'started'))) {
       if (!readPublisherRecord(publisherRecordFile(cwd, resumedBegin.idempotency_key))) {
-        throw new ControllerError('resumed-publisher-unsettled', 'the registered publisher requires measured reconciliation');
-      }
-      proveResumedPublication(cwd, resumedBegin);
+        if (action !== 'pause' || !unpublishedSupervisedPublisher(cwd, resumedBegin, options)) {
+          throw new ControllerError('resumed-publisher-unsettled', 'the registered publisher requires measured reconciliation');
+        }
+      } else proveResumedPublication(cwd, resumedBegin);
     }
   }
   // Issue 343 U0d: a new successful plan-slice completion of an enrolled lineage admits the

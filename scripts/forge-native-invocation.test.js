@@ -63,7 +63,7 @@ function dispatch(model, effort, engine, alias) {
   };
 }
 
-async function resumedNativePublication(staleDelivery = false) {
+async function resumedNativePublication(staleDelivery = false, unchangedDelivery = false) {
   const loop = require('./forge-loop-controller'), state = require('./forge-state'), controller = require('./forge-unit-controller');
   const delivery = require('./forge-delivery'), { spawnSync } = require('node:child_process');
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-native-resume-publication-'));
@@ -105,6 +105,31 @@ async function resumedNativePublication(staleDelivery = false) {
       assert.strictEqual(stale.reason_code, 'execution-resume-delivery-required', JSON.stringify(stale));
       const notRetired = loop.advance(resumed.snapshot, 'pause', request);
       assert.strictEqual(notRetired.reason_code, 'resumed-publisher-unsettled');
+      // A published required artifact changed: even a stopped probe cannot retire it.
+      const changedStopped = loop.advance(resumed.snapshot, 'pause', request, { processProbe: () => 'stopped' });
+      assert.strictEqual(changedStopped.reason_code, 'resumed-publisher-unsettled');
+      return;
+    }
+    if (unchangedDelivery) {
+      // The provider returned but every required artifact kept its prior bytes:
+      // the seal refuses, and only a measured pause (stopped probe, same bytes) retires it.
+      const unchanged = await invokeNative({ ...options, telemetryIdentity: { ...identity, dispatchId: 'unchanged-native' } }, () => terminal);
+      assert.strictEqual(unchanged.reason_code, 'execution-resume-delivery-required', JSON.stringify(unchanged));
+      const replay = await invokeNative({ ...options, telemetryIdentity: { ...identity, dispatchId: 'unchanged-native' } },
+        () => assert.fail('A registered publisher is not registered twice'));
+      assert.strictEqual(replay.provider_called, false);
+      assert.strictEqual(loop.advance(resumed.snapshot, 'pause', request).reason_code, 'resumed-publisher-unsettled', 'no probe, no retirement');
+      assert.strictEqual(loop.advance(resumed.snapshot, 'pause', request, { processProbe: () => 'unknown' }).reason_code, 'resumed-publisher-unsettled');
+      const beginKey = resumed.controller_result.details.transaction.idempotency_key;
+      const retired = loop.advance(resumed.snapshot, 'pause', request, { processProbe: () => 'stopped' });
+      assert.strictEqual(retired.outcome, 'needs_input', JSON.stringify(retired));
+      const again = loop.advance(retired.snapshot, 'resume', { ...request, resume_intent: 'execute' });
+      assert.strictEqual(again.outcome, 'dispatch_required', JSON.stringify(again));
+      assert.notStrictEqual(again.controller_result.details.transaction.idempotency_key, beginKey, 'a new resumed begin owns its own publisher record');
+      options.resumedPublication = again.controller_result.details.resumed_publication;
+      const authored = await invokeNative({ ...options, telemetryIdentity: { ...identity, dispatchId: 'authored-native' } }, () => { publish('authored'); return terminal; });
+      assert.strictEqual(authored.ok, true, JSON.stringify(authored));
+      console.log('PASS resumed Native publication with unchanged artifacts is retired only by a measured stopped pause, then a new resume publishes as author');
       return;
     }
     for (const [dispatchId, invalidWorkflow] of [['without-workflow', undefined], ['wrong-workflow', 'foreign-workflow']]) {
@@ -190,6 +215,7 @@ async function osDiagnosticFailureCases() {
 
 async function main() {
   await resumedNativePublication(true);
+  await resumedNativePublication(false, true);
   await resumedNativePublication();
   await osDiagnosticFailureCases();
   // These are forgery negatives, not a live-host positive. The actual positive
