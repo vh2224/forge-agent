@@ -10,13 +10,15 @@ const fail = () => { throw Object.assign(new Error('delivery-source-policy-unpro
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const SVN_SOURCE_LIMIT = 256;
 const SVN_SOURCE_BYTES = 8 * 1024 * 1024;
+const SHA256 = /^[a-f0-9]{64}$/;
 const literalSource = value => typeof value === 'string' && value.length <= 1024 && !/[\\:\x00-\x1f*?\[\]]/.test(value)
   && value.split('/').every(part => part && part !== '.' && part !== '..' && !/^\.(?:git|svn|gsd)$/i.test(part));
 
 function captureSvnSources(root, snapshot, declared) {
   if (snapshot.vcs !== 'svn' || !declared?.length) return;
   const state = snapshot.svn_state;
-  if (!state?.coverage?.complete || !Array.isArray(state.baseline?.inventory) || !Array.isArray(state.entries)) fail();
+  if (!state?.coverage?.complete || !Array.isArray(state.baseline?.inventory) || !Array.isArray(state.entries)
+      || !SHA256.test(state.baseline.fingerprint || '')) fail();
   const key = require('./forge-code-roots').key;
   const dirty = new Set(snapshot.pre_dirty.map(row => key(row.path)));
   const trackedFiles = new Set(state.baseline.inventory.filter(row => row.kind === 'file').map(row => key(row.path)));
@@ -34,17 +36,20 @@ function captureSvnSources(root, snapshot, declared) {
     remaining -= result.buffer.length;
     const row = observed.get(key(relative));
     const hash = crypto.createHash('sha256').update(result.buffer).digest('hex');
-    if (row?.kind !== 'file' || row.status?.item !== 'normal' || row.hash !== hash) fail();
+    if (row?.kind !== 'file' || row.status?.item !== 'normal' || !['none', 'normal'].includes(row.status.props) || row.hash !== hash) fail();
     return { path: relative, hash };
   });
   if (!files.length) return;
-  const body = { schema_version: 1, revision: snapshot.start_sha, workspace_sha256: digest(snapshot.pre_dirty), files };
+  const body = { schema_version: 1, revision: snapshot.start_sha, baseline_sha256: state.baseline.fingerprint,
+    workspace_sha256: digest(snapshot.pre_dirty), files };
   return { ...body, sha256: digest(body) };
 }
 
 function readSvnSources(envelope) {
   const { sha256, ...body } = envelope.svn_source_bindings || {};
-  if (Object.keys(body).sort().join() !== 'files,revision,schema_version,workspace_sha256'
+  const measuredBaseline = Object.hasOwn(body, 'baseline_sha256');
+  if (Object.keys(body).sort().join() !== `${measuredBaseline ? 'baseline_sha256,' : ''}files,revision,schema_version,workspace_sha256`
+      || measuredBaseline && !SHA256.test(body.baseline_sha256 || '')
       || body.schema_version !== 1 || !/^\d+(?::\d+)?$/.test(body.revision || '') || body.revision !== envelope.revision
       || body.workspace_sha256 !== digest(envelope.workspace) || sha256 !== digest(body)
       || !Array.isArray(body.files) || !body.files.length || body.files.length > SVN_SOURCE_LIMIT) fail();
@@ -52,7 +57,7 @@ function readSvnSources(envelope) {
   const dirty = new Set(envelope.workspace.map(row => key(row.path))), bindings = new Map();
   for (const row of body.files) {
     if (!row || Object.keys(row).sort().join() !== 'hash,path' || !literalSource(row.path)
-        || dirty.has(key(row.path)) || bindings.has(key(row.path)) || !/^[a-f0-9]{64}$/.test(row.hash || '')) fail();
+        || dirty.has(key(row.path)) || bindings.has(key(row.path)) || !SHA256.test(row.hash || '')) fail();
     bindings.set(key(row.path), row.hash);
   }
   return bindings;

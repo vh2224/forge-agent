@@ -238,16 +238,14 @@ function verifyDirtyUnchanged(preview, bundle) {
   const dirty = current.entries.filter((entry) => IN_FLIGHT_KINDS.includes(entry.kind)
     && inScope(entry.path.replace(/\\/g, '/'), preview.scope));
   const expected = bundle ? bundle.manifest.entries : [];
-  const key = (entry) => {
-    const name = process.platform === 'win32' ? entry.path.replace(/\\/g, '/') : entry.path;
-    return `${name}\0${entry.kind}\0${entry.code}`;
-  };
-  if (dirty.length !== expected.length || dirty.map(key).sort().join('\n') !== expected.map(key).sort().join('\n')) {
-    throw new Error('dirty-scope-drift');
-  }
-  const byPath = new Map(expected.map((entry) => [entry.path, entry]));
+  const comparablePath = (relative) => process.platform === 'win32' ? relative.replace(/\\/g, '/') : relative;
+  const byPath = new Map(expected.map((entry) => [comparablePath(entry.path), entry]));
+  if (dirty.length !== expected.length || byPath.size !== expected.length) throw new Error('dirty-scope-drift');
   for (const entry of dirty) {
-    const rel = entry.path.replace(/\\/g, '/'); const saved = byPath.get(rel);
+    const rel = comparablePath(entry.path);
+    const saved = byPath.get(rel);
+    if (!saved || entry.kind !== saved.kind || entry.code !== saved.code) throw new Error('dirty-scope-drift');
+    byPath.delete(rel);
     const abs = assertSafePath(preview.code_dir, path.resolve(preview.code_dir, rel), 'dirty');
     const currentStat = lstatOrAbsent(abs);
     const present = currentStat !== null;

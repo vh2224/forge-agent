@@ -408,7 +408,7 @@ function readStartedSidecarStagingFile(file, content) {
   }
   return read.stat;
 }
-function writeAtomic(file, value, raw, options) {
+function writeAtomic(file, value, raw, options, requireNew = false) {
   const staging = options?.[STARTED_SIDECAR_STAGING];
   if (!staging) fs.mkdirSync(path.dirname(file), { recursive: true });
   const stored = { ...value, ...(options?.legacyRecordChecksum ? { storage_legacy_checksum: options.legacyRecordChecksum } : {}) };
@@ -418,13 +418,16 @@ function writeAtomic(file, value, raw, options) {
   let created = false, published = false; let failure;
   try {
     fail(options, 'before-write');
-    const descriptor = fs.openSync(temporary, 'wx'); created = true;
+    const descriptor = fs.openSync(temporary, 'wx', requireNew ? 0o600 : 0o666); created = true;
     try {
       fs.writeFileSync(descriptor, content, 'utf8');
-      if (staging) fs.fsyncSync(descriptor);
+      if (staging || requireNew) fs.fsyncSync(descriptor);
     } finally { fs.closeSync(descriptor); }
     fail(options, 'after-write-before-rename');
     prepared?.assertReady(content);
+    if (requireNew && fs.lstatSync(file, { throwIfNoEntry: false })) {
+      throw new ControllerError('record-conflict', 'legacy recovery record already exists');
+    }
     fs.renameSync(prepared?.source || temporary, prepared?.destination || file); created = false; published = true;
     fail(options, 'after-rename');
   } catch (error) { failure = error; throw error; }
@@ -2223,7 +2226,7 @@ function transitionInside(cwd, request, options, verifiedPartial = false) {
       }
       const mutation = require('./forge-plan-validation').readDecompositionAdmission(cwd, begin.decomposition_verification.mutation_ref);
       const effective = legacyDecompositionRecord(cwd, mutation, begin.decomposition_verification.children, 'completion');
-      if (effective.record_sha256 !== begin.decomposition_verification.recovery_sha256) {
+      if (effective?.record_sha256 !== begin.decomposition_verification.recovery_sha256) {
         throw new ControllerError('record-conflict', 'legacy completion belongs to another recovery revision');
       }
       const proof = require('./forge-milestone-time-clock').readCurrentTaskDelivery({ cwd, milestone: begin.milestone,
@@ -4197,7 +4200,11 @@ function pausedLegacyParent(cwd, mutation, records = discoverRecords(cwd, 'trans
   const [begin] = begins;
   const pauses = own.filter(row => row.action === 'pause' && row.boundary?.handoff_ready === true && row.lease_generation === begin.lease_generation
     && row.owner_digest === begin.owner_digest && row.host_runtime === begin.host_runtime);
-  return pauses.length === 1 ? { recovery, begin, pause: pauses[0], children } : null;
+  if (pauses.length !== 1) return null;
+  const [pause] = pauses;
+  const origin = readPauseOrigin(cwd, pause.idempotency_key, begin.idempotency_key);
+  if (!origin || origin.kind === 'question' || sha(lookupRecord(cwd, 'boundary', begin.unit.key)) !== sha(pause.boundary)) return null;
+  return { recovery, begin, pause, children };
 }
 
 function legacyResumeVerification(cwd, pauseKey, unit) {
@@ -4294,7 +4301,7 @@ function authorizeLegacyCorrection(cwd, input, dependencies, options) {
       authorization_reference: input.authorization_reference, created_at: new Date().toISOString(),
     };
     const value = { ...body, record_sha256: sha(body) };
-    fs.writeFileSync(legacyDecompositionFile(cwd, mutation, true, true), JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600 });
+    writeAtomic(legacyDecompositionFile(cwd, mutation, true, true), JSON.stringify(value) + '\n', true, options, true);
     return clone(value);
   });
 }
@@ -4348,7 +4355,7 @@ function createLegacyDecompositionRecovery(dependencies) {
         authorization_reference: context.authorization_reference, created_at: new Date().toISOString() };
       const value = { ...body, record_sha256: sha(body) };
       const file = legacyDecompositionFile(cwd, mutation, true);
-      fs.writeFileSync(file, JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600 });
+      writeAtomic(file, JSON.stringify(value) + '\n', true, options, true);
       return clone(value);
     });
   }, correct(cwd, input, options = {}) {

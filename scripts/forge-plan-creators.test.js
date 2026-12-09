@@ -1121,6 +1121,10 @@ function exerciseLegacyRecovery(correction) {
   settled=false;assert.throws(()=>adapter.admit(dir,request,{prefsReader}),e=>e.code==='roots-unreconciled');settled=true;
   rootMissing=true;assert.throws(()=>adapter.admit(dir,request,{prefsReader}),e=>e.code==='roots-unreconciled');rootMissing=false;
   pending=true;assert.throws(()=>adapter.admit(dir,request,{prefsReader}),e=>e.code==='roots-unreconciled');pending=false;
+  const legacyRecords = path.join(dir, '.gsd', 'forge', 'legacy-decomposition-recoveries');
+  const beforePublish = point => point === 'after-write-before-rename';
+  assert.throws(() => adapter.admit(dir, request, { prefsReader, failpoint: beforePublish }), e => e.code === 'CONTROLLER_FAILPOINT');
+  assert.deepStrictEqual(fs.readdirSync(legacyRecords), [], 'an interrupted write leaves the canonical record available for retry');
   const record=adapter.admit(dir,request,{prefsReader});assert.strictEqual(record.kind,'legacy-decomposition-recovery');
   assert.throws(() => controller.begin(dir, {milestone:M, unit:'execute-task/T01', slice:S, host_runtime:HOST,
     owner_token:input.owner_token, idempotency_key:'unbound-legacy-parent', state_patch:{active_slice:S}}, {prefsReader}),
@@ -1146,6 +1150,13 @@ function exerciseLegacyRecovery(correction) {
     const paused = invoke('pause', parent.snapshot);
     assert.strictEqual(paused.snapshot.lifecycle, 'paused');
     const pauseKey = paused.boundary.idempotency_key;
+    const boundary = controller.boundaryFile(dir, 'execute-task/T01');
+    const withheld = boundary + '.withheld';
+    const admittedMutation = pv.readDecompositionAdmission(dir, mutation.mutation_ref);
+    assert.strictEqual(controller.hasPausedLegacyParent(dir, admittedMutation), true);
+    fs.renameSync(boundary, withheld);
+    try { assert.strictEqual(controller.hasPausedLegacyParent(dir, admittedMutation), false); }
+    finally { fs.renameSync(withheld, boundary); }
     const historical = tree(path.join(dir, '.gsd', 'forge', 'transactions'));
     const originalPlan = fs.readFileSync(taskFile(dir, 'T01'), 'utf8');
     const amendment = pv.beginOwnerPlanMutation(dir, {operation:'amend-writes', milestone:M, slice:S,
@@ -1166,6 +1177,9 @@ function exerciseLegacyRecovery(correction) {
       e=>e.code==='maintenance-authorization-required');
     assert.throws(()=>adapter.correct(dir,{...correctionInput,changes:[{...changes[0],before_sha256:'0'.repeat(64)}]},{prefsReader}),
       e=>e.code==='attempt-evidence-changed');
+    const beforeCorrection = fs.readdirSync(legacyRecords);
+    assert.throws(() => adapter.correct(dir, correctionInput, { prefsReader, failpoint: beforePublish }), e => e.code === 'CONTROLLER_FAILPOINT');
+    assert.deepStrictEqual(fs.readdirSync(legacyRecords), beforeCorrection, 'a failed staging write neither replaces the original nor consumes the correction');
     const revised = adapter.correct(dir,correctionInput,{prefsReader});
     assert.strictEqual(revised.original_sha256,record.record_sha256);
     assert.deepStrictEqual(tree(path.join(dir,'.gsd','forge','transactions')),historical);

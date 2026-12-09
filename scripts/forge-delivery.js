@@ -244,6 +244,7 @@ function contextReasons(envelope, expected) {
   if (!expected.inputPlanFingerprintValid) reasons.push('input_plan_fingerprint_invalid');
   if (!sameUnit(envelope.unit, expected.unit)) reasons.push('source_unit_mismatch');
   if (envelope.plan_fingerprint !== expected.planFingerprint) reasons.push('source_plan_fingerprint_mismatch');
+  if (envelope.kind === 'artifact' && envelope.result?.svn_source_bindings_consistent === false) reasons.push('svn_source_bindings_changed');
   for (const field of ['code_dir', 'revision', 'environment', 'captured_at']) if (!nonEmpty(envelope[field])) reasons.push(`source_context_missing:${field}`);
   if (nonEmpty(envelope.code_dir)) {
     try {

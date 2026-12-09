@@ -1149,7 +1149,11 @@ function captureRootDelivery(contract, planText, options = {}) {
     const sourcePolicy = require('./forge-delivery-source-policy');
     const sourceInventory = sourcePolicy.capture(envelope.code_dir, observed);
     const svnSources = sourcePolicy.captureSvnSources(envelope.code_dir, observed, svnSourcePaths[envelope.root_id]);
-    if (svnSources?.sha256 !== envelope.svn_source_bindings?.sha256) result.passed = false;
+    if (Object.hasOwn(svnSourcePaths, envelope.root_id) && (observed.vcs !== 'svn'
+      || observed.start_sha !== envelope.revision || svnSources?.sha256 !== envelope.svn_source_bindings?.sha256)) {
+      result.passed = false;
+      result.svn_source_bindings_consistent = false;
+    }
     const { svn_source_bindings: originalSvnSources, ...baseEnvelope } = envelope;
     return { ...baseEnvelope, kind: 'artifact', revision: observed.start_sha, workspace: observed.pre_dirty,
       ...(sourceInventory ? { source_inventory: sourceInventory } : {}),
