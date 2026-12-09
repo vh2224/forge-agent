@@ -1150,7 +1150,16 @@ async function recoverAttempt(options) {
   // never wrote (a started receipt); it is created by the first guarded save.
   const optIn = options.abandonment !== undefined;
   const deferredState = optIn && !fs.existsSync(options.stateFile);
-  const stateBytes = deferredState ? null : fs.readFileSync(options.stateFile);
+  let stateBytes = null;
+  if (!deferredState) {
+    try { stateBytes = fs.readFileSync(options.stateFile); }
+    catch (error) {
+      const request = options.request;
+      if (error.code === 'ENOENT' && !optIn && request.unitType === 'review-fix' && request.milestoneId && request.sliceId
+          && request.reviewFix?.boundary === 'slice' && canonicalRequest(request).scope === 'milestone') fail('review-fix-recovery-state-missing');
+      throw error;
+    }
+  }
   const state = stateBytes ? validateState(JSON.parse(stateBytes.toString('utf8'))) : undefined;
   let expectedStateHash = stateBytes ? digest(stateBytes) : null;
   let expectedRoots = digest(options.executionContract || { cwd: options.request.cwd });
