@@ -16,13 +16,19 @@ function bytes(file, limit = 16 * 1024 * 1024) {
 }
 function create(options = {}) {
   const { request, ownerReconciliation } = options;
+  // Issue 498 on a retained response: the corrected plan is an owner surface, so
+  // a verify-policy correction is only usable under a live owner reconciliation.
+  if (options.policyCorrection !== undefined && ownerReconciliation === undefined) fail('verification-repair-owner-reconciliation-required');
   if (ownerReconciliation !== undefined) return require('./forge-protected-owner-activity').withOwnerReconciliation(
     ownerReconciliation, request, () => construct(options));
   return construct(options);
 }
-function construct({ request, bindings, reference, assertAuthority, attestStoppedWriter, readPendingQuestions } = {}) {
+function construct({ request, bindings, reference, assertAuthority, attestStoppedWriter, readPendingQuestions, policyCorrection } = {}) {
   if (![assertAuthority, attestStoppedWriter, readPendingQuestions].every(fn => typeof fn === 'function')
       || typeof reference !== 'string' || !reference.trim() || reference.length > 512 || /[\r\n]/.test(reference)) fail('verification-repair-live-adapter-required');
+  const correction = policyCorrection !== undefined;
+  if (correction && (!Buffer.isBuffer(policyCorrection?.originalPlanBytes) || typeof policyCorrection.approveCorrection !== 'function'
+      || typeof policyCorrection.attestFailure !== 'function')) fail('verification-repair-correction-proof-required');
   const r = require('./forge-attempt-recovery').canonicalRequest(structuredClone(request));
   const side = require('./forge-unit-sidecar'), verify = require('./forge-verify'), runs = require('./forge-runs');
   if (r.scope !== 'milestone' || r.unitType !== 'execute-task' || !r.execution_contract
@@ -41,12 +47,22 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
   require('./forge-attempt-recovery').validateStateTarget(baseline.state_file, r, contract);
   const stateBytes = bytes(baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES), state = JSON.parse(stateBytes), { reconciliation, ...immutableState } = state;
   const plan = bytes(r.planFile), planText = plan.toString('utf8');
+  const originalPlan = correction ? policyCorrection.originalPlanBytes : plan, originalPlanText = originalPlan.toString('utf8');
   if (reconciliation || roots.digest(immutableState) !== baseline.state_sha256 || state.attempt !== r.dispatchId
       || roots.digest(state.execution_contract) !== roots.digest(contract) || roots.key(baseline.input.path) !== roots.key(r.planFile)
-      || hash(plan) !== baseline.input.sha256) fail('verification-repair-baseline-invalid');
+      || hash(originalPlan) !== baseline.input.sha256) fail('verification-repair-baseline-invalid');
   const identity = { dispatch_id: r.dispatchId, fingerprint: parent.fingerprint, recovery_identity_sha256: recoveryId };
-  verify.assertExecutionVerification(parent.verification_seal, contract, planText, identity);
-  const seal = structuredClone(parent.verification_seal), declared = structuredClone(bindings);
+  verify.assertExecutionVerification(parent.verification_seal, contract, originalPlanText, identity);
+  let seal = structuredClone(parent.verification_seal), correctionEvidence = null, failedRepair = null;
+  if (correction) {
+    // Issue 498: only the verify: block may differ; the new seal is derived from
+    // the corrected plan with the same request, identity and bindings.
+    const strip = require('./forge-sidecar-verification-successor').withoutVerifyBlock;
+    if (hash(plan) === baseline.input.sha256 || strip(originalPlanText) !== strip(planText)) fail('verification-repair-correction-scope');
+    seal = verify.normalizeExecutionVerification(contract, planText, r.verification || {}, {}, identity);
+    if (seal.sha256 === parent.verification_seal.sha256) fail('verification-repair-correction-unchanged');
+  }
+  const declared = structuredClone(bindings);
   const loc = side.locations(r);
   require('./forge-delivery').validateExecutionBindings(planText, contract, loc.rules[loc.delivery.input].unit, declared, seal);
   let result = parent.result, responseFile = null, responseBytes = null;
@@ -71,9 +87,31 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
   const checked = roots.validatePlan(planText, contract);
   const verifiedFiles = execution.verifyResult(r.cwd, { execution_contract: contract, claims: checked.writes, snapshots: state.repos }, result);
   const codeState = execution.replayState(r.cwd, contract);
-  if (parent.milestone_delivery && (parent.milestone_delivery.plan_sha256 !== hash(plan)
+  if (parent.milestone_delivery && (parent.milestone_delivery.plan_sha256 !== hash(originalPlan)
       || roots.digest(parent.milestone_delivery.code_state) !== roots.digest(codeState)
       || roots.digest(parent.milestone_delivery.verified_files) !== roots.digest(verifiedFiles))) fail('verification-repair-code-changed');
+  if (correction) {
+    // The failure is the actual capture of an earlier repair of this same parent
+    // under the original seal; a caller's assertion alone is not an observation.
+    const original = parent.verification_seal;
+    const observation = policyCorrection.attestFailure(Object.freeze({ dispatch_id: r.dispatchId, parent_receipt_sha256: hash(parentBytes),
+      original_seal_sha256: original.sha256, roots: original.roots.map(row => ({ root_id: row.root_id, command_sha256: row.commands.map(command => hash(command)) })) }));
+    const root = original.roots.find(row => row.root_id === observation?.root_id), command = root?.commands[observation?.check_index];
+    if (observation?.observed !== true || observation.reason_code !== 'execution-verification-failed' || !Number.isInteger(observation.exit_code)
+        || observation.exit_code === 0 || typeof observation.reference !== 'string' || !observation.reference.trim() || observation.reference.length > 512
+        || /[\r\n]/.test(observation.reference) || !Number.isInteger(observation.check_index) || observation.check_index < 0 || !command
+        || observation.command_sha256 !== hash(command) || typeof observation.receipt_file !== 'string') fail('verification-repair-failure-observation-required');
+    const failedFile = path.resolve(observation.receipt_file);
+    if (roots.key(path.dirname(failedFile)) !== roots.key(path.dirname(path.resolve(r.resultFile)))
+        || !/^forge-verification-repair-[a-f0-9]{48}\.receipt\.json$/.test(path.basename(failedFile))) fail('verification-repair-failure-capture-mismatch');
+    const failedBytes = bytes(failedFile), failed = JSON.parse(failedBytes);
+    const check = failed.delivery_capture?.gate?.roots?.find(row => row.root_id === observation.root_id)?.result?.checks?.[observation.check_index];
+    if (failed.phase !== 'executed' || failed.dispatch_id !== r.dispatchId || failed.verification_successor?.kind !== 'owner-criterion-verification-repair'
+        || failed.verification_successor.parent_receipt_sha256 !== hash(parentBytes) || failed.verification_successor.policy_correction
+        || failed.verification_seal?.sha256 !== original.sha256 || failed.delivery_capture?.passed !== false
+        || failed.delivery_capture.verification_policy_sha256 !== original.sha256 || check?.exitCode !== observation.exit_code) fail('verification-repair-failure-capture-mismatch');
+    failedRepair = { file: failedFile, bytes: failedBytes, observation };
+  }
   const actor = runs.observeHostSession(r.route.host_runtime, process.env.FORGE_CLAUDE_OWNER_SESSION_ID);
   if (!actor) fail('verification-repair-owner-required');
   const inputFiles = [...new Set([r.planFile, r.contextFile, r.securityFile, r.researchFile, r.roadmapFile, r.promptFile].filter(Boolean))]
@@ -93,17 +131,37 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
     if (!bytes(parentFile).equals(parentBytes) || !bytes(baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES).equals(stateBytes)
         || outputBytes === null && fs.existsSync(r.resultFile) || outputBytes !== null && (!fs.existsSync(r.resultFile) || !bytes(r.resultFile).equals(outputBytes))
         || responseFile && !bytes(responseFile).equals(responseBytes) || inputFiles.some(row => hash(bytes(row.file)) !== row.sha256)
-        || roots.digest(execution.replayState(r.cwd, contract)) !== roots.digest(codeState)) fail('verification-repair-source-changed');
+        || roots.digest(execution.replayState(r.cwd, contract)) !== roots.digest(codeState)
+        || failedRepair && !bytes(failedRepair.file).equals(failedRepair.bytes)) fail('verification-repair-source-changed');
     if (parent.retained_request) require('./forge-request-retention').assertForReceipt(historicalRequest, parent);
   }
   check();
+  if (correction) {
+    const approvalChallenge = Object.freeze({ dispatch_id: r.dispatchId, parent_receipt_sha256: hash(parentBytes),
+      failed_repair_receipt_sha256: hash(failedRepair.bytes), original_plan_sha256: hash(originalPlan), corrected_plan_sha256: hash(plan),
+      original_seal_sha256: parent.verification_seal.sha256, corrected_seal_sha256: seal.sha256,
+      corrected_commands: Object.freeze(seal.roots.map(row => Object.freeze({ root_id: row.root_id, commands: Object.freeze([...row.commands]) }))) });
+    const approval = policyCorrection.approveCorrection(approvalChallenge);
+    if (approval?.approved !== true || typeof approval.reference !== 'string' || !approval.reference.trim() || approval.reference.length > 512
+        || /[\r\n]/.test(approval.reference)) fail('verification-repair-correction-approval-required');
+    check();
+    const { observation } = failedRepair;
+    correctionEvidence = { kind: 'operator-verification-policy-correction', reference: approval.reference,
+      original_plan_sha256: approvalChallenge.original_plan_sha256, corrected_plan_sha256: approvalChallenge.corrected_plan_sha256,
+      original_seal_sha256: approvalChallenge.original_seal_sha256, corrected_seal_sha256: approvalChallenge.corrected_seal_sha256,
+      failed_repair_receipt_sha256: approvalChallenge.failed_repair_receipt_sha256,
+      failure_observation: { reference: observation.reference, root_id: observation.root_id, check_index: observation.check_index,
+        command_sha256: observation.command_sha256, exit_code: observation.exit_code } };
+  }
   const info = { schema_version: 1, kind: 'owner-criterion-verification-repair', reference, ...challenge,
-    verification_seal_sha256: seal.sha256, provider_called: false, worker_budget_unchanged: true };
+    verification_seal_sha256: seal.sha256, provider_called: false, worker_budget_unchanged: true,
+    ...(correctionEvidence ? { original_verification_seal_sha256: parent.verification_seal.sha256, policy_correction: correctionEvidence } : {}) };
   const prefix = path.join(path.dirname(r.resultFile), 'forge-verification-repair-' + crypto.randomBytes(24).toString('hex'));
   const receiptFile = prefix + '.receipt.json', resultFile = prefix + '.result.json';
   for (const file of [receiptFile, resultFile]) for (const root of [owner, ...contract.code_roots.map(row => row.path)]) require('./forge-xllm').validateResultFileTarget(file, root);
   const seed = { ...structuredClone(parent), phase: 'executed', result: structuredClone(result), verification_successor: info,
-    milestone_delivery: parent.milestone_delivery || { plan_sha256: hash(plan), verified_files: verifiedFiles,
+    verification_seal: structuredClone(seal),
+    milestone_delivery: parent.milestone_delivery || { plan_sha256: hash(originalPlan), verified_files: verifiedFiles,
       protected_owner: baseline.protected_owner, protected_roots: baseline.protected_roots, code_state: codeState } };
   delete seed.delivery_capture;
   function assertRecord(record) {

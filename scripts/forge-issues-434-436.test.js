@@ -10,8 +10,9 @@ async function fixture(fn) {
   try { const home = path.join(f.dir, 'home'); fs.mkdirSync(home); Object.assign(process.env, { HOME: home, USERPROFILE: home, FORGE_HOME: path.resolve(__dirname, '..') }); return await fn(f); }
   finally { process.env = env; f.cleanup(); }
 }
-function historical(f, { expired = false, result: buildResult, host = 'codex', legacyRequest = false } = {}) {
+function historical(f, { expired = false, result: buildResult, host = 'codex', legacyRequest = false, plan = null } = {}) {
   const request = require('./forge-issues-429-432.test').activityRequest(f, host);
+  if (plan) put(request.planFile, plan(fs.readFileSync(request.planFile, 'utf8')));
   const bindings = structuredClone(request.verification.bindings); delete request.verification.bindings;
   if (legacyRequest) { delete request.scope; delete request.phase; }
   if (expired) {
@@ -168,11 +169,66 @@ async function repairPipeline(withTransfer = false) { return fixture(async f => 
     await assert.rejects(side.runUnitSidecar(h.request, { verificationSuccessor: cap }), /already-used|authority-required|source-changed/);
   } finally { xllm.runExecute = originalRun; }
 }); }
+// Issue 498 on a retained response (receipt failed with execution-protected-metadata):
+// the plan verify: can never pass, so an approved correction of only that block is
+// re-verified by the owner repair, with the failure taken from an earlier repair's
+// actual capture and the plan change admitted by the live owner reconciliation.
+async function repairPolicyCorrection() { return fixture(async f => {
+  const bad = "verify:\n  - 'node -e \"process.exit(3)\"'\n", good = "verify:\n  - 'node -e \"process.exit(0)\"'\n";
+  const h = historical(f, { plan: text => text.replace('depends: []\n', 'depends: []\n' + bad) });
+  const badPlan = fs.readFileSync(h.request.planFile), dir = path.dirname(h.request.resultFile), xllm = require('./forge-xllm'), originalRun = xllm.runExecute;
+  const sha = value => require('crypto').createHash('sha256').update(value).digest('hex');
+  let providerCalls = 0; xllm.runExecute = async () => { providerCalls++; throw Error('unexpected provider'); };
+  try {
+    await assert.rejects(side.runUnitSidecar(h.request, { verificationSuccessor: repair.create(repairOptions(h)) }), { code: 'execution-verification-failed' });
+    const failedFile = fs.readdirSync(dir).filter(name => /^forge-verification-repair-[a-f0-9]{48}\.receipt\.json$/.test(name)).map(name => path.join(dir, name))[0];
+    const failed = JSON.parse(fs.readFileSync(failedFile)), rootRow = failed.delivery_capture.gate.roots[0];
+    const index = rootRow.result.checks.findIndex(check => check.exitCode !== 0);
+    assert(index >= 0); assert.equal(rootRow.result.checks[index].exitCode, 3);
+    const command = failed.verification_seal.roots.find(row => row.root_id === rootRow.root_id).commands[index];
+    put(h.request.planFile, badPlan.toString('utf8').replace(bad, good));
+    const policyCorrection = { originalPlanBytes: badPlan }, planRelative = path.relative(f.owner, h.request.planFile).replace(/\\/g, '/');
+    const decision = activity.reconciliationDecision(h.request, undefined, { policyCorrection }), opened = questions.openQuestions(decision);
+    assert(decision.questions[0].question.includes('verify:'));
+    questions.answer({ cwd: f.owner, identity: opened.identity_sha256, answers: [{ id: 'owner-delta-approval', answer: 'aprovado', source: 'user-text' }] });
+    const base = callbacks(f, h, { operatorDecision: opened.identity_sha256, policyCorrection });
+    const ownerReconciliation = activity.createOwnerReconciliation({ ...base, attestChanges: challenge => { const out = base.attestChanges(challenge);
+      return { ...out, changes: out.changes.map(row => row.path === planRelative ? { ...row, kind: 'policy-correction' } : row) }; } });
+    const observe = () => ({ observed: true, reason_code: 'execution-verification-failed', exit_code: 3, reference: 'fixture:failed-repair-capture',
+      root_id: rootRow.root_id, check_index: index, command_sha256: sha(command), receipt_file: failedFile });
+    let approvals = 0;
+    const approve = challenge => { approvals++; assert.equal(challenge.original_plan_sha256, sha(badPlan)); assert.equal(challenge.failed_repair_receipt_sha256, sha(fs.readFileSync(failedFile)));
+      assert(challenge.corrected_commands[0].commands.some(row => row.includes('process.exit(0)'))); return { approved: true, reference: 'conversation:fixture-operator-verify-correction' }; };
+    const correction = (extra = {}) => ({ originalPlanBytes: badPlan, approveCorrection: approve, attestFailure: observe, ...extra });
+    const correct = (extra = {}) => repair.create(repairOptions(h, { ownerReconciliation, policyCorrection: correction(extra) }));
+    assert.throws(() => repair.create(repairOptions(h, { policyCorrection: correction() })), /owner-reconciliation-required/);
+    assert.throws(() => correct({ attestFailure: undefined }), /correction-proof-required/);
+    assert.throws(() => correct({ originalPlanBytes: fs.readFileSync(h.request.planFile) }), /baseline-invalid/);
+    assert.throws(() => correct({ attestFailure: () => ({ ...observe(), exit_code: 0 }) }), /failure-observation-required/);
+    assert.throws(() => correct({ attestFailure: () => ({ ...observe(), command_sha256: sha('other') }) }), /failure-observation-required/);
+    assert.throws(() => correct({ attestFailure: () => ({ ...observe(), receipt_file: h.parentFile }) }), /failure-capture-mismatch/);
+    assert.throws(() => correct({ attestFailure: () => ({ ...observe(), exit_code: 2 }) }), /failure-capture-mismatch/);
+    assert.throws(() => correct({ approveCorrection: () => ({ approved: false }) }), /approval-required/);
+    assert.equal(providerCalls, 0);
+    const cap = correct(), view = repair.read(cap, h.request);
+    assert.equal(view.info.policy_correction.reference, 'conversation:fixture-operator-verify-correction');
+    assert.equal(view.info.policy_correction.corrected_plan_sha256, sha(fs.readFileSync(h.request.planFile)));
+    assert.notEqual(view.seal.sha256, failed.verification_seal.sha256);
+    const result = await side.runUnitSidecar(h.request, { verificationSuccessor: cap, ownerReconciliation });
+    assert.equal(result.status, 'done'); assert.equal(providerCalls, 0); unchanged(f, h);
+    const delivery = require('./forge-milestone-time-clock').readCurrentTaskDelivery({ cwd: f.owner, milestone: 'M001', slice: 'S01', task: 'T01', begunAt: 0, completedAt: Date.now() + 1000 });
+    assert.equal(delivery.status, 'proven', JSON.stringify(delivery));
+    const begin = require('./forge-unit-controller').lookupRecord(f.owner, 'transaction', 'fixture-begin');
+    const completed = require('./forge-orchestrate').run('complete', { cwd: f.owner, milestone: 'M001', unit: 'execute-task/T01', begin_key: 'fixture-begin', host_runtime: 'codex', owner_token: 'fixture-loop', generation: begin.generation, result: { status: 'done', summary: 'verification policy correction repair' } });
+    assert.equal(completed.outcome, 'completed', JSON.stringify(completed));
+  } finally { xllm.runExecute = originalRun; }
+}); }
 const cases = [{ name: 'preflight-coverage', fn: preflight }, { name: 'hook-stable-decision', fn: () => hookDecision() },
   { name: 'hook-decision-negatives', fn: () => hookDecision(true) }, { name: 'transfer-open-begin', fn: () => transfer() },
   { name: 'transfer-negatives', fn: () => transfer(true) }, { name: 'verification-repair-negatives', fn: repairNegative },
   { name: 'verification-repair-pipeline', fn: () => repairPipeline() }, { name: 'cross-session-repair-pipeline', fn: () => repairPipeline(true) },
-  { name: 'retained-result-negatives', fn: retainedNegatives }, { name: 'transfer-scope-negatives', fn: transferScopeNegatives }];
+  { name: 'retained-result-negatives', fn: retainedNegatives }, { name: 'transfer-scope-negatives', fn: transferScopeNegatives },
+  { name: 'verification-repair-policy-correction', fn: repairPolicyCorrection }];
 async function main() { for (const row of require('./forge-ci-units').selectCases(cases)) { await row.fn(); console.log('PASS ' + row.name); } }
 module.exports = { cases, main, fixture, historical, repairOptions, unchanged };
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });
