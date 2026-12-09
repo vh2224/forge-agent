@@ -1359,10 +1359,20 @@ function historicalDecisionRecord(view, relative, pins) {
       || identity.slice !== (r.sliceId ?? null) || identity.task !== r.taskId || identity.workflow_id !== r.milestoneId
       || identity.dispatch_id !== null || identity.request_fingerprint !== null || identity.receipt_phase !== null) return false;
   const purpose = /^(owner-delta|code-root-append)\/([a-f0-9]{64})$/.exec(identity.decision_set || '');
-  const questionId = purpose?.[1] === 'owner-delta' ? 'owner-delta-approval' : 'code-root-append-approval';
-  if (!purpose || answer.questions?.length !== 1 || answer.questions[0].id !== questionId
-      || answer.questions[0].status !== 'resolved' || !answer.questions[0].question.includes(purpose[2])
-      || roots.digest(answer.questions) !== roots.digest(state.questions)) return false;
+  // An approved verify-policy correction is itself an operator decision, asked as a
+  // functional question of this same task while the attempt was retained. Only
+  // under that correction, a fully resolved plain-set record of the exact task
+  // identity is admitted as data; unknown purpose/hash sets still refuse.
+  const functional = !purpose && view.policyCorrection === true && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(identity.decision_set || '');
+  if (functional) {
+    if (!Array.isArray(answer.questions) || !answer.questions.length || answer.questions.some(row => row?.status !== 'resolved')
+        || roots.digest(answer.questions) !== roots.digest(state.questions)) return false;
+  } else {
+    const questionId = purpose?.[1] === 'owner-delta' ? 'owner-delta-approval' : 'code-root-append-approval';
+    if (!purpose || answer.questions?.length !== 1 || answer.questions[0].id !== questionId
+        || answer.questions[0].status !== 'resolved' || !answer.questions[0].question.includes(purpose[2])
+        || roots.digest(answer.questions) !== roots.digest(state.questions)) return false;
+  }
   // Response polarity deliberately supplies no authority. The already validated
   // CURRENT owner approval covers both exact hashes, which stay in reviewed.
   pins.set(hash, { rows, questions_sha256: roots.digest(answer.questions) });
