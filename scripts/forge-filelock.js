@@ -33,10 +33,14 @@ function readLock(file, canonical) {
   let content;
   try { content = fs.readFileSync(file, 'utf8'); }
   catch (error) { return error.code === 'ENOENT' ? { state: 'absent' } : { state: 'unreadable', reason: 'lock_read_failed', errno: error.code }; }
+  return parseLock(content, canonical);
+}
+function parseLock(content, canonical) {
   let meta;
   try { meta = JSON.parse(content); }
   catch { return { state: 'unreadable', reason: 'lock_invalid_json' }; }
-  if (!meta || typeof meta !== 'object' || Array.isArray(meta) || meta.file_path !== canonical ||
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta) || typeof meta.file_path !== 'string' ||
+      (canonical !== undefined && meta.file_path !== canonical) ||
       typeof meta.owner_token !== 'string' || !meta.owner_token || typeof meta.generation !== 'string' || !meta.generation ||
       !(meta.run_id === null || typeof meta.run_id === 'string') ||
       !(meta.session_id === null || typeof meta.session_id === 'string') ||
@@ -135,9 +139,15 @@ function classifyHolder(cwd, runId) {
 function isHolderRunActive(cwd, runId) { return classifyHolder(cwd, runId).activity === 'live'; }
 // Keep this name byte-identical to v1: it is the shared compatibility authority.
 function guardName(filePath) { return `filelock-${crypto.createHash('sha256').update(String(filePath), 'utf8').digest('hex')}`; }
-function withGuard(cwd, filePath, fn, allowStaleRecovery = true) {
+function withGuard(cwd, filePath, fn, allowStaleRecovery = true, processOwned = false) {
   const name = guardName(filePath);
-  const guard = mutex.tryAcquireSync(cwd, `${name}-v2`, { ttlMs: 5_000, allowStaleRecovery });
+  // A transfer can hold this guard across multiple snapshots and the registry
+  // CAS. Ordinary v2 callers must not take it on age, and a retry can only
+  // recover the exact guard of a process that has actually exited.
+  const options = processOwned
+    ? { ttlMs: Number.MAX_SAFE_INTEGER, allowStaleRecovery: false, processOwnerOnly: true }
+    : { ttlMs: 5_000, allowStaleRecovery };
+  const guard = mutex.tryAcquireSync(cwd, `${name}-v2`, options);
   if (!guard) return { acquired: false, reason: 'guard_busy', holder: null };
   let compatibility;
   let outcome;
@@ -270,13 +280,13 @@ function recoverySnapshot(file) {
 function sameRecoverySnapshot(a, b) {
   return a.bytes.equals(b.bytes) && ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'nlink'].every(k => a.stat[k] === b.stat[k]);
 }
-function recoveryEvidencePath(cwd, canonical) {
+function recoveryEvidencePath(cwd, canonical, suffix = crypto.randomUUID()) {
   const parent = path.dirname(locksDir(cwd));
   const dir = path.join(parent, 'file-lock-recovery');
   fs.mkdirSync(dir, { recursive: true });
   if (fs.lstatSync(dir).isSymbolicLink() || !fs.lstatSync(dir).isDirectory() ||
       path.dirname(fs.realpathSync(dir)) !== fs.realpathSync(parent)) throw Error('recovery_unsafe_archive');
-  return path.join(dir, path.basename(lockPathFor(cwd, canonical)) + '.recovery-' + crypto.randomUUID());
+  return path.join(dir, path.basename(lockPathFor(cwd, canonical)) + '.recovery-' + suffix);
 }
 function recoverRelativeLegacy(cwd, canonical, expected) {
   if (!runs || typeof runs.withRegistryFence !== 'function') return { ok: false, reason: 'holder_unmeasured_or_live' };
@@ -385,14 +395,17 @@ function interruptedSessionLocks(cwd, expected) {
   if (fs.lstatSync(dir).isSymbolicLink() || !fs.lstatSync(dir).isDirectory()) return { ok: false, locks, foreign: ['<locks-dir>'] };
   for (const name of fs.readdirSync(dir).sort()) {
     const file = path.join(dir, name);
-    let meta = null, bytes = null;
+    let meta, bytes;
     try {
-      const stat = fs.lstatSync(file);
-      if (/^v2-[a-f0-9]{64}\.json$/.test(name) && stat.isFile() && !stat.isSymbolicLink()) { bytes = fs.readFileSync(file); meta = JSON.parse(bytes.toString('utf8')); }
-    } catch { meta = null; }
-    const state = meta && typeof meta.file_path === 'string' && lockPathFor(cwd, meta.file_path) === file ? readLock(file, meta.file_path) : null;
-    if (!state || state.state !== 'present' || state.metadata.run_id !== expected.runId || state.metadata.session_id !== expected.sessionId
-        || !expected.sessionId || expected.sessionId === expected.currentSessionId || !(ageOf(state.metadata, now) > state.metadata.ttl_ms)) {
+      if (/^v2-[a-f0-9]{64}\.json$/.test(name)) {
+        bytes = recoverySnapshot(file).bytes;
+        const parsed = parseLock(bytes.toString('utf8'));
+        if (parsed.state === 'present' && canonicalPath(cwd, parsed.metadata.file_path) === parsed.metadata.file_path
+            && lockPathFor(cwd, parsed.metadata.file_path) === file) meta = parsed.metadata;
+      }
+    } catch { /* Unreadable entries remain outside the admitted inventory. */ }
+    if (!meta || meta.run_id !== expected.runId || meta.session_id !== expected.sessionId
+        || !expected.sessionId || expected.sessionId === expected.currentSessionId || !(ageOf(meta, now) > meta.ttl_ms)) {
       foreign.push(name); continue;
     }
     locks.push({ name, canonical: meta.file_path, sha256: crypto.createHash('sha256').update(bytes).digest('hex') });
@@ -432,4 +445,68 @@ function archiveInterruptedSessionLock(cwd, lock, expected, handle, unit) {
   return outcome && 'ok' in outcome ? outcome : { ok: false, reason: (outcome && outcome.reason) || 'guard_busy' };
 }
 
-module.exports = { interruptedSessionLocks, archiveInterruptedSessionLock, acquireFileLock, renewFileLock, touchFileLock, releaseFileLock, releaseFileLockDetailed, checkFileLock, recoverFileLock, lockPathFor, encodePath, isHolderRunActive, classifyHolder, HOLDER_ACTIVITY, HOLDER_REASONS, DEFAULT_TTL_MS, LOCK_BASENAME_MAX };
+function stoppedOwnerLockSnapshot(cwd, expected, transfer) {
+  const directory = locksDir(cwd), stat = fs.lstatSync(directory);
+  const file = lockPathFor(cwd, expected.canonical);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || canonicalPath(cwd, expected.canonical) !== expected.canonical
+      || path.basename(file) !== expected.name) {
+    throw Object.assign(new Error('unexpected stopped owner lock path'), { code: 'owner-resume-file-lock-present' });
+  }
+  const snapshot = recoverySnapshot(file), state = parseLock(snapshot.bytes.toString('utf8'), expected.canonical);
+  const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+  if (state.state !== 'present' || legacyCandidates(cwd, expected.canonical).length || state.metadata.run_id !== transfer.runId
+      || !state.metadata.session_id || hash(state.metadata.session_id) !== transfer.previousSessionSha256
+      || hash(snapshot.bytes) !== expected.sha256 || !(ageOf(state.metadata, nowOf(transfer)) > state.metadata.ttl_ms)
+      || !sameRecoverySnapshot(snapshot, recoverySnapshot(file))) {
+    throw Object.assign(new Error('stopped owner lock changed'), { code: 'owner-resume-file-lock-present' });
+  }
+  return file;
+}
+
+function withStoppedOwnerTransferLocks(cwd, handle, commit) {
+  const read = () => require('./forge-runs').assertStoppedOwnerTransferLockAuthority(cwd, handle, 'before');
+  const { locks } = read(), held = [];
+  const verify = () => {
+    const transfer = read();
+    for (let i = 0; i < locks.length; i++) {
+      assertGuard(held[i]);
+      stoppedOwnerLockSnapshot(cwd, locks[i], transfer);
+    }
+  };
+  const acquireNext = index => {
+    if (index === locks.length) return { ok: true, value: commit(verify) };
+    return withGuard(cwd, locks[index].canonical, guard => {
+      held.push(guard);
+      return acquireNext(index + 1);
+    }, false, true);
+  };
+  return acquireNext(0);
+}
+
+function archiveStoppedOwnerTransferLock(cwd, handle, index) {
+  const read = () => require('./forge-runs').assertStoppedOwnerTransferLockAuthority(cwd, handle, 'after');
+  const transfer = read(), expected = transfer.locks[index];
+  if (!expected) throw Object.assign(new Error('lock outside stopped owner transfer'), { code: 'owner-resume-file-lock-present' });
+  return withGuard(cwd, expected.canonical, guard => {
+    read();
+    const evidence = recoveryEvidencePath(cwd, expected.canonical, 'owner-' + transfer.operation);
+    try {
+      const archived = recoverySnapshot(evidence);
+      if (crypto.createHash('sha256').update(archived.bytes).digest('hex') !== expected.sha256) {
+        return { ok: false, reason: 'archive_changed' };
+      }
+      // An already archived byte image proves this step even if a later
+      // holder has lawfully acquired the same path. Never touch that lock.
+      return { ok: true, reason: 'already_archived' };
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    const file = stoppedOwnerLockSnapshot(cwd, expected, read());
+    read();
+    assertGuard(guard);
+    fs.renameSync(file, evidence);
+    return { ok: true, reason: 'archived' };
+  }, false, true);
+}
+
+module.exports = { interruptedSessionLocks, archiveInterruptedSessionLock, withStoppedOwnerTransferLocks, archiveStoppedOwnerTransferLock, acquireFileLock, renewFileLock, touchFileLock, releaseFileLock, releaseFileLockDetailed, checkFileLock, recoverFileLock, lockPathFor, encodePath, isHolderRunActive, classifyHolder, HOLDER_ACTIVITY, HOLDER_REASONS, DEFAULT_TTL_MS, LOCK_BASENAME_MAX };

@@ -503,7 +503,7 @@ Branch on `$STATUS`:
   ```
   `same-owner-active` proceeds directly to the strict update below, even if this session owns another run: this command has an explicit target. Hooks without a target still refuse ambiguous ownership.
 
-  `same-owner-inactive` is a reactivation, not a transfer: do not attest that the current owner died. The trusted host first inspects its processes, receipts and every possible writer root; replay/publish saved results or perform the existing reconciliation when needed. Only after observing workspace quiescence, run the following actual operation and then the strict update below:
+  For `same-owner-inactive` or `same-owner-file-lock-cleanup-required`, the trusted host first inspects processes, receipts and every possible writer root. Reuse saved results and reconcile remaining writes. Once the workspace is observed quiescent, run the following operation with the freshly inspected snapshot. A pending cleanup must finish before the strict update or any worker launch:
   ```bash
   node "$FORGE_SCRIPTS_DIR/forge-runs.js" --resume-owner "$RUN_ID" --observed-owner --host-runtime claude --expected-owner-session '${CLAUDE_SESSION_ID}' --expected-record-sha256 "$OWNER_RESUME_SHA" --confirm-workspace-quiescent --cwd "$WORKING_DIR" || exit 1
   ```
@@ -2132,7 +2132,10 @@ pass that exact object as `resumedPublication` in the normal Sidecar request or
 the supervised Native options. Pass the snapshot's `workflow_id` as `workflowId`
 and a fresh `dispatchId` in the Sidecar request or Native `telemetryIdentity`.
 For Native, keep the existing `scope`, `contextRoot`, `milestoneId`, unit identity
-and `milestoneTimeContext` bound to the resumed unit. One publisher owns the
+and `milestoneTimeContext` bound to the resumed unit. For a resumed `plan-slice`,
+pass the exact milestone plan artifact `request` described in `shared/forge-dispatch.md`.
+Wait for owner publication of the returned slice and task plans before completion.
+One publisher owns the
 selected BEGIN. Resume the exact attempt or reconcile it through the controller
 before opening another. Complete through the normal controller after publication.
 

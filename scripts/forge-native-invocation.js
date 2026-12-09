@@ -11,6 +11,7 @@ const crypto = require('crypto');
 
 const { modelToAlias } = require('./forge-model-alias.js');
 const modelPolicy = require('./forge-model-policy.js');
+const resumedPlanHandoffs = new WeakMap();
 
 function text(value) {
   return value === null || value === undefined ? '' : String(value).trim();
@@ -255,6 +256,55 @@ function buildNativeHostIntent(input, host, dispatch) {
     hint: 'Expose these sealed arguments to the original host; authenticated PreToolUse must admit execution before Agent runs.' };
 }
 
+function isResumedNativePlan(options) {
+  const request = options.request || options.telemetryIdentity;
+  const selected = options.resumedPublication === undefined ? request?.resumedPublication : options.resumedPublication;
+  const timedUnit = options.milestoneTimeContext?.unit;
+  return selected !== undefined && request?.scope !== 'standalone-task'
+    && (request?.unitType === 'plan-slice' || typeof timedUnit === 'string' && timedUnit.startsWith('plan-slice/'));
+}
+
+const RESUMED_PLAN_RESULT_CONTRACT = [
+  '## Resumed native slice planning',
+  'Read the current slice and task plans in the owner. This invocation returns artifacts to the owner for publication.',
+  'Do not write, rename, or delete plan or draft files during this invocation. This overrides file-writing instructions for ordinary planning.',
+  'Return the complete S-plan and every listed T-plan, even when the plan stays byte-for-byte unchanged.',
+  'Use exactly this final result form:',
+  '---GSD-WORKER-RESULT---',
+  'status: done',
+  'result_json: {"summary":"...","questions":[],"slice_plan":{"content":"..."},"task_plans":[{"id":"T01","content":"..."}]}',
+  '---END-RESULT---',
+  'If work is partial or blocked, use that status and return only summary and questions in result_json. Do not attach plan content.'
+].join('\n');
+
+function resumedPlanResult(value) {
+  const raw = typeof value === 'string' ? value : value?.finalText || value?.output || value?.text;
+  // One slice plus up to seven tasks from the ordinary plan transport.
+  const maxBytes = 8 * require('./forge-plan-validation').MAX_PLAN_BYTES;
+  if (typeof raw !== 'string' || raw.length > maxBytes || Buffer.byteLength(raw, 'utf8') > maxBytes) return null;
+  const parsed = require('./forge-worker-result').parseJsonEnvelope(raw);
+  const result = parsed.payload;
+  const fields = parsed.status === 'done' ? ['questions', 'slice_plan', 'summary', 'task_plans'] : ['questions', 'summary'];
+  if (!parsed.ok || !result || typeof result !== 'object' || Array.isArray(result)
+      || Object.keys(result).sort().join(',') !== fields.join(',')
+      || typeof result.summary !== 'string' || !result.summary.trim() || !Array.isArray(result.questions)) return null;
+  if (parsed.status === 'done' && (!result.slice_plan || Object.keys(result.slice_plan).join(',') !== 'content'
+      || typeof result.slice_plan.content !== 'string' || !Array.isArray(result.task_plans)
+      || result.task_plans.length < 1 || result.task_plans.length > 7
+      || result.task_plans.some(plan => !plan || Object.keys(plan).sort().join(',') !== 'content,id'
+        || typeof plan.id !== 'string' || typeof plan.content !== 'string'))) return null;
+  return { status: parsed.status, ...result };
+}
+
+function consumeResumedPlanHandoff(witness, request, stage) {
+  const held = resumedPlanHandoffs.get(witness);
+  if (!held || held.request !== request || held.stage !== stage) {
+    throw Object.assign(new Error('Resumed native plan handoff is not live'), { code: 'plan-native-handoff-required' });
+  }
+  resumedPlanHandoffs.delete(witness);
+  return held;
+}
+
 function buildNativeInvocation(options) {
   const input = options || {};
   const host = text(input.hostRuntime || input.host_runtime).toLowerCase();
@@ -286,7 +336,8 @@ function buildNativeInvocation(options) {
   const model = text(dispatch.model_resolved || dispatch.model);
   const effort = text(dispatch.effort);
   const promptValue = input.prompt !== undefined ? input.prompt : input.message;
-  const prompt = typeof promptValue === 'string' ? promptValue : '';
+  const rawPrompt = typeof promptValue === 'string' ? promptValue : '';
+  const prompt = rawPrompt.trim() && isResumedNativePlan(input) ? `${rawPrompt}\n\n${RESUMED_PLAN_RESULT_CONTRACT}` : rawPrompt;
   const agentType = text(input.agentType || input.agent_type || input.subagentType || input.subagent_type);
   if (!model || prompt.trim() === '' || !agentType) {
     return refusal(host, 'invalid-native-invocation-input',
@@ -536,14 +587,25 @@ async function invokeNative(options, invoke) {
       final_evidence: telemetryApi.captureFinal({ identity: options, route: options.resolvedDispatch }) };
   }
   let packagedCallback;
+  const deliveredPrompt = invocation.args.prompt || invocation.args.message;
   const evidence = telemetryApi.observeFinal({ ...options, onPackagedContext: value => { packagedCallback = options.onPackagedContext?.(value); }, model: invocation.telemetry.model_argument,
     effort: invocation.telemetry.effort_resolved }, invocation.args,
-    options.promptContext ?? (invocation.args.prompt || invocation.args.message), 'native-tool');
+    isResumedNativePlan(options) ? deliveredPrompt : options.promptContext ?? deliveredPrompt, 'native-tool');
   let invoked = false;
   let refused = null;
   let observedProvider;
   let supervised;
   let resumedPublication;
+  let startedPlan, planRequest, planPublisher, planDeliveryAttempted;
+  const planWitness = Object.freeze({});
+  const handoffPlan = (stage, data = {}) => resumedPlanHandoffs.set(planWitness, { request: planRequest, stage, ...data });
+  const savePlanFailure = async reason => {
+    if (!startedPlan || planDeliveryAttempted) return;
+    planDeliveryAttempted = true;
+    handoffPlan('return', { start: startedPlan, refusal: reason, providerCalled: observedProvider ?? 'unknown' });
+    try { await planPublisher.acceptResumedNativePlan(planRequest, planWitness); }
+    catch { /* Keep the original invocation failure; receipts with unknown writes are preserved. */ }
+  };
   // The host identity rides on the lifecycle only when the host adapter reported one.
   const hostIdentity = () => supervised?.lifecycle?.host_identity
     ? { host_identity: { ...supervised.lifecycle.host_identity } } : {};
@@ -582,11 +644,29 @@ async function invokeNative(options, invoke) {
     if (selectedBegin !== undefined && !publicationRequest) {
       throw Object.assign(new Error('Missing resumed publication scope'), { code: 'execution-resume-delivery-required' });
     }
-    if (publicationRequest) require('./forge-unit-controller').validateResumedPublisher(scope.cwd, publicationRequest);
+    if (isResumedNativePlan(options)) {
+      const roots = require('./forge-code-roots');
+      if (!retained || retained.scope !== 'milestone' || retained.phase !== 'plan' || retained.unitType !== 'plan-slice'
+          || !retained.resultFile || retained.dispatchId !== publicationRequest.dispatch_id || !retained.workflowId
+          || !retained.route || roots.digest(retained.route) !== roots.digest(options.resolvedDispatch)
+          || retained.resumedPublication !== undefined && roots.digest(retained.resumedPublication) !== roots.digest(selectedBegin)) {
+        throw Object.assign(new Error('Missing exact resumed native plan request'), { code: 'plan-native-request-invalid', provider_called: false });
+      }
+      require('./forge-milestone-time-admission').assertOwnerTransportEntry(options);
+      planRequest = { ...retained, resumedPublication: selectedBegin };
+      planPublisher = require('./forge-unit-sidecar');
+      const retainedPlan = await planPublisher.replayResumedNativePlan(planRequest);
+      if (retainedPlan) {
+        const { status, ...payload } = retainedPlan;
+        const result = require('./forge-worker-result').formatResultBlock({ status, result_json: JSON.stringify(payload) });
+        return { ...invocation, result, provider_called: false, replayed: true, final_evidence: evidence };
+      }
+    } else if (publicationRequest) require('./forge-unit-controller').validateResumedPublisher(scope.cwd, publicationRequest);
     // The observer is a Forge capability for the host adapter, never a tool argument.
     supervised = await supervision.supervise({ ...options.lifecycle,
       identity,
-      route: options.resolvedDispatch, terminal: options.terminalResult,
+      route: options.resolvedDispatch,
+      ...(planRequest ? { terminal: value => resumedPlanResult(value) !== null } : { terminal: options.terminalResult }),
       dispatchId: options.telemetryIdentity?.dispatchId ?? null,
       ...(options.nativeHostAdmission === undefined ? {} : {
         nativeHostAdmission: options.nativeHostAdmission, nativeHostRequest: options.nativeHostRequest,
@@ -595,9 +675,13 @@ async function invokeNative(options, invoke) {
       try {
         require('./forge-milestone-time-admission').assertOwnerTransportEntry(options);
         assertNativeReviewLeg(options);
-        if (publicationRequest) {
+        if (planRequest || publicationRequest) {
           try {
-            resumedPublication = require('./forge-unit-controller').registerResumedPublisher(scope.cwd, publicationRequest);
+            if (planRequest) {
+              handoffPlan('launch');
+              startedPlan = planPublisher.beginResumedNativePlan(planRequest, planWitness);
+            }
+            else resumedPublication = require('./forge-unit-controller').registerResumedPublisher(scope.cwd, publicationRequest);
           } catch (error) {
             error.provider_called = false;
             throw error;
@@ -609,6 +693,7 @@ async function invokeNative(options, invoke) {
     });
     observedProvider = supervised.provider_called;
     if (!supervised.ok) {
+      await savePlanFailure(supervised.reason_code);
       const layer = refusalLayer(supervised.reason_code, refused, 'native-lifecycle');
       const outcome = { ...invocation, ok: false, result: null,
         reason_code: supervised.reason_code === 'native-terminal-unobserved' && options.invalidTerminalReason
@@ -633,7 +718,12 @@ async function invokeNative(options, invoke) {
         || readback.source !== undefined && typeof readback.source !== 'string')) {
       throw Object.assign(new Error('native-readback-invalid'), { code: 'native-readback-invalid' });
     }
-    if (publicationRequest) {
+    if (planRequest) {
+      planDeliveryAttempted = true;
+      handoffPlan('return', { start: startedPlan, result: resumedPlanResult(result),
+        providerCalled: supervised.provider_called, telemetry: invocation.telemetry });
+      await planPublisher.acceptResumedNativePlan(planRequest, planWitness);
+    } else if (publicationRequest) {
       const returned = typeof result === 'string' ? result : result?.finalText || result?.output || result?.text;
       const terminal = require('./forge-worker-result').classifyReturn(returned);
       if (terminal.shape === 'complete' && terminal.status === 'done') {
@@ -662,6 +752,7 @@ async function invokeNative(options, invoke) {
     };
   } catch (error) {
     error = error && typeof error === 'object' ? error : {};
+    await savePlanFailure(error.code || 'native-invocation-failed');
     return {
       ...invocation,
       ok: false,
@@ -690,3 +781,5 @@ module.exports = {
   codexTaskName,
   humanTaskName,
 };
+
+Object.defineProperty(module.exports, 'consumeResumedPlanHandoff', { value: consumeResumedPlanHandoff });

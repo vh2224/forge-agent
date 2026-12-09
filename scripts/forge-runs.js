@@ -318,7 +318,11 @@ function oldestActive(cwd) {
 function writeAtomic(...args) {
   return require('./forge-owner-transport-window').withMutation(require('./forge-owner-transport-window').metadataOwner(args[0]), () => writeAtomicInsideOwnerWindow(...args));
 }
-function writeAtomicInsideOwnerWindow(filePath, record) {
+function writeAtomicInsideOwnerWindow(filePath, record, cleanupAuthority) {
+  if (cleanupAuthority !== STOPPED_OWNER_LOCK_UPDATE && Array.isArray(record.owner_resume_history)
+      && record.owner_resume_history.some(row => row && Object.hasOwn(row, 'file_lock_cleanup'))) {
+    throw resumeError('owner-resume-file-lock-authority-required');
+  }
   if (record.batch_locator != null) validateBatchLocator(record.batch_locator, record.id);
   if (record.batch_retirements !== undefined) validateBatchRetirements(record.batch_retirements, record.id);
   const dir  = path.dirname(filePath);
@@ -496,6 +500,7 @@ function update(cwd, id, patch, guard) {
   return withRegistryFence(cwd, () => withRunLock(cwd, id, () => {
     const current = get(cwd, id);
     if (!current) throw new Error(`forge-runs.update: run ${id} not found`);
+    if (pendingOwnerFileLockCleanup(current)) throw resumeError('owner-resume-file-lock-cleanup-pending');
     const next = Object.assign({}, current, normalizeMetadataPatch(patch));
     assertRetiredTransition(current, next);
     writeAtomic(runFile(cwd, id), next);
@@ -526,19 +531,22 @@ function update(cwd, id, patch, guard) {
  * anyway. The return shape is deliberately DIFFERENT from `update`'s (which
  * returns the record) so no caller can confuse the two.
  */
-function updateWith(cwd, id, mutator, guard) {
+function updateWith(cwd, id, mutator, guard, cleanupAuthority) {
   if (typeof mutator !== 'function') {
     throw new Error('forge-runs.updateWith: mutator must be a function');
   }
   return withRegistryFence(cwd, () => withRunLock(cwd, id, () => {
     const current = get(cwd, id);
     if (!current) throw new Error(`forge-runs.updateWith: run ${id} not found`);
+    if (pendingOwnerFileLockCleanup(current) && cleanupAuthority !== STOPPED_OWNER_LOCK_UPDATE) {
+      throw resumeError('owner-resume-file-lock-cleanup-pending');
+    }
     const retiredBefore = current.task_retirement ? JSON.parse(JSON.stringify(current)) : null;
     const patch = mutator(current);
     if (patch === null || patch === undefined) return { updated: false, record: current };
     const next = Object.assign({}, current, normalizeMetadataPatch(patch));
     assertRetiredTransition(retiredBefore, next);
-    writeAtomic(runFile(cwd, id), next);
+    writeAtomic(runFile(cwd, id), next, cleanupAuthority);
     refreshLegacyAlias(cwd);
     return { updated: true, record: next };
   }), guard);
@@ -548,6 +556,7 @@ function remove(cwd, id, guard) {
   return withRegistryFence(cwd, () => withRunLock(cwd, id, () => {
     const f = runFile(cwd, id);
     if (fs.existsSync(f)) {
+      if (pendingOwnerFileLockCleanup(get(cwd, id))) throw resumeError('owner-resume-file-lock-cleanup-pending');
       require('./forge-unit-controller').archiveOwnerInterruptionWitnesses(cwd, id);
       fs.unlinkSync(f);
     }
@@ -567,7 +576,7 @@ function cleanupStale(cwd, thresholdMs) {
     if ((now - (r.last_heartbeat || 0)) > threshold) {
       try { remove(cwd, r.id); }
       catch (error) {
-        if (error.code === 'owner-interruption-reentry-pending') continue;
+        if (['owner-interruption-reentry-pending', 'owner-resume-file-lock-cleanup-pending'].includes(error.code)) continue;
         throw error;
       }
       removed.push(r.id);
@@ -690,6 +699,46 @@ Run record migrated by forge-runs.js on ${nowIso}. Legacy single-run STATE.md wa
 // are not OS observations and cannot be inferred from inactive/age/imported JSON.
 function resumeError(reason) { return Object.assign(new Error(reason), { code: reason }); }
 function resumeDigest(bytes) { return require('crypto').createHash('sha256').update(bytes).digest('hex'); }
+const stoppedOwnerLockAuthorities = new WeakMap();
+const STOPPED_OWNER_LOCK_UPDATE = Symbol('stopped owner lock update');
+function pendingOwnerFileLockCleanup(record) {
+  const row = Array.isArray(record?.owner_resume_history) ? record.owner_resume_history.at(-1) : null;
+  return row && Object.hasOwn(row, 'file_lock_cleanup') ? row : null;
+}
+function ownerLockCleanupOperation(id, row, locks) {
+  return resumeDigest(JSON.stringify([id, row.previous_record_sha256, row.previous_session_sha256,
+    row.current_session_sha256, row.previous_host_runtime, row.current_host_runtime, row.at, locks]));
+}
+function ownerFileLockCleanupView(record, row) {
+  const pattern = /^[a-f0-9]{64}$/;
+  const cleanup = row?.file_lock_cleanup;
+  if (!row || row.kind !== 'stopped-owner-transfer' || row.mechanism !== 'trusted-caller-attestation-v1'
+      || row.previous_owner_stopped_attested !== true || row.workspace_quiescent_attested !== true
+      || row.current_host_runtime !== record.host_runtime || row.current_session_sha256 !== resumeDigest(record.session_id)
+      || !pattern.test(row.previous_record_sha256) || !pattern.test(row.previous_session_sha256)
+      || row.previous_session_sha256 === row.current_session_sha256
+      || !cleanup || !Array.isArray(cleanup.locks) || !cleanup.locks.length
+      || cleanup.locks.some(item => !item || Object.keys(item).sort().join(',') !== 'canonical,name,sha256'
+        || !/^v2-[a-f0-9]{64}\.json$/.test(item.name) || !pattern.test(item.sha256)
+        || typeof item.canonical !== 'string' || !item.canonical || item.canonical.length > 4096)
+      || new Set(cleanup.locks.map(item => item.name)).size !== cleanup.locks.length
+      || cleanup.operation !== ownerLockCleanupOperation(record.id, row, cleanup.locks)) {
+    throw resumeError('owner-resume-file-lock-cleanup-invalid');
+  }
+  return Object.freeze({ runId: record.id, previousSessionSha256: row.previous_session_sha256, operation: cleanup.operation,
+    locks: Object.freeze(cleanup.locks.map(item => Object.freeze({ ...item }))) });
+}
+function assertStoppedOwnerTransferLockAuthority(cwd, handle, phase) {
+  const held = stoppedOwnerLockAuthorities.get(handle);
+  if (!held || held.cwd !== registryKey(cwd) || !['before', 'after'].includes(phase) || !held[phase]
+      || !lock.assertOwned(registryGuards.get(held.guard)?.handle)) throw resumeError('owner-resume-file-lock-authority-required');
+  const observed = observedResumeOwner(held.options);
+  if (observed.sessionId !== held.observed.sessionId || observed.hostRuntime !== held.observed.hostRuntime
+      || observed.source !== held.observed.source) throw resumeError('owner-session-unavailable');
+  const current = resumeRecord(cwd, held.view.runId);
+  if (current.sha256 !== held[phase]) throw resumeError('owner-resume-snapshot-changed');
+  return held.view;
+}
 function resumeRecord(cwd, id) {
   if (typeof id !== 'string' || !ids.isValid(id)) throw resumeError('owner-resume-id-invalid');
   for (const relative of ['.gsd','.gsd/forge','.gsd/forge/runs']) {
@@ -715,6 +764,7 @@ function ensureStepRun(cwd, id, hostRuntime) {
     if (existing.task_retirement) throw new Error('run-retired');
     if (existing.host_runtime !== actor.hostRuntime || existing.session_id !== actor.sessionId)
       throw new Error('step-run-owner-mismatch');
+    if (pendingOwnerFileLockCleanup(existing)) throw resumeError('owner-resume-file-lock-cleanup-pending');
     return existing;
   }
   return add(cwd, { id, kind, session_id: actor.sessionId, host_runtime: actor.hostRuntime,
@@ -752,13 +802,19 @@ function inspectOwnerResume(cwd, id, options = {}) {
       required_attestations: ['owner-stopped','workspace-quiescent'], attestation_is_os_proof: false };
   }
   const same = record.session_id === observed.sessionId && record.host_runtime === observed.hostRuntime;
-  return { status: same ? record.active === true ? 'same-owner-active' : 'same-owner-inactive' : 'transfer-required',
+  const cleanup = pendingOwnerFileLockCleanup(record);
+  if (cleanup) {
+    if (same && record.owner_session_source !== observed.source) throw resumeError('owner-resume-file-lock-cleanup-pending');
+    ownerFileLockCleanupView(record, cleanup);
+  }
+  return { status: same ? cleanup ? 'same-owner-file-lock-cleanup-required' : record.active === true ? 'same-owner-active' : 'same-owner-inactive' : 'transfer-required',
     record_sha256: current.sha256, current_host: observed.hostRuntime,
     previous_host: record.host_runtime, previous_session_sha256: resumeDigest(record.session_id),
-    required_attestations: same ? record.active === true ? [] : ['workspace-quiescent'] : ['owner-stopped','workspace-quiescent'],
+    ...(cleanup ? { file_lock_cleanup_pending: true } : {}),
+    required_attestations: same ? record.active === true && !cleanup ? [] : ['workspace-quiescent'] : ['owner-stopped','workspace-quiescent'],
     attestation_is_os_proof: false };
 }
-function assertResumeQuiescence(cwd, record, nextHost, noLeases, partialOptions) {
+function assertResumeQuiescence(cwd, record, nextHost, noLeases, partialOptions, admittedLocks) {
   const controller = require('./forge-unit-controller');
   if (controller.pendingOwnerInterruptions(cwd).length) throw resumeError('owner-interruption-pending');
   const repairScope = partialOptions?.deliveryRepair
@@ -767,7 +823,9 @@ function assertResumeQuiescence(cwd, record, nextHost, noLeases, partialOptions)
   const empty = directory => {
     let handle;
     try { const stat = fs.lstatSync(directory); if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-      handle = fs.opendirSync(directory); return handle.readSync() === null;
+      handle = fs.opendirSync(directory);
+      for (let entry; (entry = handle.readSync()) !== null;) if (!admittedLocks?.has(entry.name)) return false;
+      return true;
     } catch (error) { return error.code === 'ENOENT' && !handle; }
     finally { if (handle) handle.closeSync(); }
   };
@@ -956,6 +1014,7 @@ function settleInterruptedOwner(cwd, id, options = {}) {
   return require('./forge-unit-controller').withOwnerBoundary(cwd, boundaryGuard => withRegistryFence(cwd, registryGuard => {
     const controller = require('./forge-unit-controller'), snapshot = resumeRecord(cwd, id), record = snapshot.record;
     if (!knownResumeBinding(record) || record.kind !== 'milestone') throw resumeError('owner-resume-binding-unknown');
+    if (pendingOwnerFileLockCleanup(record)) throw resumeError('owner-resume-file-lock-cleanup-pending');
     const historical = record.owner_resume_history || [];
     if (!Array.isArray(historical)) throw resumeError('owner-resume-history-unknown');
     const previous = historical.find(row => row.kind === 'interrupted-owner-transfer'
@@ -1015,6 +1074,37 @@ function settleInterruptedOwner(cwd, id, options = {}) {
   }, undefined, publicationMutex), options);
 }
 
+function finishStoppedOwnerLockCleanup(cwd, id, options, observed, boundaryGuard, guard, expectedSha) {
+  const snapshot = resumeRecord(cwd, id), current = snapshot.record;
+  if (snapshot.sha256 !== expectedSha) throw resumeError('owner-resume-snapshot-changed');
+  const row = pendingOwnerFileLockCleanup(current);
+  const view = ownerFileLockCleanupView(current, row);
+  const admitted = new Set(view.locks.map(item => item.name));
+  const handle = Object.freeze({});
+  const proof = () => assertStoppedOwnerTransferLockAuthority(cwd, handle, 'after');
+  stoppedOwnerLockAuthorities.set(handle, { cwd: registryKey(cwd), guard, options, observed, view, after: expectedSha });
+  try {
+    proof();
+    assertResumeQuiescence(cwd, current, observed.hostRuntime, boundaryGuard.noLeases, null, admitted);
+    const filelock = require('./forge-filelock');
+    for (let index = 0; index < view.locks.length; index++) {
+      const archived = filelock.archiveStoppedOwnerTransferLock(cwd, handle, index);
+      if (!archived.ok) throw resumeError('owner-resume-file-lock-present');
+    }
+    const { file_lock_cleanup: removed, ...completed } = row;
+    completed.archived_file_locks = view.locks.map(item => item.sha256);
+    return updateWith(cwd, id, record => {
+      proof();
+      assertResumeQuiescence(cwd, record, observed.hostRuntime, boundaryGuard.noLeases, null);
+      return { owner_resume_history: [...current.owner_resume_history.slice(0, -1), completed] };
+    }, guard, STOPPED_OWNER_LOCK_UPDATE).record;
+  } catch (cause) {
+    throw Object.assign(resumeError('owner-resume-file-lock-cleanup-pending'), { cause });
+  } finally {
+    stoppedOwnerLockAuthorities.delete(handle);
+  }
+}
+
 function resumeOwner(cwd, id, options = {}) {
   const observed = observedResumeOwner(options);
   if (!/^[a-f0-9]{64}$/.test(options.expectedRecordSha256 || '')) throw resumeError('owner-resume-snapshot-required');
@@ -1023,21 +1113,43 @@ function resumeOwner(cwd, id, options = {}) {
   // and canonical new begin cannot interleave the final quiescence recheck.
   return require('./forge-unit-controller').withOwnerBoundary(cwd, boundaryGuard => {
     return withRegistryFence(cwd, guard => {
-      const snapshot = resumeRecord(cwd, id), current = snapshot.record;
+      let snapshot = resumeRecord(cwd, id), current = snapshot.record;
       if (snapshot.sha256 !== options.expectedRecordSha256) throw resumeError('owner-resume-snapshot-changed');
       const adopting = !knownResumeBinding(current);
       if (adopting && (options.adoptUnboundBinding !== true || !unboundResumeRecord(current))) throw resumeError('owner-resume-binding-unknown');
       if (adopting && (options.deliveryRepair || options.attemptRecovery)) throw resumeError('owner-resume-unbound-recovery-conflict');
       // An unbound record never counts as the same owner: its host was never observed.
       const same = !adopting && current.session_id === observed.sessionId && current.host_runtime === observed.hostRuntime;
+      if (pendingOwnerFileLockCleanup(current)) {
+        if (same && current.owner_session_source !== observed.source || options.deliveryRepair || options.attemptRecovery) {
+          throw resumeError('owner-resume-file-lock-cleanup-pending');
+        }
+        if (!same && options.confirmOwnerStopped !== true) throw resumeError('owner-resume-owner-stop-attestation-required');
+        if (options.confirmWorkspaceQuiescent !== true) throw resumeError('owner-resume-workspace-quiescent-attestation-required');
+        const finished = finishStoppedOwnerLockCleanup(cwd, id, options, observed, boundaryGuard, guard, snapshot.sha256);
+        if (same) return { status: 'transferred', record: finished };
+        // Keep the interrupted transfer for audit. The next transfer starts
+        // from its completed record while the same fences remain held.
+        snapshot = resumeRecord(cwd, id);
+        current = snapshot.record;
+        if (snapshot.sha256 !== resumeDigest(JSON.stringify(finished, null, 2))) {
+          throw resumeError('owner-resume-snapshot-changed');
+        }
+      }
       if (!same && require('./forge-unit-controller').hasPendingInvokedReentry(cwd, id)) {
         throw resumeError('owner-interruption-reentry-pending');
       }
       if (same && current.active === true && !options.deliveryRepair && !options.attemptRecovery) return { status: 'unchanged', record: get(cwd,id) };
       if (!same && options.confirmOwnerStopped !== true) throw resumeError('owner-resume-owner-stop-attestation-required');
       if (options.confirmWorkspaceQuiescent !== true) throw resumeError('owner-resume-workspace-quiescent-attestation-required');
-      const boundary = assertResumeQuiescence(cwd, current, observed.hostRuntime, boundaryGuard.noLeases,
-        options.deliveryRepair ? { deliveryRepair: options.deliveryRepair } : options.attemptRecovery ? { attemptRecovery: options.attemptRecovery } : same && typeof options.inspectAttempt === 'function' ? options : null);
+      const partial = options.deliveryRepair ? { deliveryRepair: options.deliveryRepair } : options.attemptRecovery
+        ? { attemptRecovery: options.attemptRecovery } : same && typeof options.inspectAttempt === 'function' ? options : null;
+      const plannedLocks = !adopting && !same && !partial
+        ? require('./forge-filelock').interruptedSessionLocks(cwd, { runId: id, sessionId: current.session_id, currentSessionId: observed.sessionId })
+        : { ok: true, locks: [] };
+      if (!plannedLocks.ok) throw resumeError('owner-resume-file-lock-present');
+      const admitted = new Set(plannedLocks.locks.map(item => item.name));
+      const boundary = assertResumeQuiescence(cwd, current, observed.hostRuntime, boundaryGuard.noLeases, partial, admitted);
       const history = current.owner_resume_history === undefined ? [] : current.owner_resume_history;
       if (!Array.isArray(history)) throw resumeError('owner-resume-history-unknown');
       const evidence = { at: new Date().toISOString(), previous_record_sha256: snapshot.sha256,
@@ -1046,22 +1158,44 @@ function resumeOwner(cwd, id, options = {}) {
         kind: adopting ? 'unbound-binding-adoption' : same ? 'same-owner-reactivation' : 'stopped-owner-transfer', boundary,
         workspace_quiescent_attested: true, previous_owner_stopped_attested: !same,
         mechanism: 'trusted-caller-attestation-v1', os_process_death_proven: false };
+      if (plannedLocks.locks.length) evidence.file_lock_cleanup = {
+        locks: plannedLocks.locks, operation: ownerLockCleanupOperation(id, evidence, plannedLocks.locks),
+      };
       const patch = { session_id: observed.sessionId, host_runtime: observed.hostRuntime,
         owner_session_source: observed.source, active: true, last_heartbeat: Date.now(), owner_resume_history: [...history, evidence] };
       if (interruptedOwnerSize(current, patch) > 65536) throw resumeError('owner-resume-history-limit');
       if(options.deliveryRepair) require('./forge-completion-delivery-recovery').publishPreparedResumeBaseline(cwd,current,options.deliveryRepair,boundary.delivery_repair);
-      const result = updateWith(cwd, id, record => {
+      const commit = verifyLocks => updateWith(cwd, id, record => {
         // Recheck after acquiring the run lock, preserving all claims, receipts,
         // pending questions and unrelated metadata. No JSON supplies authority.
-        if (resumeRecord(cwd,id).sha256 !== options.expectedRecordSha256) throw resumeError('owner-resume-snapshot-changed');
+        if (resumeRecord(cwd,id).sha256 !== snapshot.sha256) throw resumeError('owner-resume-snapshot-changed');
         if (adopting && !unboundResumeRecord(record)) throw resumeError('owner-resume-binding-unknown');
         const live = observedResumeOwner(options);
         if (live.sessionId !== observed.sessionId || live.hostRuntime !== observed.hostRuntime || live.source !== observed.source) throw resumeError('owner-session-unavailable');
-        assertResumeQuiescence(cwd, record, observed.hostRuntime, boundaryGuard.noLeases,
-          options.deliveryRepair ? { deliveryRepair: options.deliveryRepair } : options.attemptRecovery ? { attemptRecovery: options.attemptRecovery } : same && typeof options.inspectAttempt === 'function' ? options : null);
+        assertResumeQuiescence(cwd, record, observed.hostRuntime, boundaryGuard.noLeases, partial, admitted);
+        if (verifyLocks) verifyLocks();
         return patch;
-      }, guard);
-      return { status: adopting ? 'adopted' : same ? 'reactivated' : 'transferred', record: result.record };
+      }, guard, verifyLocks ? STOPPED_OWNER_LOCK_UPDATE : undefined);
+      if (!evidence.file_lock_cleanup) {
+        return { status: adopting ? 'adopted' : same ? 'reactivated' : 'transferred', record: commit().record };
+      }
+
+      // The run image commits the full inventory while every original lock is
+      // still in place. No archive is permitted before those exact bytes exist.
+      const next = Object.assign({}, withAddressDefaults(current), normalizeMetadataPatch(patch));
+      const afterSha = resumeDigest(JSON.stringify(next, null, 2));
+      const handle = Object.freeze({}), view = ownerFileLockCleanupView(next, evidence);
+      stoppedOwnerLockAuthorities.set(handle, { cwd: registryKey(cwd), guard, options, observed, view, before: snapshot.sha256 });
+      try {
+        const result = require('./forge-filelock').withStoppedOwnerTransferLocks(cwd, handle, commit);
+        if (!result.ok) throw resumeError('owner-resume-file-lock-present');
+      } catch (cause) {
+        if (resumeRecord(cwd, id).sha256 !== afterSha) throw cause;
+        throw Object.assign(resumeError('owner-resume-file-lock-cleanup-pending'), { cause });
+      } finally {
+        stoppedOwnerLockAuthorities.delete(handle);
+      }
+      return { status: 'transferred', record: finishStoppedOwnerLockCleanup(cwd, id, options, observed, boundaryGuard, guard, afterSha) };
     });
   });
 }
@@ -1264,6 +1398,7 @@ module.exports = {
   bumpHeartbeat, cleanupStale,
   inspectOwnerResume, resumeOwner, knownResumeBinding, unboundResumeRecord, settleInterruptedOwner,
   assertOwnerInterruptionAuthority, bindOwnerInterruptionAuthority, assertOwnerInterruptionCapacity,
+  assertStoppedOwnerTransferLockAuthority,
   observeHostSession, ensureStepRun, resolveBySessionId, resolveBySessionOwner, bumpOwnedHeartbeat, bumpLegacyOwnedHeartbeat, oldestActive,
   refreshLegacyAlias, migrateLegacyState, oldestActiveRecord, legacyAliasProjection,
   withAddressDefaults,

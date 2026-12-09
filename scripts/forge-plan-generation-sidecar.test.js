@@ -392,7 +392,128 @@ function nativeFixture(label, options = {}) {
   return { dir, content, request, seam, response, invokeOptions };
 }
 
+function resumedNativeFixture(host, label) {
+  const loop = require('./forge-loop-controller');
+  const request = planRequest(owner(label), label), dir = request.contextRoot;
+  const model = host === 'claude' ? 'claude-opus-5' : 'gpt-6-luna';
+  fs.writeFileSync(path.join(dir, '.gsd', 'forge-prefs.jsonc'), JSON.stringify({ ...PREFS,
+    routing: { default: { planner: { standard: [model], heavy: [model], max: [model] } } } }));
+  fs.mkdirSync(sliceDir(dir), { recursive: true });
+  fs.writeFileSync(path.join(sliceDir(dir), `${S}-RESEARCH.md`), '# Synthetic research\n');
+  state.write(dir, { milestone: M, kind: 'milestone', phase: 'idle', active_slice: S });
+  const loopRequest = { cwd: dir, milestone: M, owner_token: `resume-owner-${label}`, prefsReader };
+  const next = loop.advance(loop.create({ mode: 'step', workflow_id: request.workflowId, host_runtime: host }), 'next', loopRequest);
+  assert.strictEqual(next.unit.key, `plan-slice/${S}`, JSON.stringify(next));
+  // The paused dispatch left a complete draft plan which the resumed planner may keep byte for byte.
+  const prior = VALID();
+  publishPlan(dir, prior);
+  const paused = loop.advance(next.snapshot, 'pause', loopRequest);
+  const resumed = loop.advance(paused.snapshot, 'resume', { ...loopRequest, resume_intent: 'execute' });
+  assert.strictEqual(resumed.outcome, 'dispatch_required', JSON.stringify(resumed));
+  request.resumedPublication = resumed.controller_result.details.resumed_publication;
+  request.route = resolveDispatch({ cwd: dir, unitType: 'plan-slice', hostRuntime: host, milestoneId: M, unitId: S });
+  assert.strictEqual(request.route.worker_mode, 'native', JSON.stringify(request.route));
+  assert.strictEqual(request.route.model, model);
+  const activeCapabilities = host === 'claude'
+    ? { available: true, tool: 'Agent', source: 'synthetic-active-schema-fixture', model_ids: [model],
+      model_aliases: ['opus'], effort_transports: ['agent-argument'], reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }
+    : { available: true, tool: 'spawn_agent', source: 'synthetic-active-schema-fixture', models: [model],
+      fork_turns: ['none'], reasoning_efforts: ['low', 'medium', 'high'] };
+  const invocation = { hostRuntime: host, resolvedDispatch: request.route, activeCapabilities,
+    request, agentType: 'forge-planner', prompt: 'Continue the synthetic slice plan.' };
+  const terminal = ({ status = 'done', changes = {}, questions = [] } = {}) =>
+    require('./forge-worker-result').formatResultBlock({ status, result_json: JSON.stringify({
+      summary: 'Synthetic resumed plan', questions,
+      ...(status === 'done' ? { slice_plan: { content: prior.slice_plan.content },
+        task_plans: prior.task_plans.map(({ id, content }) => ({ id, content: changes[id] ?? content })) } : {})
+    }) });
+  return { dir, host, loop, loopRequest, request, invocation, terminal, resumed };
+}
+
+async function resumedNativePlans() {
+  const invokeNative = require('./forge-native-invocation').invokeNative;
+  for (const host of ['claude', 'codex']) {
+    const f = resumedNativeFixture(host, `resumed-native-${host}`), before = hashes(planTargets(f.dir));
+    let invocations = 0;
+    const returned = await invokeNative(f.invocation, (args, binding) => {
+      invocations++;
+      assert.strictEqual(binding.tool, host === 'claude' ? 'Agent' : 'spawn_agent');
+      assert.strictEqual(args.model, f.request.route.model);
+      assert.strictEqual(args.effort ?? args.reasoning_effort, f.request.route.effort);
+      assert.match(args.prompt ?? args.message, /Return the complete S-plan and every listed T-plan/);
+      const started = receiptOf(f.request);
+      assert.strictEqual(started.phase, 'started');
+      assert.strictEqual(started.provider_called, false);
+      assert.strictEqual(started.resumed_publication_binding.source, 'artifact-receipt');
+      assert.strictEqual(Object.keys(started.before).filter(file => file.endsWith('-PLAN.md')).length, 3);
+      return f.terminal();
+    });
+    assert.strictEqual(returned.ok, true, JSON.stringify(returned));
+    assert.deepStrictEqual(hashes(planTargets(f.dir)), before, 'unchanged canonical plans remain byte for byte');
+    const saved = receiptOf(f.request);
+    assert.strictEqual(saved.artifacts.length, 3);
+    assert.strictEqual(saved.plan_validation.source.task_plans.length, 2);
+    const extraPlan = taskFile(f.dir, 'T99');
+    fs.mkdirSync(path.dirname(extraPlan));
+    fs.writeFileSync(extraPlan, '# An unlisted task appeared after publication\n');
+    const staleReplay = await invokeNative(f.invocation, () => assert.fail('stale ready must fail without provider'));
+    assert.strictEqual(staleReplay.reason_code, 'artifact-direct-write-detected', JSON.stringify(staleReplay));
+    fs.unlinkSync(extraPlan);
+    fs.rmdirSync(path.dirname(extraPlan));
+    const replay = await invokeNative(f.invocation, () => assert.fail('ready receipt must replay before provider'));
+    assert.strictEqual(replay.replayed, true, JSON.stringify(replay));
+    assert.strictEqual(replay.provider_called, false);
+    assert.strictEqual(invocations, 1);
+    const completed = f.loop.advance(f.resumed.snapshot, 'complete', { ...f.loopRequest, result: saved.result });
+    assert.strictEqual(completed.outcome, 'completed', JSON.stringify(completed));
+    const tx = controller.lookupRecord(f.dir, 'transaction', f.request.resumedPublication.idempotency_key + ':complete');
+    assert.strictEqual(tx.result.plan_validation.source.task_plans.length, 2);
+    assert.strictEqual(tx.result.resumed_publication.dispatch_id, f.request.dispatchId);
+  }
+
+  const drift = resumedNativeFixture('claude', 'resumed-native-drift');
+  const before = hashes(planTargets(drift.dir));
+  await assert.rejects(unit.acceptResumedNativePlan(drift.request, { phase: 'started' }),
+    error => error.code === 'plan-native-handoff-required');
+  const refused = await invokeNative(drift.invocation, () => {
+    fs.writeFileSync(taskFile(drift.dir, 'T02'), '# Unexpected direct planner write\n');
+    return drift.terminal();
+  });
+  assert.strictEqual(refused.reason_code, 'artifact-direct-write-detected', JSON.stringify(refused));
+  assert.deepStrictEqual(hashes(planTargets(drift.dir).slice(0, 2)), before.slice(0, 2));
+  assert.strictEqual(receiptOf(drift.request).phase, 'failed');
+  assert.strictEqual(receiptOf(drift.request).failure.reason_code, 'artifact-direct-write-detected');
+
+  const revised = resumedNativeFixture('claude', 'resumed-native-revised-task');
+  const revisedTask = fs.readFileSync(taskFile(revised.dir, 'T02'), 'utf8') + '\nNew task detail.\n';
+  const revisedResult = await invokeNative(revised.invocation, () => revised.terminal({ changes: { T02: revisedTask } }));
+  assert.strictEqual(revisedResult.ok, true, JSON.stringify(revisedResult));
+  assert.strictEqual(fs.readFileSync(taskFile(revised.dir, 'T02'), 'utf8'), revisedTask);
+
+  const oversized = resumedNativeFixture('claude', 'resumed-native-oversized');
+  const overResult = await invokeNative(oversized.invocation, () => 'x'.repeat(8 * pv.MAX_PLAN_BYTES + 1));
+  assert.strictEqual(overResult.reason_code, 'native-terminal-unobserved', JSON.stringify(overResult));
+  assert.strictEqual(receiptOf(oversized.request).failure.reason_code, 'native-terminal-unobserved');
+  assert.strictEqual(receiptOf(oversized.request).failure.provider_called, 'unknown');
+
+  const pending = resumedNativeFixture('claude', 'resumed-native-pending');
+  const notStarted = await invokeNative({ ...pending.invocation, request: { ...pending.request,
+    pending_questions: [{ id: 'question', question: 'Decision needed', status: 'pending' }] } },
+  () => assert.fail('pending decision must block provider'));
+  assert.strictEqual(notStarted.reason_code, 'pending-questions', JSON.stringify(notStarted));
+  assert.strictEqual(notStarted.provider_called, false);
+  assert.strictEqual(fs.existsSync(`${pending.request.resultFile}.receipt.json`), false);
+  const partial = await invokeNative(pending.invocation, () => pending.terminal({ status: 'partial', questions: ['What should change?'] }));
+  assert.strictEqual(partial.ok, true, JSON.stringify(partial));
+  const partialReceipt = receiptOf(pending.request);
+  assert.strictEqual(partialReceipt.result.status, 'partial');
+  assert.strictEqual(partialReceipt.pending_questions[0].status, 'pending');
+  assert.deepStrictEqual(partialReceipt.artifacts, []);
+}
+
 async function main() {
+  await test('a resumed native plan-slice publishes unchanged S/T plans through the strict receipt on both hosts', resumedNativePlans);
+  if (process.argv.includes('--resumed-native-plan-only')) return;
   await test('issue343 native346 facade admits existing native plans and refuses imported authority or changed sources', async () => {
     const native = require('./forge-native-invocation');
     const originalCalls = calls(), good = nativeFixture('good');let hostCalls = 0;

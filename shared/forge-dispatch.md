@@ -3262,6 +3262,16 @@ volta com `provider_called:false`: sem retry, sem fallback de engine e sem event
 `worker-engine-fallback`. A unidade já iniciada fecha pela recusa canônica do owner
 (`refuseNotInvoked` e depois `consume-failure`), nunca por resultado sintético.
 
+Para um `plan-slice` retomado com `resumed_publication`, entregue à invocação
+supervisionada a requisição de artefatos da milestone em `request`, com `scope`,
+`phase`, owner e CODE_DIR físicos, `milestoneId`, `sliceId`, `workflowId`,
+`dispatchId`, rota resolvida, fontes da resolução e `resultFile` fora dos roots.
+Passe o vínculo exato como `resumedPublication`. O adaptador dos dois hosts
+acrescenta o contrato de resposta ao prompt da ferramenta nativa. O planner lê
+os planos e retorna o S-plan e todos os T-plans, mesmo quando preserva os bytes.
+O owner valida e publica esse conjunto pelo recibo da tentativa. Use a saída da
+invocação supervisionada antes de solicitar a conclusão da unidade.
+
 O sidecar de unidade (`forge-unit-sidecar --request`) rechecha a requisição retida
 antes de cada lançamento. As pernas externas de revisão recebem `--budget-owner`,
 `--budget-milestone` e `--budget-unit` (`shared/forge-review.md`). Os ramos diretos

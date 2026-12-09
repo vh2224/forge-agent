@@ -1398,7 +1398,7 @@ OWNER_RESUME=$(node "$FORGE_SCRIPTS_DIR/forge-runs.js" --inspect-owner-resume "$
 OWNER_RESUME_SHA=$(node -e "process.stdout.write(JSON.parse(process.argv[1]).record_sha256)" "$OWNER_RESUME")
 ```
 
-`same-owner-active` needs no transfer. For `same-owner-inactive`, the trusted host first reconciles processes, receipts and every possible writer root, reusing valid saved output. Only after actually observing workspace quiescence may it invoke `--resume-owner "$RUN_ID" --observed-owner --host-runtime "$HOST_RUNTIME" --expected-record-sha256 "$OWNER_RESUME_SHA" --confirm-workspace-quiescent --cwd "$WORKING_DIR"`. For `transfer-required`, first prove the previous owner and possible writers stopped, then use that same operation with `--confirm-owner-stopped`. These flags attest observations; they are not process proof, and neither inactivity nor standing permission supplies those observations. Preserve a retained completed-unit claim byte for byte. An unknown writer or refused canonical resume blocks dispatch, not independent diagnosis. Only after the operation succeeds may `--ensure-step-run` and heartbeat run; never relax its owner check or ask again for an already authorized transfer. New runs retain their existing ensure-step-run creation path.
+`same-owner-active` can proceed directly. For `same-owner-inactive` or `same-owner-file-lock-cleanup-required`, the trusted host first reconciles processes, receipts and every possible writer root, reusing valid saved output. After observing workspace quiescence, invoke `--resume-owner "$RUN_ID" --observed-owner --host-runtime "$HOST_RUNTIME" --expected-record-sha256 "$OWNER_RESUME_SHA" --confirm-workspace-quiescent --cwd "$WORKING_DIR"` with the freshly inspected snapshot. For `transfer-required`, first prove the previous owner and possible writers stopped, then use that same operation with `--confirm-owner-stopped`. The flags attest those observations. Preserve a retained completed-unit claim byte for byte. Wait for a successful resume, including any pending cleanup, before `--ensure-step-run` or heartbeat. An unknown writer or refused resume blocks dispatch. New runs retain their existing ensure-step-run creation path.
 
 Until S01/T02 this skill had **zero** invocations of `forge-runs.js` (measured: `grep -c "forge-runs.js" skills/forge-next/SKILL.md` → `0`), so in step mode `run.worker` was never written and `forge-hook.js::resolveUnitContext` resolved **every** dispatch to `adhoc` — every tool call of every step-mode unit landed in one shared `evidence-…-adhoc.jsonl`. That is cause (a) of IN-2:
 ```bash
@@ -1820,7 +1820,10 @@ pass that exact object as `resumedPublication` in the normal Sidecar request or
 the supervised Native options. Pass the snapshot's `workflow_id` as `workflowId`
 and a fresh `dispatchId` in the Sidecar request or Native `telemetryIdentity`.
 For Native, keep the existing `scope`, `contextRoot`, `milestoneId`, unit identity
-and `milestoneTimeContext` bound to the resumed unit. One publisher owns the
+and `milestoneTimeContext` bound to the resumed unit. For a resumed `plan-slice`,
+pass the exact milestone plan artifact `request` described in `shared/forge-dispatch.md`.
+Wait for owner publication of the returned slice and task plans before completion.
+One publisher owns the
 selected BEGIN. Resume the exact attempt or reconcile it through the controller
 before opening another. Complete through the normal controller after publication.
 
