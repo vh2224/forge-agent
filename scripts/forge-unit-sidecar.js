@@ -599,16 +599,22 @@ function reconcileMilestoneAttemptInside(request, receipt, runtime = {}) {
 function reconcileLegacyReviewFix(request, receipt, executionContract) {
   const roots = require('./forge-code-roots'), reset = require('./forge-surgical-reset');
   const contract = roots.validateContract(executionContract, { owner: request.contextRoot || request.cwd, revalidate: true });
-  if (request.unitType !== 'review-fix' || receipt.kind !== 'review-fix' || receipt.phase !== 'failed'
+  const root = contract.code_roots[0];
+  const interruptedSvn = receipt.phase === 'started' && !receipt.failure && !receipt.saved_candidate && !receipt.returned_response
+    && request.milestoneId && request.sliceId && request.reviewFix?.boundary === 'slice'
+    && require('./forge-attempt-recovery').canonicalRequest(request).scope === 'milestone'
+    && contract.code_roots.length === 1 && root.vcs === 'svn';
+  if (request.unitType !== 'review-fix' || receipt.kind !== 'review-fix' || (receipt.phase !== 'failed' && !interruptedSvn)
       || receipt.recovery_baseline
       || receipt.dispatch_id !== request.dispatchId || receipt.fingerprint !== artifactFingerprint(request)
       || receipt.recovery_identity_sha256 !== recoveryIdentity(request)) fail('review-fix-recovery-binding');
   if (request.execution_contract && roots.digest(roots.validateContract(request.execution_contract, { revalidate: true })) !== roots.digest(contract))
     fail('review-fix-recovery-roots');
   const failure = receipt.failure;
-  if (failure?.recovery !== 'items-deferred' || failure.reset?.verified !== true
+  if (!interruptedSvn && (failure?.recovery !== 'items-deferred' || failure.reset?.verified !== true
       || failure.reset.reason_code !== 'reset-verified' || !Array.isArray(failure.reset.overlap) || failure.reset.overlap.length
-      || failure.publication_error || /^claude-model-|protected-metadata|baseline-moved/.test(failure.reason_code || '')) fail('review-fix-recovery-reset-unverified');
+      || failure.publication_error || /^claude-model-|protected-metadata|baseline-moved/.test(failure.reason_code || '')))
+    fail('review-fix-recovery-reset-unverified');
   const files = artifactAttemptFiles(request), stateFile = `${files.resultFile}.reset-state.json`;
   require('./forge-attempt-recovery').validateStateTarget(stateFile, request, contract);
   if (receipt.reset_state_file !== stateFile) fail('review-fix-recovery-binding');
@@ -616,15 +622,21 @@ function reconcileLegacyReviewFix(request, receipt, executionContract) {
   // A historical single-cwd identity cannot authorize additional writer roots.
   if (contract.code_roots.length !== 1 || request.writableRoots?.length || Object.hasOwn(state, 'repos')
       || state.execution_contract || state.attempt !== request.dispatchId) fail('review-fix-recovery-roots');
-  const root = contract.code_roots[0];
   if (roots.key(path.resolve(request.cwd)) !== roots.key(root.path)
       || roots.key(path.resolve(state.code_dir)) !== roots.key(root.path)
-      || state.vcs !== root.vcs || root.vcs !== 'git') fail('review-fix-recovery-roots');
+      || state.vcs !== root.vcs || (root.vcs !== 'git' && !interruptedSvn)) fail('review-fix-recovery-roots');
   const fix = require('./forge-review-fix'), loc = locations(request);
   const brief = fix.buildBrief({ boundary: loc.reviewFix.boundary, unitLabel: loc.reviewFix.unitLabel,
     items: fix.normalizeItems(request.reviewFix.items), claimPaths: request.reviewFix.claimPaths, route: request.route });
   if (brief.identity !== receipt.review_fix_identity
       || roots.digest(routeIdentity(request.route, request.unitType)) !== roots.digest(receipt.route_identity)) fail('review-fix-recovery-binding');
+  if (interruptedSvn) {
+    // A crash can leave a retained response before its reference reaches the receipt.
+    if (fs.lstatSync(`${files.resultFile}.returned.json`, { throwIfNoEntry: false }))
+      fail('review-fix-recovery-returned-response-unbound');
+    // The old SVN reset state has no sealed snapshot of its properties and files.
+    fail('review-fix-recovery-svn-original-baseline-missing');
+  }
   const normalize = rows => {
     if (!Array.isArray(rows) || rows.some(row => !row || typeof row.path !== 'string'
         || !(row.hash === null || /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(row.hash)))) fail('review-fix-recovery-snapshot-invalid');

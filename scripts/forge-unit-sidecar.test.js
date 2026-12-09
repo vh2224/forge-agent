@@ -1,6 +1,6 @@
 'use strict';
 // A selector runs exactly one recovery scenario; no arguments retain full coverage.
-const scenarioSelectors = ['--review-fix-admission', '--owner-event-batch', '--milestone-auto-gate', '--review-fix-recovery', '--delivery-publication-limits', '--recovery-contracts', '--pre-spawn-sidecar', '--pre-spawn-native', '--no-progress-event', '--owner-event-reconcile', '--ceiling-route', '--claude-session', '--claude-resume', '--liveness-heartbeat', '--memory-evidence'];
+const scenarioSelectors = ['--review-fix-admission', '--owner-event-batch', '--milestone-auto-gate', '--review-fix-recovery', '--review-fix-svn-interruption', '--delivery-publication-limits', '--recovery-contracts', '--pre-spawn-sidecar', '--pre-spawn-native', '--no-progress-event', '--owner-event-reconcile', '--ceiling-route', '--claude-session', '--claude-resume', '--liveness-heartbeat', '--memory-evidence'];
 const scenarioArgs = process.argv.slice(2);
 if (scenarioArgs.length > 1 || (scenarioArgs.length === 1 && !scenarioSelectors.includes(scenarioArgs[0]))) {
   console.error(`Usage: node forge-unit-sidecar.test.js [${scenarioSelectors.join('|')}]`);
@@ -2302,6 +2302,85 @@ async function reviewFixSvnScopedState() {
   } finally { xllm.runFix = originalRunFix; vcs.captureDirty = originalCapture; lab.cleanup(); }
 }
 
+async function reviewFixSvnInterruptedRecovery() {
+  const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+  const recovery = require('./forge-attempt-recovery'), roots = require('./forge-code-roots'), runs = require('./forge-runs');
+  const xllm = require('./forge-xllm'), originalRunFix = xllm.runFix;
+  if (!require('./forge-svn-lab').hasSvnToolchain()) {
+    console.log('SKIP interrupted review-fix SVN diagnostics: svn and svnadmin are required'); return;
+  }
+  const lab = require('./forge-code-roots.test').fixture('svn');
+  try {
+    const reviewFile = path.join(lab.owner, '.gsd/milestones/M001/slices/S01/S01-REVIEW.md');
+    fs.mkdirSync(path.dirname(reviewFile), { recursive: true });
+    fs.writeFileSync(reviewFile, '# Review\n\n### R1 — bug\n- **Veredito:** CONCEDED\n');
+    fs.writeFileSync(path.join(lab.owner, '.gsd/milestones/M001/M001-ROADMAP.md'), '# Roadmap\n\n- [ ] **S01: Work** `depends:[]`\n');
+    fs.writeFileSync(path.join(lab.owner, '.gsd/forge-prefs.jsonc'), JSON.stringify({ tier_models: Object.fromEntries(
+      ['light', 'standard', 'heavy', 'max'].map(tier => [tier, ['claude-sonnet-5', 'gpt-6-sol']])) }));
+    const contract = roots.singleContract(lab.owner, lab.a), runId = 'fixture-svn-review';
+    const claim = { schema_version: 2, generation: crypto.randomUUID(), execution_contract: contract,
+      paths: [{ root_id: contract.primary_root_id, path: 'same.txt' }] };
+    runs.add(lab.owner, { id: runId, kind: 'milestone', session_id: 'fixture', write_claim: claim });
+    const request = resolveContext({ unitType: 'review-fix', milestoneId: 'M001', sliceId: 'S01', cwd: lab.a, contextRoot: lab.owner,
+      resultFile: path.join(lab.dir, 'interrupted-svn-review.json'), workflowId: 'fixture', dispatchId: 'fix-svn-interrupted',
+      constraints: { auto_commit: false }, execution_contract: contract, runId, claim, gates: { claim: 'proceed', security: 'not-applicable' },
+      reviewFix: { boundary: 'slice', decision: 'proceed', claimPaths: ['same.txt'],
+        items: [{ r: 'R1', path: 'same.txt', claim: 'broken', action: 'repair', verdict: { resolution: 'conceded', severity: 'high', reachable: 'yes', reproduced: 'yes', in_scope: 'yes' } }] } });
+    const operatorFile = path.join(lab.a, 'operator.txt');
+    fs.writeFileSync(operatorFile, 'preexisting local work\n');
+    const producer = require('node:child_process').spawnSync(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      require('./forge-xllm').runFix = async () => process.exit(91);
+      require('./forge-unit-sidecar').runUnitSidecar(JSON.parse(fs.readFileSync(0, 'utf8')))
+        .catch(error => { console.error(error.code || error.message); process.exitCode = 1; });
+    `], { cwd: __dirname, input: JSON.stringify(request), encoding: 'utf8', timeout: 60000, windowsHide: true });
+    assert.strictEqual(producer.status, 91, producer.error?.message || producer.stderr);
+    const receiptFile = request.resultFile + '.receipt.json', stateFile = request.resultFile + '.recovery.json';
+    const receipt = JSON.parse(fs.readFileSync(receiptFile));
+    assert.strictEqual(receipt.phase, 'started');
+    assert.strictEqual(receipt.recovery_baseline, undefined);
+    assert.strictEqual(require('./forge-surgical-reset').readState(receipt.reset_state_file).vcs, 'svn');
+    let probeCalls = 0;
+    xllm.runFix = async () => assert.fail('a diagnostic must not launch a sidecar');
+    const recover = () => sidecar.recoverUnitSidecar(request, { stateFile, receiptFile }, {
+      processProbe() { probeCalls += 1; return 'stopped'; }, invokeNative() { assert.fail('a diagnostic must not invoke a native worker'); },
+    });
+    const original = [receiptFile, receipt.reset_state_file, reviewFile, path.join(lab.a, 'same.txt'), operatorFile,
+      path.join(lab.owner, '.gsd/forge/events.jsonl')].map(file => [file, fs.readFileSync(file)]);
+    await assert.rejects(recover(), { code: 'review-fix-recovery-state-missing' });
+    assert.strictEqual(probeCalls, 0);
+    assert(!fs.existsSync(stateFile));
+    await assert.rejects(recovery.recoverAttempt({ stateFile, receiptFile,
+      request: { ...request, scope: 'standalone-task', taskId: 'T-20261209000000-fixture', milestoneId: undefined, sliceId: undefined,
+        reviewFix: { ...request.reviewFix, boundary: 'task' } }, executionContract: contract }), { code: 'ENOENT' });
+    recovery.captureFailure({ stateFile, receiptFile, request, unit: 'review-fix/S01', contract, route: request.route,
+      error: { code: 'sidecar-attempt-interrupted', provider_called: 'unknown' },
+      questions: [{ id: 'fixture-pending', question: 'Use the retained evidence?' }] });
+    original.push([stateFile, fs.readFileSync(stateFile)]);
+    assert.strictEqual(JSON.parse(original.at(-1)[1]).pending_questions[0].status, 'pending');
+    await assert.rejects(sidecar.recoverUnitSidecar(request, { stateFile, receiptFile }, { processProbe: () => 'running' }),
+      { code: 'recovery-process-receipt-inspection-required' });
+    await assert.rejects(recover(), { code: 'review-fix-recovery-svn-original-baseline-missing' });
+    assert.strictEqual(probeCalls, 1);
+    assert.throws(() => sidecar.reconcileLegacyReviewFix(request, { ...receipt, dispatch_id: 'foreign' }, contract),
+      { code: 'review-fix-recovery-binding' });
+    assert.throws(() => sidecar.reconcileLegacyReviewFix(request, { ...receipt, reset_state_file: stateFile }, contract),
+      { code: 'review-fix-recovery-binding' });
+    assert.throws(() => sidecar.reconcileLegacyReviewFix(request, { ...receipt, review_fix_identity: '0'.repeat(64) }, contract),
+      { code: 'review-fix-recovery-binding' });
+    assert.throws(() => sidecar.reconcileLegacyReviewFix(request, receipt, roots.singleContract(lab.owner, lab.b)),
+      { code: 'review-fix-recovery-roots' });
+    const returnedFile = `${request.resultFile}.returned.json`, returnedBytes = Buffer.from('unparsed retained fixture bytes\n');
+    fs.writeFileSync(returnedFile, returnedBytes, { flag: 'wx' });
+    await assert.rejects(recover(), { code: 'review-fix-recovery-returned-response-unbound' });
+    original.push([returnedFile, returnedBytes]);
+    for (const [file, bytes] of original) assert.deepStrictEqual(fs.readFileSync(file), bytes, path.basename(file));
+    assert.deepStrictEqual(runs.get(lab.owner, runId).write_claim, claim);
+    assert(!fs.existsSync(request.resultFile));
+    console.log('PASS interrupted milestone review-fix SVN: named missing state and baseline, original receipt and local work preserved');
+  } finally { xllm.runFix = originalRunFix; lab.cleanup(); }
+}
+
 async function reviewFixAdmissionContracts() {
   const fs = require('fs'), path = require('path');
   const policy = require('./forge-review-policy'), fix = require('./forge-review-fix');
@@ -2411,6 +2490,7 @@ async function runScenarios() {
     if (!selectedScenario || selectedScenario === '--review-fix-admission') await reviewFixAdmissionContracts();
     if (!selectedScenario || selectedScenario === '--review-fix-recovery') {for(const standalone of [false,true])for(const contractBearing of [false,true])await reviewFixRecoveryContracts(standalone,contractBearing);
       await reviewFixRecoveryContracts(false,true,true); await reviewFixSvnScopedState();}
+    if (!selectedScenario || ['--review-fix-recovery', '--review-fix-svn-interruption'].includes(selectedScenario)) await reviewFixSvnInterruptedRecovery();
     if (!selectedScenario || selectedScenario === '--delivery-publication-limits') await deliveryPublicationLimits();
     if (!selectedScenario || selectedScenario === '--recovery-contracts') await recoveryContracts();
     if (!selectedScenario || selectedScenario === '--pre-spawn-sidecar') await preSpawnRecoveryContracts();
