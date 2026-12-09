@@ -168,11 +168,29 @@ async function repairPipeline(withTransfer = false) { return fixture(async f => 
     await assert.rejects(side.runUnitSidecar(h.request, { verificationSuccessor: cap }), /already-used|authority-required|source-changed/);
   } finally { xllm.runExecute = originalRun; }
 }); }
+// A seal whose checks cannot fit the protected owner window refuses before the
+// started receipt and before any provider call; it used to refuse only after the
+// worker returned, leaving no retained response to repair.
+async function verificationWindowPreflight() { return fixture(async f => {
+  const request = require('./forge-issues-429-432.test').activityRequest(f, 'codex'); request.verification.commandTimeoutMs = 5400001;
+  const xllm = require('./forge-xllm'), previous = xllm.runExecute; let called = false;
+  xllm.runExecute = async () => { called = true; throw new Error('provider must not be called'); };
+  try {
+    await assert.rejects(side.runUnitSidecar(request, {}),
+      error => error.code === 'protected-owner-verification-window-limit' && error.provider_called === false);
+    assert.equal(called, false);
+    const receipt = side.artifactAttemptFiles(request).receiptFile;
+    assert(!fs.existsSync(receipt) || JSON.parse(fs.readFileSync(receipt, 'utf8')).phase !== 'started');
+  } finally { xllm.runExecute = previous; }
+  assert.equal(require('./forge-owner-transport-window').observed(f.owner), null);
+  assert.equal(require('./forge-protected-owner-activity').currentScope(), null);
+}); }
 const cases = [{ name: 'preflight-coverage', fn: preflight }, { name: 'hook-stable-decision', fn: () => hookDecision() },
   { name: 'hook-decision-negatives', fn: () => hookDecision(true) }, { name: 'transfer-open-begin', fn: () => transfer() },
   { name: 'transfer-negatives', fn: () => transfer(true) }, { name: 'verification-repair-negatives', fn: repairNegative },
   { name: 'verification-repair-pipeline', fn: () => repairPipeline() }, { name: 'cross-session-repair-pipeline', fn: () => repairPipeline(true) },
-  { name: 'retained-result-negatives', fn: retainedNegatives }, { name: 'transfer-scope-negatives', fn: transferScopeNegatives }];
+  { name: 'retained-result-negatives', fn: retainedNegatives }, { name: 'transfer-scope-negatives', fn: transferScopeNegatives },
+  { name: 'verification-window-preflight', fn: verificationWindowPreflight }];
 async function main() { for (const row of require('./forge-ci-units').selectCases(cases)) { await row.fn(); console.log('PASS ' + row.name); } }
 module.exports = { cases, main, fixture, historical, repairOptions, unchanged };
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });

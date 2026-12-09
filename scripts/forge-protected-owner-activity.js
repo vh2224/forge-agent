@@ -21,6 +21,18 @@ const ownerTransfers = new WeakMap();
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function fail(code) { throw Object.assign(new Error(code), { code }); }
 function currentScope() { return contexts.getStore() || null; }
+// One window covers every sealed check in sequence. A seal it cannot cover is
+// refused here, and the sidecar asks the same question before any provider call.
+function verificationWindowFor(seal) {
+  const commands = Array.isArray(seal?.roots) ? seal.roots.reduce((sum, root) => sum + (root.commands?.length || 0), 0) : 0;
+  if (!Number.isSafeInteger(seal?.command_timeout_ms) || seal.command_timeout_ms <= 0) fail('protected-owner-verification-window-invalid');
+  const wanted = require('./forge-worker-timeout').protectedWindowMs(Math.max(1, commands) * seal.command_timeout_ms);
+  if (!wanted.covers) fail('protected-owner-verification-window-limit');
+  return wanted;
+}
+function assertVerificationWindowFits(seal) {
+  if (currentScope()) verificationWindowFor(seal);
+}
 function assertPreflightAdmission() {
   const refusal = preflightRefusals.getStore();
   if (refusal) throw refusal;
@@ -344,11 +356,7 @@ async function withExecutionActivity(request, runtime, action) {
     verificationWindow(seal) {
       if (!join?.joined) fail('protected-owner-writer-unproven');
       assertLive();
-      const commands = Array.isArray(seal?.roots) ? seal.roots.reduce((sum, root) => sum + (root.commands?.length || 0), 0) : 0;
-      const commandMs = seal?.command_timeout_ms;
-      if (!Number.isSafeInteger(commandMs) || commandMs <= 0) fail('protected-owner-verification-window-invalid');
-      const wanted = timeout.protectedWindowMs(Math.max(1, commands) * commandMs);
-      if (!wanted.covers) fail('protected-owner-verification-window-limit');
+      const wanted = verificationWindowFor(seal);
       if (leaseWindow.borrowed) {
         if (leaseWindow.deadline_at - Date.now() < wanted.duration_ms) fail('protected-owner-verification-window-limit');
         return;
@@ -827,10 +835,7 @@ async function withNativeExecutionActivity(request, profileHandle, action) {
     },
     verificationWindow(seal) {
       if (!joinedCustody || publicationWitness || publicationAttemptWitness) fail('protected-owner-writer-unproven');assertLive();
-      const commands = Array.isArray(seal?.roots) ? seal.roots.reduce((sum, root) => sum + (root.commands?.length || 0), 0) : 0;
-      if (!Number.isSafeInteger(seal?.command_timeout_ms) || seal.command_timeout_ms <= 0) fail('protected-owner-verification-window-invalid');
-      const wanted = timeout.protectedWindowMs(Math.max(1, commands) * seal.command_timeout_ms);
-      if (!wanted.covers) fail('protected-owner-verification-window-limit');
+      const wanted = verificationWindowFor(seal);
       if (leaseWindow.borrowed) { if (leaseWindow.deadline_at - Date.now() < wanted.duration_ms) fail('protected-owner-verification-window-limit');return; }
       windows.withMutation(owner, () => {
         leaseWindow.close();leaseWindow = lease.openProtectedWindow(owner, unit, token, generation, { durationMs: wanted.duration_ms });
@@ -1615,7 +1620,7 @@ async function withReconciliationHandoff(request, runtime, action) {
   try { return await handoffs.run(entry, action); }
   finally { entry.consumed = true; }
 }
-module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, expectedProtectedOwner, reconciliationDecision,
+module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, assertVerificationWindowFits, expectedProtectedOwner, reconciliationDecision,
   createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff,
   codeRootAppendDecision, withOwnerReconciliationRead,
   resumeAttemptOwner, inspectAttemptResume, hookAppendProof };
