@@ -830,7 +830,7 @@ test('issue 533: sidecar empty_function_body advisory republishes a provable del
   const base = `.gsd/milestones/${M}/slices/${S}/tasks/${T}`;
   const LINE = ' ✓ test/lib.test.js (3 tests) 12ms';
 
-  function fixture(label, { flags, extraUnproven = false, line = LINE, testSource, artifact = 'src/prelude.js' } = {}) {
+  function fixture(label, { flags, extraUnproven = false, line = LINE, testSource, artifact = 'src/prelude.js', capture } = {}) {
     const l = lab.laboratory('i533-' + label), owner = path.join(l.dir, 'owner'); fs.mkdirSync(owner);
     const code = lab.checkout(path.join(l.dir, 'code', 'same'));
     const contract = roots.validateContract({ schema_version: 2, owner, primary_root_id: 'alpha', code_roots: [{ id: 'alpha', path: code }] });
@@ -851,7 +851,7 @@ test('issue 533: sidecar empty_function_body advisory republishes a provable del
       workspace: { dirty: false }, environment: 'fixture', captured_at: new Date().toISOString() };
     const verificationRef = `${base}/${T}-VERIFICATION-alpha-ENVELOPE.json`, artifactRef = `${base}/${T}-ARTIFACT-alpha-ENVELOPE.json`;
     fs.writeFileSync(path.join(owner, ...verificationRef.split('/')), JSON.stringify({ ...common, kind: 'verification',
-      result: { passed: true, checks: [{ command: 'npm test', exitCode: 0, stdout: `\n RUN\n${line}\n Test Files  1 passed (1)\n` }] } }));
+      result: { passed: true, checks: [{ command: 'npm test', exitCode: 0, stdout: `\n RUN\n${line}\n Test Files  1 passed (1)\n`, ...capture }] } }));
     const flag = flags || [{ level: 'substantive', regex_name: 'empty_function_body', line_number: 2, matched_text: 'function clearTimeout() {}', path: 'src/prelude.js' }];
     const rows = [{ path: `alpha::${artifact}`, exists: true, substantive: false, wired: true, flags: flag }];
     if (extraUnproven) rows.push({ path: 'alpha::src/oracle.js', exists: true, substantive: false, wired: true, flags: [{ level: 'substantive', reason: 'below_min_lines' }] });
@@ -983,19 +983,49 @@ test('issue 533: sidecar empty_function_body advisory republishes a provable del
       f = fixture(label, options);
       try { assert.throws(() => advisory.inspect(f.live), pattern, label); } finally { f.cleanup(); }
     }
-    // A test-file artifact has no importer: its own observed named line is the witness.
-    f = fixture('self-test', { artifact: 'test/lib.test.js',
+    // A test-file artifact can use a passing line for the exact file as its witness.
+    const refusedLines = [
+      ' ✓ other/lib.test.js (1 test) 2ms',
+      ' ✓ test/not-lib.test.js (1 test) 2ms',
+      ' ↓ test/lib.test.js (2 tests | 2 skipped)',
+      ' ✓ test/lib.test.js (2 tests | 2 skipped) 2ms',
+    ];
+    const ownTest = { artifact: 'test/lib.test.js',
       testSource: "const provide = () => {};\nrequire('assert').ok(typeof provide === 'function');\n",
-      flags: [{ level: 'substantive', regex_name: 'empty_function_body', line_number: 1, matched_text: 'const provide = () => {};', path: 'test/lib.test.js' }] });
+      flags: [{ level: 'substantive', regex_name: 'empty_function_body', line_number: 1, matched_text: 'const provide = () => {};', path: 'test/lib.test.js' }] };
+    const jestLine = ' PASS .\\test\\lib.test.js (1.5 s)';
+    f = fixture('self-test', { ...ownTest, line: [LINE, jestLine, ...refusedLines].join('\n') });
     try {
       const before = snapshot(f);
       assert.throws(() => advisory.apply({ ...f.live, attestReview: c => { const r = review(c); r.criteria[0].evidence[0].stdout_line = ' ✓ test/other.test.js (1 test) 2ms'; return r; } }), /evidence-unobserved/);
+      for (const line of refusedLines) {
+        assert.throws(() => advisory.apply({ ...f.live, attestReview: c => {
+          const r = review(c); r.criteria[0].evidence[0].stdout_line = line; return r;
+        } }), /test-unnamed/, line);
+      }
       assert.deepEqual(snapshot(f), before, 'a line not observed for the test file never writes');
-      assert.equal(advisory.apply({ ...f.live, attestReview: c => review(c) }).status, 'applied');
+      assert.equal(advisory.apply({ ...f.live, attestReview: c => {
+        const r = review(c), evidence = r.criteria[0].evidence;
+        evidence.push({ ...evidence[0], stdout_line: jestLine });
+        return r;
+      } }).status, 'applied');
       const stored = JSON.parse(fs.readFileSync(f.file('DELIVERY.json')));
       assert(stored.criteria.every(c => c.status === 'verificado' && !c.pending.length));
+      const input = JSON.parse(fs.readFileSync(f.file('DELIVERY-INPUT.json')));
+      assert(input.bindings.some(binding => binding.evidence_limit?.includes('the exact artifact test file')));
       console.log('PASS a test-file artifact is witnessed by its own observed named line');
     } finally { f.cleanup(); }
+    const cutLine = 'PASS test/lib.test.js';
+    const truncated = { stdout: `\n${cutLine}\n…[truncated]`, stdout_truncated: true };
+    const reviewCut = c => { const r = review(c); r.criteria[0].evidence[0].stdout_line = cutLine; return r; };
+    f = fixture('self-test-truncated', { ...ownTest, capture: truncated });
+    try {
+      const before = snapshot(f);
+      assert.throws(() => advisory.apply({ ...f.live, attestReview: reviewCut }), /test-unnamed/);
+      assert.deepEqual(snapshot(f), before, 'a displayed line fragment never writes');
+    } finally { f.cleanup(); }
+    f = fixture('self-test-retained', { ...ownTest, capture: { ...truncated, observed_stdout_lines: [cutLine] } });
+    try { assert.equal(advisory.apply({ ...f.live, attestReview: reviewCut }).status, 'applied'); } finally { f.cleanup(); }
     f = fixture('self-non-test', { artifact: 'src/oracle.js',
       flags: [{ level: 'substantive', regex_name: 'empty_function_body', line_number: 2, matched_text: 'module.exports', path: 'src/oracle.js' }] });
     try {
