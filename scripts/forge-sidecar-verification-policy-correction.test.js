@@ -114,7 +114,21 @@ async function withOwnerDelta(){
     fs.writeFileSync(planFile,goodPlan+'\nScope creep.\n');
     assert.throws(()=>activity.reconciliationDecision(r,undefined,{policyCorrection}),{code:'owner-reconciliation-policy-correction-scope'});
     fs.writeFileSync(planFile,goodPlan);
+    // The functional question that authorized the correction is a resolved owner
+    // record of this same task. While it is still pending it is not admitted.
+    const options=id=>({request:r,hostRuntime:r.route.host_runtime,assertAuthority:()=>true,
+      attestStoppedWriter:()=>true,readPendingQuestions:()=>[],operatorDecision:id,policyCorrection,
+      attestChanges:challenge=>({challenge_sha256:roots.digest(challenge),changes:challenge.changes.map(row=>({...row,
+        kind:row.path.includes('/questions')?'decision-record':/-PLAN(-GATE)?.md$/.test(row.path)?'policy-correction':'operator-reviewed',reference:'fixture explicit bounded decision'}))})});
+    const functional=questions.openQuestions({cwd:f.owner,unit:'execute-task/T01',milestone:r.milestoneId,slice:r.sliceId,task:r.taskId,
+      workflow_id:r.milestoneId,decision_set:'t01-verify-fix',questions:[{id:'t01-verify-fix',question:'Corrigir o verify: impossivel da T01?'}]});
+    {const pending=questions.openQuestions(activity.reconciliationDecision(r,undefined,{policyCorrection}));
+      questions.answer({cwd:f.owner,identity:pending.identity_sha256,answers:[{id:'owner-delta-approval',answer:'aprovado',source:'user-text'}]});
+      assert.throws(()=>activity.createOwnerReconciliation(options(pending.identity_sha256)),/operator-decision-required/,'pending functional record');
+      for(const suffix of ['.json','.origin.json'])fs.unlinkSync(path.join(f.owner,'.gsd/forge/questions',pending.identity_sha256+suffix));}
+    questions.answer({cwd:f.owner,identity:functional.identity_sha256,answers:[{id:'t01-verify-fix',answer:'Corrigir o verify',source:'user-text'}]});
     const description=activity.reconciliationDecision(r,undefined,{policyCorrection});
+    assert(description.changes.some(row=>row.path.endsWith(functional.identity_sha256+'.json')),'functional record stays in the reviewed delta');
     assert.match(description.questions[0].question,/correção do bloco verify:/);
     const changedPaths=description.changes.map(row=>row.path);
     assert(changedPaths.includes(note),JSON.stringify(changedPaths));assert(changedPaths.some(p=>p.endsWith('T01-PLAN.md')),JSON.stringify(changedPaths));

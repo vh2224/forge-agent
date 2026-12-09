@@ -3766,6 +3766,12 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     ? preflightExecutionVerification(r, { verification: runtime.verification, identity: verificationIdentity, ...memberViewOption })
     : r.execution_contract && transport.mode === 'fix' && permissionRequested
       ? verificationApi.normalizeExecutionVerification(r.execution_contract, '', r.verification, runtime.verification, verificationIdentity) : null;
+  // A protected owner window that cannot cover the sealed checks would refuse
+  // after the worker returned; refuse it now, before any receipt or provider call.
+  if (verificationSeal && transport.mode === 'execute' && !verificationSuccessor) {
+    try { require('./forge-protected-owner-activity').assertVerificationWindowFits(verificationSeal); }
+    catch (refusal) { refusal.provider_called = false; throw refusal; }
+  }
   // Resolve permissions before creating a receipt or entering a transport.
   // Legacy requests without a root contract gain no shell permission.
   const permissionPolicy = permissionRequested && verificationSeal
