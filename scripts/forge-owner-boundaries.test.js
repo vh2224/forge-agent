@@ -277,6 +277,28 @@ async function main() {
   untouched(sameInactive,{hostRuntime:'codex',expectedRecordSha256:runs.inspectOwnerResume(sameInactive,id,{hostRuntime:'codex'}).record_sha256},'owner-resume-workspace-quiescent-attestation-required');
   const lockTarget=negativeFixture('file-lock');fs.mkdirSync(path.join(lockTarget,'.gsd/forge/file-locks'),{recursive:true});fs.writeFileSync(path.join(lockTarget,'.gsd/forge/file-locks/unknown.json'),'{}');
   untouched(lockTarget,resumeOptions(lockTarget),'owner-resume-file-lock-present');
+  // The stopped previous session's hook may leave its own EXPIRED v2 locks behind. An attested
+  // transfer archives exactly those (exact bytes, file-lock-recovery); any other lock refuses untouched.
+  const filelock=require('./forge-filelock'), lockDir=t=>path.join(t,'.gsd/forge/file-locks'), recoveryDir=t=>path.join(t,'.gsd/forge/file-lock-recovery');
+  const oldLock=(t,sessionId,{runId=id,expired=true,name='x.cjs'}={})=>{const r=filelock.acquireFileLock(t,path.join(t,name),runId,sessionId,{ttlMs:60000,...(expired?{now:()=>Date.now()-3600000}:{})});assert.equal(r.acquired,true);return r;};
+  for(const[label,make]of [['foreign-session-lock',t=>oldLock(t,'someone-else')],['unexpired-own-lock',t=>oldLock(t,'prior-ended-unexpired-own-lock',{expired:false})],
+    ['other-run-lock',t=>oldLock(t,'prior-ended-other-run-lock',{runId:'M-20260801000000-other'})]]){
+    const target=negativeFixture(label);oldLock(target,'prior-ended-'+label,{name:'own.cjs'});make(target);
+    const locksBefore=fs.readdirSync(lockDir(target)).sort();
+    untouched(target,resumeOptions(target),'owner-resume-file-lock-present');
+    assert.deepEqual(fs.readdirSync(lockDir(target)).sort(),locksBefore,label+': no lock archived');assert(!fs.existsSync(recoveryDir(target)),label+': no evidence written');
+  }
+  const stoppedLocks=negativeFixture('stopped-session-locks');oldLock(stoppedLocks,'prior-ended-stopped-session-locks',{name:'a.cjs'});oldLock(stoppedLocks,'prior-ended-stopped-session-locks',{name:'b.md'});
+  const lockBytes=fs.readdirSync(lockDir(stoppedLocks)).map(n=>fs.readFileSync(path.join(lockDir(stoppedLocks),n)).toString('utf8')).sort();
+  const sameOwnerLocks=ownerFixture('codex','same-owner-lock');runs.update(sameOwnerLocks,id,{active:false});oldLock(sameOwnerLocks,session);
+  untouched(sameOwnerLocks,{hostRuntime:'codex',expectedRecordSha256:runs.inspectOwnerResume(sameOwnerLocks,id,{hostRuntime:'codex'}).record_sha256,confirmWorkspaceQuiescent:true},'owner-resume-file-lock-present');
+  const withoutStop=resumeOptions(stoppedLocks);delete withoutStop.confirmOwnerStopped;untouched(stoppedLocks,withoutStop,'owner-resume-owner-stop-attestation-required');
+  assert.equal(fs.readdirSync(lockDir(stoppedLocks)).length,2,'no archive without the stop attestation');
+  const moved=runs.resumeOwner(stoppedLocks,id,resumeOptions(stoppedLocks));assert.equal(moved.status,'transferred');
+  assert.deepEqual(fs.readdirSync(lockDir(stoppedLocks)),[],'the stopped session locks left the live directory');
+  assert.deepEqual(fs.readdirSync(recoveryDir(stoppedLocks)).map(n=>fs.readFileSync(path.join(recoveryDir(stoppedLocks),n)).toString('utf8')).sort(),lockBytes,'exact lock bytes kept as evidence');
+  const movedHistory=runs.get(stoppedLocks,id).owner_resume_history.at(-1);assert.equal(movedHistory.kind,'stopped-owner-transfer');
+  assert.deepEqual(movedHistory.archived_file_locks.slice().sort(),lockBytes.map(sha).sort());
   const debris=negativeFixture('transaction-debris');fs.writeFileSync(path.join(controller.transactionDir(debris),'unknown.tmp'),'unknown');
   untouched(debris,resumeOptions(debris),'owner-resume-transactions-unknown');
   const noBoundary=setup('prior-legacy-with-binding');runs.update(noBoundary,id,{owner_session_source:'CODEX_THREAD_ID',active:false});

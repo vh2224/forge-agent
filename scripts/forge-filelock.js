@@ -415,8 +415,20 @@ function archiveInterruptedSessionLock(cwd, lock, expected, handle, unit) {
     }
   };
   assertInterruption();
+  return archiveExpiredSessionLock(cwd, lock, expected, assertInterruption);
+}
+// Owner transfer (resumeOwner): the caller attested the previous session stopped and the
+// workspace quiescent; the run registry fence is held by the caller, which passes the
+// recheck of its exact snapshot as authority. Same admission set as the interruption path.
+function archiveStoppedOwnerSessionLock(cwd, lock, expected, assertAuthority) {
+  if (typeof assertAuthority !== 'function') return { ok: false, reason: 'authority_required' };
+  assertAuthority();
+  return archiveExpiredSessionLock(cwd, lock, expected, assertAuthority);
+}
+// Evidence-preserving archive of ONE inventoried lock, under its guards; the exact bytes are kept.
+function archiveExpiredSessionLock(cwd, lock, expected, assertAuthority) {
   const outcome = withGuard(cwd, lock.canonical, guard => {
-    assertInterruption();
+    assertAuthority();
     const file = lockPathFor(cwd, lock.canonical), state = readLockState(cwd, lock.canonical);
     if (state.state === 'absent') return { ok: true, reason: 'already_absent' };
     if (state.state !== 'present' || state.file !== file) return { ok: false, reason: state.reason || 'lock_changed' };
@@ -424,7 +436,7 @@ function archiveInterruptedSessionLock(cwd, lock, expected, handle, unit) {
     if (crypto.createHash('sha256').update(bytes).digest('hex') !== lock.sha256 || state.metadata.run_id !== expected.runId
         || state.metadata.session_id !== expected.sessionId || !(ageOf(state.metadata, now) > state.metadata.ttl_ms)) return { ok: false, reason: 'lock_changed' };
     const evidence = recoveryEvidencePath(cwd, lock.canonical);
-    assertInterruption();
+    assertAuthority();
     try { assertGuard(guard); fs.renameSync(file, evidence); }
     catch (error) { return { ok: false, reason: 'recovery_failed', errno: error.code }; }
     return { ok: true, reason: 'recovered', evidence };
@@ -432,4 +444,4 @@ function archiveInterruptedSessionLock(cwd, lock, expected, handle, unit) {
   return outcome && 'ok' in outcome ? outcome : { ok: false, reason: (outcome && outcome.reason) || 'guard_busy' };
 }
 
-module.exports = { interruptedSessionLocks, archiveInterruptedSessionLock, acquireFileLock, renewFileLock, touchFileLock, releaseFileLock, releaseFileLockDetailed, checkFileLock, recoverFileLock, lockPathFor, encodePath, isHolderRunActive, classifyHolder, HOLDER_ACTIVITY, HOLDER_REASONS, DEFAULT_TTL_MS, LOCK_BASENAME_MAX };
+module.exports = { interruptedSessionLocks, archiveInterruptedSessionLock, archiveStoppedOwnerSessionLock, acquireFileLock, renewFileLock, touchFileLock, releaseFileLock, releaseFileLockDetailed, checkFileLock, recoverFileLock, lockPathFor, encodePath, isHolderRunActive, classifyHolder, HOLDER_ACTIVITY, HOLDER_REASONS, DEFAULT_TTL_MS, LOCK_BASENAME_MAX };

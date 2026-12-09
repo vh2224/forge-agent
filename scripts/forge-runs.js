@@ -758,7 +758,7 @@ function inspectOwnerResume(cwd, id, options = {}) {
     required_attestations: same ? record.active === true ? [] : ['workspace-quiescent'] : ['owner-stopped','workspace-quiescent'],
     attestation_is_os_proof: false };
 }
-function assertResumeQuiescence(cwd, record, nextHost, noLeases, partialOptions) {
+function assertResumeQuiescence(cwd, record, nextHost, noLeases, partialOptions, admittedLocks) {
   const controller = require('./forge-unit-controller');
   if (controller.pendingOwnerInterruptions(cwd).length) throw resumeError('owner-interruption-pending');
   const repairScope = partialOptions?.deliveryRepair
@@ -767,7 +767,11 @@ function assertResumeQuiescence(cwd, record, nextHost, noLeases, partialOptions)
   const empty = directory => {
     let handle;
     try { const stat = fs.lstatSync(directory); if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-      handle = fs.opendirSync(directory); return handle.readSync() === null;
+      handle = fs.opendirSync(directory);
+      // Only the exact inventoried locks of the stopped previous session may remain here;
+      // they are archived right after this check, before the final recheck (empty).
+      for (let entry; (entry = handle.readSync()) !== null;) if (!admittedLocks || !admittedLocks.has(entry.name)) return false;
+      return true;
     } catch (error) { return error.code === 'ENOENT' && !handle; }
     finally { if (handle) handle.closeSync(); }
   };
@@ -1036,8 +1040,17 @@ function resumeOwner(cwd, id, options = {}) {
       if (same && current.active === true && !options.deliveryRepair && !options.attemptRecovery) return { status: 'unchanged', record: get(cwd,id) };
       if (!same && options.confirmOwnerStopped !== true) throw resumeError('owner-resume-owner-stop-attestation-required');
       if (options.confirmWorkspaceQuiescent !== true) throw resumeError('owner-resume-workspace-quiescent-attestation-required');
+      // A stopped previous session's hook may leave its own expired byte-level locks behind
+      // (a claim-holding run is never reaped). On an attested transfer only those exact locks
+      // (same run, same previous session, v2, TTL elapsed) are admitted and archived with their
+      // bytes into file-lock-recovery; any other entry still refuses with zero effect.
+      const filelock = require('./forge-filelock');
+      const sessionLocks = { runId: current.id, sessionId: current.session_id, currentSessionId: observed.sessionId, now: options.now };
+      const lockInventory = !same && !adopting ? filelock.interruptedSessionLocks(cwd, sessionLocks) : { ok: true, locks: [] };
+      if (!lockInventory.ok) throw resumeError('owner-resume-file-lock-present');
       const boundary = assertResumeQuiescence(cwd, current, observed.hostRuntime, boundaryGuard.noLeases,
-        options.deliveryRepair ? { deliveryRepair: options.deliveryRepair } : options.attemptRecovery ? { attemptRecovery: options.attemptRecovery } : same && typeof options.inspectAttempt === 'function' ? options : null);
+        options.deliveryRepair ? { deliveryRepair: options.deliveryRepair } : options.attemptRecovery ? { attemptRecovery: options.attemptRecovery } : same && typeof options.inspectAttempt === 'function' ? options : null,
+        new Set(lockInventory.locks.map(lock => lock.name)));
       const history = current.owner_resume_history === undefined ? [] : current.owner_resume_history;
       if (!Array.isArray(history)) throw resumeError('owner-resume-history-unknown');
       const evidence = { at: new Date().toISOString(), previous_record_sha256: snapshot.sha256,
@@ -1045,10 +1058,17 @@ function resumeOwner(cwd, id, options = {}) {
         current_session_sha256: resumeDigest(observed.sessionId), current_host_runtime: observed.hostRuntime,
         kind: adopting ? 'unbound-binding-adoption' : same ? 'same-owner-reactivation' : 'stopped-owner-transfer', boundary,
         workspace_quiescent_attested: true, previous_owner_stopped_attested: !same,
-        mechanism: 'trusted-caller-attestation-v1', os_process_death_proven: false };
+        mechanism: 'trusted-caller-attestation-v1', os_process_death_proven: false,
+        ...(lockInventory.locks.length ? { archived_file_locks: lockInventory.locks.map(lock => lock.sha256) } : {}) };
       const patch = { session_id: observed.sessionId, host_runtime: observed.hostRuntime,
         owner_session_source: observed.source, active: true, last_heartbeat: Date.now(), owner_resume_history: [...history, evidence] };
       if (interruptedOwnerSize(current, patch) > 65536) throw resumeError('owner-resume-history-limit');
+      for (const lock of lockInventory.locks) {
+        const archived = filelock.archiveStoppedOwnerSessionLock(cwd, lock, sessionLocks, () => {
+          if (resumeRecord(cwd, id).sha256 !== options.expectedRecordSha256) throw resumeError('owner-resume-snapshot-changed');
+        });
+        if (!archived.ok) throw resumeError('owner-resume-file-lock-present');
+      }
       if(options.deliveryRepair) require('./forge-completion-delivery-recovery').publishPreparedResumeBaseline(cwd,current,options.deliveryRepair,boundary.delivery_repair);
       const result = updateWith(cwd, id, record => {
         // Recheck after acquiring the run lock, preserving all claims, receipts,
