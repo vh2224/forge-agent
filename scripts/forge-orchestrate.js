@@ -939,7 +939,7 @@ function resumeExecution(input, options = {}) {
     prior = forgeController.lookupRecord(input.cwd, 'transaction', key);
     const result = base('next', 'completed', 'execution-resume-ready', input); result.unit = selected;
     result.state = publicState(forgeState.read(input.cwd, input.milestone));
-    if (decomposition) result.decomposition_verification = decomposition;
+    if (prior.decomposition_verification) result.decomposition_verification = prior.decomposition_verification;
     result.details = { resume_execution: true, pending_questions: prior.resumed_pause?.pending_questions || [], transaction: { idempotency_key: key, phase: begun.transaction.phase,
       begin_checksum: checksum(prior), generation: prior.lease_generation, owner_digest: prior.owner_digest,
       host_runtime: prior.host_runtime, milestone: prior.milestone, unit: prior.unit.key,

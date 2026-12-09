@@ -222,6 +222,15 @@ function capturedSourceHash(options, envelope, relative, root, required) {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entries[0].hash)) fail('delivery-current-source-binding-missing');
     return entries[0].hash;
   }
+  const isSvn = options.executionContract?.code_roots.some(row => row.id === envelope.root_id && row.vcs === 'svn');
+  if (isSvn && envelope.svn_source_bindings) {
+    cache.svnSources ||= new WeakMap();
+    if (!cache.svnSources.has(envelope)) {
+      cache.svnSources.set(envelope, require('./forge-delivery-source-policy').readSvnSources(envelope));
+    }
+    const captured = cache.svnSources.get(envelope).get(require('./forge-code-roots').key(relative));
+    if (captured) return captured;
+  }
   if (options[ENDPOINT_REMOVALS]?.has(relative) && !required(relative)
       && revisionSourceMode(options, codeRoot, envelope.revision, relative) === null) return null;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(envelope.revision)) fail('delivery-current-source-binding-missing');
@@ -291,9 +300,11 @@ function historicalCapture(options, reference, read, fullScope, expected, requir
   }).filter(row => scope.includes(row.path));
   const requiresPresence = requiredSources(options, envelope, required);
   const bindings = scope.map(relative => ({ path: relative, hash: capturedSourceHash(options, envelope, relative, codeRoot, requiresPresence) }));
+  const svnRevision = options.executionContract?.code_roots.some(row => row.id === envelope.root_id && row.vcs === 'svn')
+    && /^\d+(?::\d+)?$/.test(envelope.revision);
   return { unit: require('./forge-delivery').unitKey(expected), reference, sha256: read.sha256,
     codeRoot, unitType: expected.type,
-    revision: /^(?:[a-f0-9]{40}|[a-f0-9]{64}|[a-z][a-z0-9.-]{0,99})$/.test(envelope.revision) ? envelope.revision : null,
+    revision: svnRevision || /^(?:[a-f0-9]{40}|[a-f0-9]{64}|[a-z][a-z0-9.-]{0,99})$/.test(envelope.revision) ? envelope.revision : null,
     workspace, workspace_scope: 'declared-source-paths-only', captured_at: envelope.captured_at,
     plan_fingerprint: envelope.plan_fingerprint, source_bindings: bindings, ...(globs.length ? { scope_globs: globs } : {}), current_source_conformity: 'not-evaluated' };
 }
@@ -795,6 +806,7 @@ function readTaskDelivery(options, proofMode) {
     for (const group of groups.values()) {
       const [first, ...rest] = group, identity = c => { const e = envelopeOf(c);
         return JSON.stringify([c.revision, e.root_id ?? null, e.root_identity_sha256 ?? null, e.execution_contract_sha256 ?? null,
+          e.svn_source_bindings?.baseline_sha256 ?? null,
           [...c.source_bindings].sort((a, b) => a.path.localeCompare(b.path))]); };
       if (rest.some(c => identity(c) !== identity(first))) fail('delivery-capture-inconsistent');
       const at = kind => group.filter(c => envelopeOf(c).kind === kind).map(c => instant(c.captured_at));

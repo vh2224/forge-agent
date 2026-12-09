@@ -1001,6 +1001,127 @@ try {
       const bounded = cacheApi.createEndpointDeliveryCaches(), counters = { ...bounded.current.endpointBudget }; write(cwd, file, Buffer.alloc(8 * MB + 1, 122));
       assert.throws(() => cacheApi.validateCurrentSources({ ...options, deliveryCache: bounded.current }, envelope, [file]), error => error.code === 'clock-source-limit'); assert.equal(bounded.current.files.size, 0); assert.equal(bounded.current.bytes, 0); assert.deepEqual(bounded.current.endpointBudget, counters, 'oversize source is refused before admission');
     });
+    test('current-source-binds-clean-tracked-svn-dependencies-outside-the-dirty-overlay', () => {
+      const { pathToFileURL } = require('node:url');
+      const vcs = require('./forge-vcs'), codeRoots = require('./forge-code-roots');
+      const svn = (bin, cwd, args) => {
+        const child = spawnSync(bin, args, { cwd, encoding: 'utf8', timeout: 15000, windowsHide: true });
+        assert.equal(child.status, 0, child.error?.message || child.stderr);
+      };
+      const temp = fs.realpathSync.native(root()), repo = path.join(temp, 'repo'), wc = path.join(temp, 'wc');
+      svn('svnadmin', temp, ['create', repo]);
+      svn('svn', temp, ['checkout', pathToFileURL(repo).href, wc]);
+      const dependency = 'LocaleDecimal.cjs', output = 'result.cjs';
+      write(wc, dependency, 'module.exports = 7;\n');
+      write(wc, output, 'module.exports = 0;\n');
+      write(wc, 'check.cjs', "require('node:assert/strict').equal(require('./result.cjs'), 8); console.log('PASS linked dependency returned eight');\n");
+      svn('svn', wc, ['add', dependency, output, 'check.cjs']);
+      svn('svn', wc, ['commit', '-m', 'seed fixture']);
+      svn('svn', wc, ['update']);
+      write(wc, output, "module.exports = require('./LocaleDecimal.cjs') + 1;\n");
+      const owner = fs.realpathSync.native(wc);
+      const contract = codeRoots.validateContract({ schema_version: 2, primary_root_id: 'product', owner,
+        code_roots: [{ id: 'product', path: owner, vcs: 'svn' }] });
+      const plan = `---
+roots_schema: 2
+primary_root_id: product
+depends: []
+code_roots:
+  - id: product
+    path: "${owner.replace(/\\/g, '/')}"
+    vcs: svn
+writes:
+  - "product::${output}"
+verify: "node check.cjs"
+must_haves:
+  truths:
+    - "The linked dependency returns eight."
+  artifacts:
+    - path: "product::${output}"
+      provides: "Linked result"
+      min_lines: 1
+  key_links:
+    - from: "product::${output}"
+      to: "product::${dependency}"
+      via: "require"
+expected_output:
+  - "product::${output}"
+---\n`;
+      const unit = { type: 'task', id: 'T01', slice: 'S01', milestone: 'M001' };
+      const capture = require('./forge-verify').captureRootDelivery(contract, plan, { unit });
+      assert(capture.passed);
+      const gate = capture.gate.roots[0], artifact = capture.artifacts[0];
+      assert(!gate.workspace.some(row => row.path === dependency));
+      assert.deepEqual(gate.svn_source_bindings.files, [{ path: dependency, hash: hash('module.exports = 7;\n') }]);
+      assert.match(gate.svn_source_bindings.baseline_sha256, /^[a-f0-9]{64}$/);
+      assert.deepEqual(gate.svn_source_bindings, artifact.svn_source_bindings);
+      const scope = [`product::${output}`, `product::${dependency}`];
+      const options = () => ({ cwd: owner, codeDir: owner, executionContract: contract, completionAt: Date.now(),
+        proofMode: 'current-source-strict', deliveryCache: cacheApi.createEndpointDeliveryCaches().current,
+        currentHashReader: (cwd, file) => vcs.hashPath(cwd, file, { vcs: 'svn' }) });
+      const read = envelope => cacheApi.validateCurrentSources(options(), envelope, scope, scope);
+      assert(read(gate).some(row => row.path === dependency));
+      if (process.platform === 'win32') {
+        const alias = dependency.toLowerCase();
+        const aliasScope = [...scope, `product::${alias}`];
+        const linked = cacheApi.validateCurrentSources(options(), gate, aliasScope, aliasScope);
+        assert(linked.some(row => row.path === alias && row.hash === gate.svn_source_bindings.files[0].hash));
+      }
+      const fabricated = structuredClone(gate);
+      fabricated.svn_source_bindings.files[0].hash = 'a'.repeat(64);
+      assert.throws(() => read(fabricated), error => error.code === 'delivery-source-policy-unproven');
+      const { sha256: originalDigest, ...forgedBody } = fabricated.svn_source_bindings;
+      fabricated.svn_source_bindings.sha256 = hash(JSON.stringify(forgedBody));
+      assert.notEqual(fabricated.svn_source_bindings.sha256, originalDigest);
+      assert.throws(() => read(fabricated), error => error.code === 'delivery-current-source-changed');
+      const planFile = '.gsd/SVN-PLAN.md', verifyFile = '.gsd/SVN-VERIFICATION.json', artifactFile = '.gsd/SVN-ARTIFACT.json';
+      write(wc, planFile, plan);
+      const inventory = delivery.inventoryPlan(plan, planFile, unit);
+      const input = { schema_version: 2, unit, plan: planFile, plan_fingerprint: hash(plan), execution_contract: contract,
+        bindings: inventory.criteria.map(row => row.origin === 'artifact'
+          ? { criterion_id: row.id, coverage: 'structural', root_id: 'product', source: { kind: 'artifact', path: artifactFile, property: 'exists', row_index: 0 } }
+          : { criterion_id: row.id, coverage: 'behavioral', root_id: 'product', source: { kind: 'verification', path: verifyFile, check_index: 0 } }) };
+      const build = (verification, structure) => delivery.buildDelivery(input, { ownerRoot: owner, codeDir: owner,
+        sourceEnvelopes: { [verifyFile]: verification, [artifactFile]: structure } });
+      const original = build(gate, artifact);
+      assert(original.criteria.every(row => row.status === 'verificado'));
+      const artifactCriterion = inventory.criteria.find(row => row.origin === 'artifact').id;
+      const byCriterion = result => result.criteria.find(row => row.id === artifactCriterion);
+      const incomplete = { ...artifact, result: { ...artifact.result, passed: false } };
+      assert.equal(byCriterion(build(gate, incomplete)).status, 'verificado');
+      incomplete.result.svn_source_bindings_consistent = false;
+      assert.notEqual(byCriterion(build(gate, incomplete)).status, 'verificado');
+      const forgedArtifact = { ...artifact, svn_source_bindings: fabricated.svn_source_bindings };
+      const tampered = build(fabricated, forgedArtifact);
+      assert.notEqual(original.delivery_fingerprint, tampered.delivery_fingerprint, 'coherent substitution changes the canonical projection');
+      const old = structuredClone(gate);
+      delete old.svn_source_bindings;
+      assert.throws(() => read(old), error => error.code === 'delivery-current-source-binding-missing');
+      const historicalBinding = structuredClone(gate);
+      delete historicalBinding.svn_source_bindings.baseline_sha256;
+      const { sha256: priorHash, ...priorFields } = historicalBinding.svn_source_bindings;
+      historicalBinding.svn_source_bindings.sha256 = hash(JSON.stringify(priorFields));
+      assert.notEqual(historicalBinding.svn_source_bindings.sha256, priorHash);
+      assert(read(historicalBinding).some(row => row.path === dependency));
+      const sourcePolicy = require('./forge-delivery-source-policy');
+      const snapshot = () => require('./forge-surgical-reset').captureAttemptSnapshot(wc);
+      fs.appendFileSync(path.join(wc, 'check.cjs'), '\n// unrelated revision\n');
+      svn('svn', wc, ['commit', 'check.cjs', '-m', 'update unrelated source']);
+      const first = snapshot();
+      const scopedBefore = sourcePolicy.captureSvnSources(wc, first, [dependency]);
+      svn('svn', wc, ['update', '-r', '2', dependency]);
+      const second = snapshot();
+      const scopedAfter = sourcePolicy.captureSvnSources(wc, second, [dependency]);
+      assert.equal(first.start_sha, second.start_sha, 'updating one path preserves the mixed checkout range');
+      assert.deepEqual(scopedBefore.files, scopedAfter.files, 'updating the dependency preserves its bytes');
+      assert.notEqual(scopedBefore.baseline_sha256, scopedAfter.baseline_sha256);
+      assert.notEqual(scopedBefore.sha256, scopedAfter.sha256);
+      write(wc, dependency, 'module.exports = 37;\n');
+      assert.throws(() => read(gate), error => error.code === 'delivery-current-source-changed');
+      const history = cacheApi.historicalCapture(options(), 'evidence.json', { value: gate, sha256: 'a'.repeat(64) }, scope, unit, scope);
+      assert.equal(history.revision, gate.revision);
+      assert(history.source_bindings.some(row => row.path === dependency && row.hash === hash('module.exports = 7;\n')));
+    });
     test('current-source-accepts-a-declared-write-captured-as-removed-only-while-absent', () => {
       const cwd = fs.realpathSync.native(root()), git = args => require('./forge-git-process').git(cwd, args), file = 'src/removed.d.ts';
       git(['init', '--quiet']); write(cwd, file, 'declare module "x";' + String.fromCharCode(10)); write(cwd, 'src/kept.ts', 'export {};' + String.fromCharCode(10)); git(['add', '.']); git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'removal-fixture']);

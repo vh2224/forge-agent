@@ -244,6 +244,7 @@ function contextReasons(envelope, expected) {
   if (!expected.inputPlanFingerprintValid) reasons.push('input_plan_fingerprint_invalid');
   if (!sameUnit(envelope.unit, expected.unit)) reasons.push('source_unit_mismatch');
   if (envelope.plan_fingerprint !== expected.planFingerprint) reasons.push('source_plan_fingerprint_mismatch');
+  if (envelope.kind === 'artifact' && envelope.result?.svn_source_bindings_consistent === false) reasons.push('svn_source_bindings_changed');
   for (const field of ['code_dir', 'revision', 'environment', 'captured_at']) if (!nonEmpty(envelope[field])) reasons.push(`source_context_missing:${field}`);
   if (nonEmpty(envelope.code_dir)) {
     try {
@@ -416,6 +417,7 @@ function applyBindings(input, criteria, context, diagnostics) {
   if (bindings.length > MAX_BINDINGS) { diagnostics.push('bindings_limit_exceeded'); return; }
   const byId = new Map(criteria.map((criterion) => [criterion.id, criterion]));
   const cache = new Map();
+  const svnSourceDigests = new WeakMap();
   for (let index = 0; index < bindings.length; index++) {
     const binding = bindings[index];
     if (!isObject(binding) || !isObject(binding.source)) { diagnostics.push(`binding_invalid:${index}`); continue; }
@@ -455,6 +457,26 @@ function applyBindings(input, criteria, context, diagnostics) {
     const observation = binding.source.kind === 'verification'
       ? verificationObservation(binding, loaded.value, loaded.path, criterion, context)
       : artifactObservation(binding, loaded.value, loaded.path, criterion, context);
+    if (Object.hasOwn(loaded.value, 'svn_source_bindings')) {
+      if (!svnSourceDigests.has(loaded.value)) {
+        const root = context.executionContract?.code_roots.find(row => row.id === loaded.value.root_id);
+        let digest = null;
+        if (root?.vcs === 'svn') {
+          try {
+            require('./forge-delivery-source-policy').readSvnSources(loaded.value);
+            digest = loaded.value.svn_source_bindings.sha256;
+          } catch { /* malformed bindings cannot contribute evidence */ }
+        }
+        svnSourceDigests.set(loaded.value, digest);
+      }
+      const digest = svnSourceDigests.get(loaded.value);
+      if (digest) observation.svn_source_bindings_sha256 = digest;
+      else {
+        observation.positive = false;
+        observation.reasons.push('svn_source_bindings_invalid');
+        observation.limitations.push('svn_source_bindings_invalid');
+      }
+    }
     criterion.observations.push(observation);
   }
 }

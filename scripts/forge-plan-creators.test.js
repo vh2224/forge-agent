@@ -1061,6 +1061,164 @@ test('amend-writes preserves a task homonymous with a completion begun in anothe
 });
 
 
+test('legacy recovery admits only prospective parent verification with actual child delivery', () => exerciseLegacyRecovery(false));
+test('legacy recovery corrects a paused parent through exact amended writes and a fresh begin', () => exerciseLegacyRecovery(true));
+
+function exerciseLegacyRecovery(correction) {
+  const rPlan = id => taskPlan(id, {file:'src/t01.js'}).replace(/  artifacts:\n    - path:[\s\S]*?  key_links:/, '  artifacts: []\n  key_links:');
+  const {dir} = planned('legacy-recovery', {T01:rPlan('T01'), T02:rPlan('T02')});
+  const old = genuineDecompositionPause(dir, 'T01', 'legacy-original-fixture');
+  const mutation = pv.beginOwnerPlanMutation(dir, {operation:'decompose', milestone:M, slice:S, parentTaskId:'T01', changedTaskIds:['T01.1','T01.2'], ownerBinding:{owner:dir}});
+  writeTask(dir,'T01',fs.readFileSync(taskFile(dir,'T01'),'utf8').replace(/^---\n/,'---\nstatus: DECOMPOSED\n'));
+  writeTask(dir,'T01.1',rPlan('T01.1')); writeTask(dir,'T01.2',rPlan('T01.2'));
+  writeSlice(dir, '# S01\n\n## Tasks\n\n- ['+(correction ? 'x' : ' ')+'] **T01** DECOMPOSED\n- [ ] T01.1: first\n- [ ] T01.2: second\n- [x] **T02**: independent fixture\n');
+  pv.finishOwnerPlanMutation(dir,mutation.mutation_ref);
+  // Synthetic legacy fixture only: emulate an old admitted split that had no parent
+  // attempt. Product recovery never removes or rewrites any historical bytes.
+  for(const row of [old.begin,old.pause]) {
+    fs.unlinkSync(controller.transactionFile(dir,row.idempotency_key));
+    const result=controller.resultFile(dir,row.idempotency_key);if(fs.existsSync(result))fs.unlinkSync(result);
+  }
+  const boundary=controller.boundaryFile(dir,'execute-task/T01');if(fs.existsSync(boundary))fs.unlinkSync(boundary);
+  const kept=controller.readEvents(controller.eventsFile(dir,M)).filter(row=>![old.begin.idempotency_key,old.pause.idempotency_key].includes(row.idempotency_key));
+  fs.writeFileSync(controller.eventsFile(dir,M),kept.map(row=>JSON.stringify(row)).join('\n')+'\n');
+  const git=args=>{const r=spawnSync('git',args,{cwd:dir,encoding:'utf8',windowsHide:true});assert.strictEqual(r.status,0,r.stderr);};
+  fs.writeFileSync(path.join(dir,'.gitignore'),'.gsd/\n');fs.mkdirSync(path.join(dir,'src'));fs.writeFileSync(path.join(dir,'src/t01.js'),'module.exports=0;\n');
+  git(['init','-q']);git(['add','.gitignore','src']);git(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false','commit','-qm','fixture']);
+  const workflow=require('./forge-long-workflow-adapter'), verify=require('./forge-verify'), delivery=require('./forge-delivery'), rootApi=require('./forge-code-roots');
+  const input={cwd:dir,milestone:M,owner_token:'legacy-current-owner',workflow_id:'legacy-current-loop',max_steps:10};
+  const invoke=(command,snapshot,extra={})=>workflow.invoke(HOST,'auto',command,{...input,...extra},snapshot,{prefsReader}).result;
+  const publish=(id,value)=>{
+    fs.writeFileSync(path.join(dir,'src/t01.js'),'module.exports='+value+';\n');
+    const plan=fs.readFileSync(taskFile(dir,id),'utf8'),base='.gsd/milestones/'+M+'/slices/'+S+'/tasks/'+id+'/'+id;
+    const contract=rootApi.singleContract(dir,dir),unit={type:'task',id,milestone:M,slice:S};
+    const gate=verify.runRootVerification(contract,{unit,planFingerprint:sha(plan),preferenceCommands:['node -e "require(\'assert/strict\').equal(require(\'./src/t01.js\'),'+value+')"']});
+    assert(gate.passed,JSON.stringify(gate));const source=base+'-VERIFY-ENVELOPE.json';fs.writeFileSync(path.join(dir,source),JSON.stringify(gate.roots[0]));
+    const proof={schema_version:2,execution_contract:contract,unit,plan:base+'-PLAN.md',plan_fingerprint:sha(plan),bindings:[{criterion:{kind:'truth',index:0},aspect:'default',coverage:'behavioral',source:{kind:'verification',path:source,check_index:0}}]};
+    fs.writeFileSync(path.join(dir,base+'-DELIVERY-INPUT.json'),JSON.stringify(proof));
+    const projected=delivery.buildDelivery(proof,{ownerRoot:dir,codeDir:dir});assert(projected.criteria.every(row=>row.status==='verificado'),JSON.stringify(projected));
+    fs.writeFileSync(path.join(dir,base+'-DELIVERY.json'),JSON.stringify(projected));
+  };
+  const finish=(dispatch,id,value)=>{
+    publish(id,value);
+    const result=invoke('complete',dispatch.snapshot,{result:{status:'done'}});assert.strictEqual(result.outcome,'completed',JSON.stringify(result));
+    writeSlice(dir,fs.readFileSync(sliceFile(dir),'utf8').replace('- [ ] '+id+':','- [x] '+id+':'));
+    return result;
+  };
+  const request={mutation_ref:mutation.mutation_ref,owner_token:input.owner_token,host_runtime:HOST,authorization_reference:'fixture:explicit-legacy-maintenance'};
+  let authorized=true,settled=true,rootMissing=false,pending=false;
+  const adapter=controller.createLegacyDecompositionRecovery({attestAuthorization:context=>({authorized,reference:context.authorization_reference}),
+    inspectRecovery:context=>({stopped:settled,reconciled:settled,pending_questions:pending?[{id:'unanswered'}]:[],roots:rootMissing?[]:context.roots})});
+  assert.throws(()=>controller.createLegacyDecompositionRecovery({}),e=>e.code==='attempt-inspector-required');
+  assert.throws(()=>adapter.admit(dir,request,{prefsReader}),e=>e.code==='decomposition-verification-required','checkboxes and plans never replace child deliveries');
+  const first=invoke('next',null);assert.strictEqual(first.unit.key,'execute-task/T01.1');
+  const firstDone=finish(first,'T01.1',1),second=invoke('next',firstDone.snapshot);assert.strictEqual(second.unit.key,'execute-task/T01.2');
+  const secondDone=finish(second,'T01.2',2);
+  publish('T01',2); // A valid parent delivery captured BEFORE the new verification begin is insufficient.
+  assert.strictEqual(controller.select(dir,{milestone:M},{prefsReader}).reason,'decomposition-verification-required');
+  const before=tree(path.join(dir,'.gsd','forge','transactions')),events=fs.readFileSync(controller.eventsFile(dir,M));
+  authorized=false;assert.throws(()=>adapter.admit(dir,request,{prefsReader}),e=>e.code==='maintenance-authorization-required');authorized=true;
+  settled=false;assert.throws(()=>adapter.admit(dir,request,{prefsReader}),e=>e.code==='roots-unreconciled');settled=true;
+  rootMissing=true;assert.throws(()=>adapter.admit(dir,request,{prefsReader}),e=>e.code==='roots-unreconciled');rootMissing=false;
+  pending=true;assert.throws(()=>adapter.admit(dir,request,{prefsReader}),e=>e.code==='roots-unreconciled');pending=false;
+  const legacyRecords = path.join(dir, '.gsd', 'forge', 'legacy-decomposition-recoveries');
+  const beforePublish = point => point === 'after-write-before-rename';
+  assert.throws(() => adapter.admit(dir, request, { prefsReader, failpoint: beforePublish }), e => e.code === 'CONTROLLER_FAILPOINT');
+  assert.deepStrictEqual(fs.readdirSync(legacyRecords), [], 'an interrupted write leaves the canonical record available for retry');
+  const record=adapter.admit(dir,request,{prefsReader});assert.strictEqual(record.kind,'legacy-decomposition-recovery');
+  assert.throws(() => controller.begin(dir, {milestone:M, unit:'execute-task/T01', slice:S, host_runtime:HOST,
+    owner_token:input.owner_token, idempotency_key:'unbound-legacy-parent', state_patch:{active_slice:S}}, {prefsReader}),
+  error => error.code === 'decomposition-verification-required');
+  assert.deepStrictEqual(tree(path.join(dir,'.gsd','forge','transactions')),before);assert(fs.readFileSync(controller.eventsFile(dir,M)).equals(events));
+  assert.deepStrictEqual(adapter.admit(dir,request,{prefsReader}),record,'replay creates no historical event');
+  assert.throws(()=>adapter.admit(dir,{...request,owner_token:'foreign'},{prefsReader}),e=>e.code==='unit-identity-mismatch');
+  const selected=controller.select(dir,{milestone:M},{prefsReader});assert.strictEqual(selected.unit.key,'execute-task/T01');assert.strictEqual(selected.decomposition_verification.kind,'legacy-recovery');
+  fs.writeFileSync(path.join(dir,'src/t01.js'),'module.exports=99;\n');
+  assert.throws(()=>controller.select(dir,{milestone:M},{prefsReader}),e=>e.code==='record-conflict','current child implementation cannot be replaced during recovery');
+  fs.writeFileSync(path.join(dir,'src/t01.js'),'module.exports=2;\n');
+  const childFile=path.join(dir,'.gsd/milestones',M,'slices',S,'tasks/T01.2/T01.2-DELIVERY.json'),saved=fs.readFileSync(childFile);
+  fs.writeFileSync(childFile,JSON.stringify({}));assert.strictEqual(controller.select(dir,{milestone:M},{prefsReader}).reason,'decomposition-verification-required');fs.writeFileSync(childFile,saved);
+  const parent=invoke('next',secondDone.snapshot);assert.strictEqual(parent.unit.key,'execute-task/T01');
+  const actualBegin=controller.lookupRecord(dir,'transaction',parent.controller_result.details.transaction.idempotency_key);
+  assert.throws(() => controller.complete(dir, {milestone:M, unit:'execute-task/T01', host_runtime:'codex',
+    owner_token:input.owner_token, generation:actualBegin.lease_generation, result:{status:'succeeded'}}, {prefsReader}),
+  error => error.code === 'unit-identity-mismatch');
+  assert.throws(()=>controller.complete(dir,{milestone:M,unit:'execute-task/T01',host_runtime:HOST,owner_token:input.owner_token,
+    generation:actualBegin.lease_generation,result:{status:'succeeded'}},{prefsReader}),e=>e.code==='execution-delivery-required','direct controller cannot accept the old parent delivery');
+  const premature=invoke('complete',parent.snapshot,{result:{status:'done'}});assert.notStrictEqual(premature.outcome,'completed','a recovery admission does not prove the parent contract');
+  if (correction) {
+    const paused = invoke('pause', parent.snapshot);
+    assert.strictEqual(paused.snapshot.lifecycle, 'paused');
+    const pauseKey = paused.boundary.idempotency_key;
+    const boundary = controller.boundaryFile(dir, 'execute-task/T01');
+    const withheld = boundary + '.withheld';
+    const admittedMutation = pv.readDecompositionAdmission(dir, mutation.mutation_ref);
+    assert.strictEqual(controller.hasPausedLegacyParent(dir, admittedMutation), true);
+    fs.renameSync(boundary, withheld);
+    try { assert.strictEqual(controller.hasPausedLegacyParent(dir, admittedMutation), false); }
+    finally { fs.renameSync(withheld, boundary); }
+    const historical = tree(path.join(dir, '.gsd', 'forge', 'transactions'));
+    const originalPlan = fs.readFileSync(taskFile(dir, 'T01'), 'utf8');
+    const amendment = pv.beginOwnerPlanMutation(dir, {operation:'amend-writes', milestone:M, slice:S,
+      changedTaskIds:['T01'], ownerBinding:{owner:dir}});
+    writeTask(dir, 'T01', originalPlan.replace('writes:\n  - "src/t01.js"\n', 'writes:\n  - "src/t01.js"\n  - "src/extra.js"\n'));
+    pv.finishOwnerPlanMutation(dir, amendment.mutation_ref);
+    assert.throws(()=>controller.select(dir,{milestone:M},{prefsReader}),e=>e.code==='plan-mutation-parent-altered');
+    const other = path.join(dir, 'src', 'extra.js');
+    fs.writeFileSync(other, 'before\n');
+    const changes = [
+      {root_id:'primary',path:'src/extra.js',before_sha256:sha('before\n'),after_sha256:sha('after\n')},
+      {root_id:'primary',path:'src/t01.js',before_sha256:sha('module.exports=2;\n'),after_sha256:sha('module.exports=3;\n')},
+    ];
+    const correctionInput = {...request, pause_key:pauseKey, original_plan:originalPlan, changes,
+      authorization_reference:'fixture:explicit-legacy-correction'};
+    assert.throws(()=>adapter.correct(dir,{...correctionInput,pause_key:'foreign'},{prefsReader}),e=>e.code==='unit-identity-mismatch');
+    assert.throws(()=>adapter.correct(dir,{...correctionInput,authorization_reference:request.authorization_reference},{prefsReader}),
+      e=>e.code==='maintenance-authorization-required');
+    assert.throws(()=>adapter.correct(dir,{...correctionInput,changes:[{...changes[0],before_sha256:'0'.repeat(64)}]},{prefsReader}),
+      e=>e.code==='attempt-evidence-changed');
+    const beforeCorrection = fs.readdirSync(legacyRecords);
+    assert.throws(() => adapter.correct(dir, correctionInput, { prefsReader, failpoint: beforePublish }), e => e.code === 'CONTROLLER_FAILPOINT');
+    assert.deepStrictEqual(fs.readdirSync(legacyRecords), beforeCorrection, 'a failed staging write neither replaces the original nor consumes the correction');
+    const revised = adapter.correct(dir,correctionInput,{prefsReader});
+    assert.strictEqual(revised.original_sha256,record.record_sha256);
+    assert.deepStrictEqual(tree(path.join(dir,'.gsd','forge','transactions')),historical);
+    const recoveries = path.join(dir, '.gsd', 'forge', 'legacy-decomposition-recoveries');
+    const originalRecord = fs.readdirSync(recoveries).find(name => name.endsWith('.json') && !name.endsWith('.correction.json'));
+    const originalPath = path.join(recoveries, originalRecord);
+    const withheldPath = originalPath + '.withheld';
+    fs.renameSync(originalPath, withheldPath);
+    try {
+      assert.throws(() => controller.select(dir, {milestone:M}, {prefsReader}),
+        error => error.code === 'plan-mutation-parent-altered');
+    } finally {
+      fs.renameSync(withheldPath, originalPath);
+    }
+    assert.throws(()=>controller.begin(dir,{milestone:M,unit:'execute-task/T01',slice:S,host_runtime:HOST,
+      owner_token:input.owner_token,idempotency_key:'unbound-corrected-parent',state_patch:{active_slice:S}},{prefsReader}),
+      e=>e.code==='decomposition-verification-required');
+    const resumed = invoke('resume', paused.snapshot, {resume_intent:'execute'});
+    const next = resumed.action === 'dispatch' ? resumed : invoke('next',resumed.snapshot);
+    assert.strictEqual(next.unit.key,'execute-task/T01');
+    assert(next.controller_result?.details?.transaction,JSON.stringify({resumed:resumed.reason_code,next:next.reason_code,action:next.action,
+      outcome:next.outcome,lifecycle:next.snapshot.lifecycle}));
+    const fresh = controller.lookupRecord(dir,'transaction',next.controller_result.details.transaction.idempotency_key);
+    assert.notStrictEqual(fresh.idempotency_key,actualBegin.idempotency_key);
+    assert.strictEqual(fresh.decomposition_verification.recovery_sha256,revised.record_sha256);
+    assert.throws(()=>controller.complete(dir,{milestone:M,unit:'execute-task/T01',host_runtime:HOST,owner_token:input.owner_token,
+      generation:fresh.lease_generation,result:{status:'succeeded'}},{prefsReader}),e=>e.code==='record-conflict','before bytes must refuse completion');
+    fs.writeFileSync(other, 'after\n');
+    assert.throws(()=>controller.complete(dir,{milestone:M,unit:'execute-task/T01',host_runtime:HOST,owner_token:input.owner_token,
+      generation:fresh.lease_generation,result:{status:'succeeded'}},{prefsReader}),e=>e.code==='record-conflict','mixed source bytes must refuse completion');
+    finish(next,'T01',3);
+  } else {
+    finish(parent,'T01',2);
+  }
+  assert.notStrictEqual(controller.select(dir,{milestone:M},{prefsReader}).reason,'decomposition-verification-required');
+  fs.writeFileSync(path.join(dir,'src/t01.js'),'module.exports=99;\n');
+  assert.notStrictEqual(controller.select(dir,{milestone:M},{prefsReader}).reason,'decomposition-verification-required','a later successor code change does not revoke genuine historical parent completion');
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 try { fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* best-effort cleanup of synthetic fixtures */ }
 if (failed) process.exitCode = 1;

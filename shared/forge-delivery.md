@@ -544,6 +544,13 @@ com `node <projeto>/node_modules/cross-env/src/bin/cross-env.js`, variáveis
 é reconhecida. O caminho em `stdout_line` continua relativo ao projeto Vitest.
 `test_path` deve incluir o prefixo do projeto, relativo à raiz física selada.
 
+Em SVN, a captura inclui `svn_source_bindings` para fontes concretas declaradas
+que estão versionadas e limpas. Os hashes são medidos antes e depois dos
+comandos, sob a mesma revisão e o mesmo conjunto de arquivos modificados.
+Isso permite verificar dependências de `key_links` sem alterá-las no working
+copy. O fingerprint da entrega vincula esses hashes às observações canônicas.
+Uma captura anterior sem esse vínculo requer verificação nova.
+
 ```js
 const advisory = require(FORGE_SCRIPTS_DIR + '/forge-native-artifact-advisory.js');
 const evidence = { request: retainedNativeRequest, returnedReceiptFile, captureFile,

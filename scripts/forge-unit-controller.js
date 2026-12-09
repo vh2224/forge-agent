@@ -408,7 +408,7 @@ function readStartedSidecarStagingFile(file, content) {
   }
   return read.stat;
 }
-function writeAtomic(file, value, raw, options) {
+function writeAtomic(file, value, raw, options, requireNew = false) {
   const staging = options?.[STARTED_SIDECAR_STAGING];
   if (!staging) fs.mkdirSync(path.dirname(file), { recursive: true });
   const stored = { ...value, ...(options?.legacyRecordChecksum ? { storage_legacy_checksum: options.legacyRecordChecksum } : {}) };
@@ -418,13 +418,16 @@ function writeAtomic(file, value, raw, options) {
   let created = false, published = false; let failure;
   try {
     fail(options, 'before-write');
-    const descriptor = fs.openSync(temporary, 'wx'); created = true;
+    const descriptor = fs.openSync(temporary, 'wx', requireNew ? 0o600 : 0o666); created = true;
     try {
       fs.writeFileSync(descriptor, content, 'utf8');
-      if (staging) fs.fsyncSync(descriptor);
+      if (staging || requireNew) fs.fsyncSync(descriptor);
     } finally { fs.closeSync(descriptor); }
     fail(options, 'after-write-before-rename');
     prepared?.assertReady(content);
+    if (requireNew && fs.lstatSync(file, { throwIfNoEntry: false })) {
+      throw new ControllerError('record-conflict', 'legacy recovery record already exists');
+    }
     fs.renameSync(prepared?.source || temporary, prepared?.destination || file); created = false; published = true;
     fail(options, 'after-rename');
   } catch (error) { failure = error; throw error; }
@@ -631,7 +634,7 @@ function selectNextUnit(input) {
     if (tasks.ready.length) {
       const task = tasks.ready[0], verification = task.decomposition_verification;
       return selected('execute-task', task.id, milestone, current, slice.id, verification
-        ? { decomposition_verification: verification, key_suffix: 'decompose-verify-' + verification.admission_sha256 } : undefined);
+        ? { decomposition_verification: verification, key_suffix: 'decompose-verify-' + (verification.correction_sha256 ?? verification.admission_sha256) } : undefined);
     }
     if (tasks.status === 'dag' && tasks.pending.length) return { ...timeBlock('time-task-dependency-pending'), slice: slice.id, task_dag: tasks.dag };
     if (!slice.summary_exists) return selected('complete-slice', slice.id, milestone, current, slice.id);
@@ -695,8 +698,12 @@ function discoverInventory(cwd, milestone, current, options) {
       research_exists: fs.existsSync(research),
       summary_exists: fs.existsSync(summary),
       tasks: fs.existsSync(plan) ? (() => {
-        const decompositions = require('./forge-plan-validation').admittedDecompositions(cwd, { milestone, slice: entry.id });
-        const records = decompositions.length ? discoverRecords(cwd, 'transaction') : [];
+        let records;
+        const decompositions = require('./forge-plan-validation').admittedDecompositions(cwd, { milestone, slice: entry.id }, {
+          legacyCorrectionPlanMatches: (mutation, planSha) => legacyCorrectionPlanMatches(
+            cwd, mutation, planSha, records ??= discoverRecords(cwd, 'transaction')),
+        });
+        if (decompositions.length) records ??= discoverRecords(cwd, 'transaction');
         const states = new Map(decompositions.map(mutation => [mutation.parent_task_id, decompositionProgress(cwd, mutation, records)]));
         const parents = new Set(states.keys());
         return forgeStatus.parsePlanTasks(fs.readFileSync(plan, 'utf8')).map(task => {
@@ -2021,10 +2028,23 @@ function beginInside(cwd, request, options, extra = {}) {
   const availabilitySlice = unit.type === 'execute-task' ? (effectiveSlice === '—' ? null : effectiveSlice) : input.slice;
   assertUnitAvailable(cwd, input.milestone, unit, availabilitySlice, options);
   let serialResumed = null, decomposed = null, parentVerification = null;
-  if (existing?.decomposition_verification && input.decomposition_verification_from === undefined) throw new ControllerError('record-conflict', 'parent verification binding cannot be stripped');
-  if (input.decomposition_verification_from !== undefined) {
+  const resumeVerification = serialBoundary && input.resume_from ? legacyResumeVerification(cwd, input.resume_from, unit) : undefined;
+  const suppliedVerification = input.decomposition_verification_from;
+  if (resumeVerification && suppliedVerification !== undefined
+      && sha(suppliedVerification) !== sha(resumeVerification.original)
+      && sha(suppliedVerification) !== sha(resumeVerification.current)) {
+    throw new ControllerError('record-conflict', 'legacy resume verification differs from the paused recovery');
+  }
+  const requestedVerification = resumeVerification?.current ?? suppliedVerification;
+  if (requestedVerification === undefined && unit.type === 'execute-task' && availabilitySlice
+      && requiresLegacyParentVerification(cwd, input.milestone, availabilitySlice, unit.id)) {
+    throw new ControllerError('decomposition-verification-required', 'legacy parent requires its verification binding');
+  }
+  if (existing?.decomposition_verification && requestedVerification === undefined) throw new ControllerError('record-conflict', 'parent verification binding cannot be stripped');
+  if (requestedVerification !== undefined) {
     if (!serialBoundary) throw new ControllerError('unit-identity-mismatch', 'parent verification uses canonical serial entry');
-    parentVerification = decompositionVerification(cwd, { ...input, slice: availabilitySlice }, unit, ownerToken, hostRuntime);
+    parentVerification = decompositionVerification(cwd, { ...input, slice: availabilitySlice,
+      decomposition_verification_from: requestedVerification }, unit, ownerToken, hostRuntime);
     if (existing && sha(existing.decomposition_verification) !== sha(parentVerification)) throw new ControllerError('record-conflict', 'parent verification changed');
   }
   if (existing?.decomposition_entry && input.decomposition_from === undefined) throw new ControllerError('record-conflict', 'the decompose continuation binding cannot be stripped');
@@ -2192,6 +2212,30 @@ function transitionInside(cwd, request, options, verifiedPartial = false) {
         throw new ControllerError('resumed-publisher-unsettled', 'the registered publisher requires measured reconciliation');
       }
       proveResumedPublication(cwd, resumedBegin);
+    }
+  }
+  // Legacy recovery never accepts a pre-recovery delivery, even through the
+  // public controller API rather than the workflow's current-delivery gate.
+  if (success && unit.type === 'execute-task') {
+    const begin = held.request_id ? lookupRecord(cwd, 'transaction', held.request_id) : null;
+    if (begin?.decomposition_verification?.kind === 'legacy-recovery') {
+      if (begin.phase !== 'committed' || begin.action !== 'begin' || begin.milestone !== input.milestone
+          || begin.unit.key !== unit.key || begin.lease_generation !== generation
+          || begin.owner_digest !== ownerDigest(ownerToken) || begin.host_runtime !== hostRuntime) {
+        throw new ControllerError('unit-identity-mismatch', 'completion differs from the legacy recovery begin');
+      }
+      const mutation = require('./forge-plan-validation').readDecompositionAdmission(cwd, begin.decomposition_verification.mutation_ref);
+      const effective = legacyDecompositionRecord(cwd, mutation, begin.decomposition_verification.children, 'completion');
+      if (effective?.record_sha256 !== begin.decomposition_verification.recovery_sha256) {
+        throw new ControllerError('record-conflict', 'legacy completion belongs to another recovery revision');
+      }
+      const proof = require('./forge-milestone-time-clock').readCurrentTaskDelivery({ cwd, milestone: begin.milestone,
+        slice: begin.after.state.active_slice, task: unit.id, begunAt: begin.created_at, completedAt: nowOf(options) });
+      if (proof.status !== 'proven') throw new ControllerError('execution-delivery-required', 'legacy parent needs a new current delivery bound to its begin');
+      input.result = { ...input.result, output: { ...input.result?.output, owner_delivery_proof: {
+        begin_key: begin.idempotency_key, begin_sha256: sha(begin), proof_kind: proof.proof_kind,
+        current_source_conformity: proof.current_source_conformity, delivery_fingerprint: proof.fingerprint,
+        captures: proof.captures.map(c => ({ reference: c.reference, sha256: c.sha256, captured_at: c.captured_at })) } } };
     }
   }
   // Issue 343 U0d: a new successful plan-slice completion of an enrolled lineage admits the
@@ -3994,28 +4038,371 @@ function pauseDecomposition(cwd, input, options = {}) {
 // The canonical historical completion of every child, then a new REAL parent
 // execution/verification. A checkbox, callback or imported aggregate cannot
 // replace any child delivery, begin, completion, or the new parent's own proof.
-function decompositionProgress(cwd, mutation, records) {
+function decompositionChildren(cwd, mutation, records) {
   const children = [];
   for (const id of mutation.added_task_ids) {
-    if (!scopedCompletion(cwd, mutation.milestone, mutation.slice, id, records)) return { verified: false, verification: null };
+    if (!scopedCompletion(cwd, mutation.milestone, mutation.slice, id, records)) return null;
     const lineage = records.filter(row => row.phase === 'committed' && row.milestone === mutation.milestone
       && row.unit.key === 'execute-task/' + id && row.after.state.active_slice === mutation.slice
       && ['begin', 'complete'].includes(row.action)).map(row => ({ key: row.idempotency_key, checksum: sha(row) })).sort((x,y) => x.key.localeCompare(y.key));
     const delivery = fs.readFileSync(path.join(cwd, '.gsd/milestones', mutation.milestone, 'slices', mutation.slice, 'tasks', id, id + '-DELIVERY.json'));
     children.push({ task_id: id, lineage, delivery_sha256: crypto.createHash('sha256').update(delivery).digest('hex') });
   }
+  return children;
+}
+// A new recovery publication is never an old pause, entry, reservation or completion.
+// Its only effect is admission to a genuine serial parent verification.
+function legacyDecompositionFile(cwd, mutation, create = false, correction = false) {
+  let cursor = fs.realpathSync.native(cwd);
+  for (const part of ['.gsd', 'forge', 'legacy-decomposition-recoveries']) {
+    cursor = path.join(cursor, part);
+    if (!fs.existsSync(cursor)) {
+      if (!create) return null;
+      fs.mkdirSync(cursor);
+    }
+    const stat = fs.lstatSync(cursor);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ControllerError('record-conflict', 'unsafe legacy recovery directory');
+  }
+  const file = path.join(cursor, sha(mutation.mutation_ref) + (correction ? '.correction.json' : '.json'));
+  if (fs.existsSync(file)) {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 1024 * 1024) throw new ControllerError('record-conflict', 'unsafe legacy recovery record');
+  }
+  return file;
+}
+function legacyDecompositionCurrent(cwd, mutation, children, originalPlan) {
+  const rootApi = require('./forge-code-roots');
+  const parent = require('./forge-plan-validation').readOwnerTaskPlan(cwd, {milestone:mutation.milestone,slice:mutation.slice,task:mutation.parent_task_id});
+  if (parent.status !== 'ok') throw new ControllerError('attempt-evidence-missing', 'current parent plan unavailable');
+  const plan = originalPlan ?? parent.content;
+  const fields = require('./forge-must-haves').parseExecutionFields(plan);
+  const contract = fields.roots_schema !== undefined
+    ? rootApi.validateContract({schema_version:2,owner:cwd,primary_root_id:fields.primary_root_id,code_roots:fields.code_roots})
+    : rootApi.singleContract(cwd,cwd);
+  const writes = rootApi.validatePlan(plan,contract).writes.map(entry=>rootApi.resolvePath(contract,entry));
+  const roots = new Set([fs.realpathSync.native(cwd), ...contract.code_roots.map(root=>root.path)]);
+  const pins = writes.map(entry => {
+    if (/[*?]/.test(entry.path)) throw new ControllerError('roots-unreconciled', 'legacy recovery requires exact file writes');
+    let digest = null;
+    if (fs.existsSync(entry.absolute)) {
+      const stat = fs.lstatSync(entry.absolute);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new ControllerError('roots-unreconciled', 'unsafe current parent write');
+      digest = crypto.createHash('sha256').update(fs.readFileSync(entry.absolute)).digest('hex');
+    }
+    return {root_id:entry.root_id,path:entry.path,sha256:digest};
+  });
+  for (const child of children) {
+    const delivery = JSON.parse(fs.readFileSync(path.join(cwd, '.gsd/milestones', mutation.milestone, 'slices', mutation.slice,
+      'tasks', child.task_id, child.task_id + '-DELIVERY.json'), 'utf8'));
+    const childContract = rootApi.validateContract(delivery.execution_contract);
+    if (rootApi.key(childContract.owner) !== rootApi.key(contract.owner)) throw new ControllerError('roots-unreconciled', 'child delivery belongs to another owner');
+    for (const root of childContract.code_roots) roots.add(root.path);
+  }
+  return {parent_contract:contract,pins,roots:[...roots].sort()};
+}
+function legacyDecompositionOriginal(cwd, mutation, children) {
+  const file = legacyDecompositionFile(cwd, mutation);
+  if (!file || !fs.existsSync(file)) return null;
+  const value = JSON.parse(fs.readFileSync(file, 'utf8')), { record_sha256, ...body } = value;
+  if (record_sha256 !== sha(body) || body.schema_version !== 1 || body.kind !== 'legacy-decomposition-recovery'
+      || body.owner !== require('./forge-code-roots').key(fs.realpathSync.native(cwd))
+      || body.mutation_ref !== mutation.mutation_ref || body.admission_sha256 !== mutation.admission_sha256
+      || body.parent_plan_sha256 !== mutation.parent_plan_sha256 || body.children_sha256 !== sha(children)
+      || !['claude', 'codex'].includes(body.host_runtime) || !/^sha256:[a-f0-9]{64}$/.test(body.owner_digest)
+      || typeof body.authorization_reference !== 'string' || !body.authorization_reference.trim()) {
+    throw new ControllerError('record-conflict', 'legacy recovery evidence changed');
+  }
+  return value;
+}
+
+function readLegacyCorrectionRecord(cwd, mutation, original) {
+  const file = legacyDecompositionFile(cwd, mutation, false, true);
+  if (!file || !fs.existsSync(file)) return null;
+  const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const { record_sha256, ...body } = value;
+  const begin = body.begin_key && lookupRecord(cwd, 'transaction', body.begin_key);
+  const pause = body.pause_key && lookupRecord(cwd, 'transaction', body.pause_key);
+  if (record_sha256 !== sha(body) || body.schema_version !== 1 || body.kind !== 'legacy-decomposition-correction'
+      || body.owner !== require('./forge-code-roots').key(fs.realpathSync.native(cwd))
+      || body.mutation_ref !== mutation.mutation_ref || body.admission_sha256 !== mutation.admission_sha256
+      || (original && (body.original_sha256 !== original.record_sha256 || body.children_sha256 !== original.children_sha256
+        || body.owner_digest !== original.owner_digest || body.host_runtime !== original.host_runtime))
+      || ![body.plan_sha256, body.before_evidence_sha256, body.current_evidence_sha256, body.pause_sha256,
+        body.begin_sha256].every(digest => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest))
+      || begin?.action !== 'begin' || begin.phase !== 'committed' || sha(begin) !== body.begin_sha256
+      || begin.decomposition_verification?.kind !== 'legacy-recovery'
+      || begin.decomposition_verification.recovery_sha256 !== body.original_sha256
+      || begin.milestone !== mutation.milestone || begin.unit.key !== 'execute-task/' + mutation.parent_task_id
+      || begin.after.state.active_slice !== mutation.slice || begin.owner_digest !== body.owner_digest
+      || begin.host_runtime !== body.host_runtime
+      || pause?.action !== 'pause' || pause.phase !== 'committed' || pause.boundary?.handoff_ready !== true
+      || sha(pause) !== body.pause_sha256 || pause.lease_generation !== begin.lease_generation
+      || pause.milestone !== begin.milestone || pause.unit.key !== begin.unit.key
+      || pause.owner_digest !== begin.owner_digest || pause.host_runtime !== begin.host_runtime
+      || typeof body.authorization_reference !== 'string' || !body.authorization_reference.trim()) {
+    throw new ControllerError('record-conflict', 'legacy correction record changed');
+  }
+  return value;
+}
+
+function legacyCorrectionPlanMatches(cwd, mutation, planSha, records) {
+  const children = decompositionChildren(cwd, mutation, records);
+  if (!children) return false;
+  const original = legacyDecompositionOriginal(cwd, mutation, children);
+  return original !== null && readLegacyCorrectionRecord(cwd, mutation, original)?.plan_sha256 === planSha;
+}
+
+function requiresLegacyParentVerification(cwd, milestone, slice, task) {
+  if (!fs.existsSync(path.join(cwd, '.gsd', 'forge', 'legacy-decomposition-recoveries'))) return false;
+  const mutations = require('./forge-plan-validation').admittedDecompositions(cwd, { milestone, slice }, {
+    legacyCorrectionPlanMatches: (mutation, planSha) => legacyCorrectionPlanMatches(cwd, mutation, planSha, discoverRecords(cwd, 'transaction')),
+  });
+  return mutations.some(mutation => {
+    if (mutation.parent_task_id !== task) return false;
+    const file = legacyDecompositionFile(cwd, mutation);
+    return file !== null && fs.existsSync(file);
+  });
+}
+
+function legacyDecompositionRecord(cwd, mutation, children, revalidateCurrent = true) {
+  const original = legacyDecompositionOriginal(cwd, mutation, children);
+  if (!original) return null;
+  const correction = readLegacyCorrectionRecord(cwd, mutation, original);
+  const effective = correction ?? original;
+  if (revalidateCurrent) {
+    const current = sha(legacyDecompositionCurrent(cwd, mutation, children));
+    const currentPlan = correction && require('./forge-plan-validation').readOwnerTaskPlan(cwd, {
+      milestone: mutation.milestone, slice: mutation.slice, task: mutation.parent_task_id,
+    });
+    if (current !== effective.current_evidence_sha256
+        && (!correction || revalidateCurrent === 'completion' || current !== correction.before_evidence_sha256)) {
+      throw new ControllerError('record-conflict', 'legacy recovery evidence changed');
+    }
+    if (correction && currentPlan.sha256 !== correction.plan_sha256) {
+      throw new ControllerError('record-conflict', 'legacy correction plan changed');
+    }
+  }
+  return effective;
+}
+
+function pausedLegacyParent(cwd, mutation, records = discoverRecords(cwd, 'transaction')) {
+  const children = decompositionChildren(cwd, mutation, records);
+  if (!children) return null;
+  const recovery = legacyDecompositionOriginal(cwd, mutation, children);
+  if (!recovery) return null;
+  const own = records.filter(row => row.phase === 'committed' && row.milestone === mutation.milestone
+    && row.unit.key === 'execute-task/' + mutation.parent_task_id && row.after.state.active_slice === mutation.slice);
+  if (scopedCompletion(cwd, mutation.milestone, mutation.slice, mutation.parent_task_id, records)) return null;
+  const begins = own.filter(row => row.action === 'begin'
+    && row.decomposition_verification?.recovery_sha256 === recovery.record_sha256
+    && row.owner_digest === recovery.owner_digest && row.host_runtime === recovery.host_runtime);
+  if (begins.length !== 1) return null;
+  const [begin] = begins;
+  const pauses = own.filter(row => row.action === 'pause' && row.boundary?.handoff_ready === true && row.lease_generation === begin.lease_generation
+    && row.owner_digest === begin.owner_digest && row.host_runtime === begin.host_runtime);
+  if (pauses.length !== 1) return null;
+  const [pause] = pauses;
+  const origin = readPauseOrigin(cwd, pause.idempotency_key, begin.idempotency_key);
+  if (!origin || origin.kind === 'question' || sha(lookupRecord(cwd, 'boundary', begin.unit.key)) !== sha(pause.boundary)) return null;
+  return { recovery, begin, pause, children };
+}
+
+function legacyResumeVerification(cwd, pauseKey, unit) {
+  if (unit.type !== 'execute-task') return undefined;
+  const pause = lookupRecord(cwd, 'transaction', pauseKey);
+  if (!pause || pause.action !== 'pause' || pause.unit.key !== unit.key) return undefined;
+  const records = discoverRecords(cwd, 'transaction');
+  const begin = records.find(row => row.action === 'begin' && row.phase === 'committed' && row.unit.key === unit.key
+    && row.milestone === pause.milestone && row.lease_generation === pause.lease_generation
+    && row.owner_digest === pause.owner_digest && row.host_runtime === pause.host_runtime);
+  if (begin?.decomposition_verification?.kind !== 'legacy-recovery') return undefined;
+  const mutation = require('./forge-plan-validation').readDecompositionAdmission(cwd, begin.decomposition_verification.mutation_ref);
+  const progress = decompositionProgress(cwd, mutation, records);
+  if (!progress.verification) throw new ControllerError('decomposition-verification-required', 'legacy paused parent needs current verification evidence');
+  return { original: begin.decomposition_verification, current: progress.verification };
+}
+
+function legacyCorrectionExpected(original, measured, changes) {
+  const key = pin => pin.root_id + '::' + pin.path;
+  const before = new Map(measured.pins.map(pin => [key(pin), pin]));
+  const previous = new Set(original.pins.map(key));
+  if (sha(original.parent_contract) !== sha(measured.parent_contract) || sha(original.roots) !== sha(measured.roots)
+      || sha([...before.keys()].filter(name => previous.has(name))) !== sha([...previous])
+      || !Array.isArray(changes) || !changes.length || changes.length > before.size) {
+    throw new ControllerError('roots-unreconciled', 'legacy correction cannot change roots or remove parent writes');
+  }
+  const observed = new Set();
+  for (const change of changes) {
+    const name = change && key(change), pin = before.get(name);
+    if (!pin || observed.has(name) || !pin.sha256 || pin.sha256 !== change.before_sha256
+        || typeof change.after_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(change.after_sha256)
+        || pin.sha256 === change.after_sha256) {
+      throw new ControllerError('attempt-evidence-changed', 'legacy correction needs distinct reviewed file hashes within the amended plan');
+    }
+    observed.add(name);
+    before.set(name, { ...pin, sha256: change.after_sha256 });
+  }
+  if ([...before.keys()].some(name => !previous.has(name) && !observed.has(name))) {
+    throw new ControllerError('roots-unreconciled', 'additional writes must be part of the reviewed legacy correction');
+  }
+  return { ...measured, pins: [...before.values()] };
+}
+
+function authorizeLegacyCorrection(cwd, input, dependencies, options) {
+  resolvePrefs(cwd, options);
+  return withMutex(cwd, 'unit-controller-transactions', () => {
+    const validation = require('./forge-plan-validation');
+    const mutation = validation.readDecompositionAdmission(cwd, input.mutation_ref);
+    const historical = pausedLegacyParent(cwd, mutation);
+    if (!historical || historical.pause.idempotency_key !== input.pause_key
+        || ownerDigest(input.owner_token) !== historical.recovery.owner_digest
+        || input.host_runtime !== historical.recovery.host_runtime) {
+      throw new ControllerError('unit-identity-mismatch', 'legacy correction requires the exact paused parent and original actor');
+    }
+    if (readLegacyCorrectionRecord(cwd, mutation, historical.recovery)) {
+      throw new ControllerError('record-conflict', 'legacy correction is already authorized');
+    }
+    const plan = validation.legacyCorrectionPlan(cwd, mutation, input.original_plan);
+    const original = legacyDecompositionCurrent(cwd, mutation, historical.children, input.original_plan);
+    const measured = legacyDecompositionCurrent(cwd, mutation, historical.children);
+    if (sha(original) !== historical.recovery.current_evidence_sha256) {
+      throw new ControllerError('attempt-evidence-changed', 'unattributed change to the original legacy recovery');
+    }
+    const expected = legacyCorrectionExpected(original, measured, input.changes);
+    const context = { owner: fs.realpathSync.native(cwd), mutation, original, measured, expected, ...plan,
+      roots: measured.roots, pause: historical.pause, begin: historical.begin, changes: input.changes,
+      authorization_reference: input.authorization_reference };
+    if (!noOwnerLeases(cwd) || incompleteUnits(cwd, mutation.milestone).length) {
+      throw new ControllerError('lease-active', 'legacy correction requires a settled owner boundary');
+    }
+    const authority = dependencies.attestAuthorization(clone(context));
+    if (!input.authorization_reference || input.authorization_reference === historical.recovery.authorization_reference
+        || authority?.authorized !== true || authority.reference !== input.authorization_reference) {
+      throw new ControllerError('maintenance-authorization-required', 'explicit legacy correction authorization required');
+    }
+    const observed = dependencies.inspectRecovery(clone(context));
+    if (observed?.stopped !== true || observed.reconciled !== true || !Array.isArray(observed.pending_questions)
+        || observed.pending_questions.length || !Array.isArray(observed.roots)
+        || sha([...new Set(observed.roots.map(root => fs.realpathSync.native(root)))].sort()) !== sha(measured.roots)) {
+      throw new ControllerError('roots-unreconciled', 'legacy correction needs reconciled roots, writers and pending questions');
+    }
+    if (!noOwnerLeases(cwd) || sha(validation.legacyCorrectionPlan(cwd, mutation, input.original_plan)) !== sha(plan)
+        || sha(legacyDecompositionCurrent(cwd, mutation, historical.children)) !== sha(measured)) {
+      throw new ControllerError('attempt-evidence-changed', 'legacy correction inputs changed during admission');
+    }
+    const body = {
+      schema_version: 1, kind: 'legacy-decomposition-correction', owner: historical.recovery.owner,
+      mutation_ref: mutation.mutation_ref, admission_sha256: mutation.admission_sha256,
+      original_sha256: historical.recovery.record_sha256, children_sha256: historical.recovery.children_sha256,
+      owner_digest: historical.recovery.owner_digest, host_runtime: historical.recovery.host_runtime,
+      begin_key: historical.begin.idempotency_key, begin_sha256: sha(historical.begin),
+      pause_key: historical.pause.idempotency_key, pause_sha256: sha(historical.pause),
+      before_evidence_sha256: sha(measured), current_evidence_sha256: sha(expected), ...plan,
+      authorization_reference: input.authorization_reference, created_at: new Date().toISOString(),
+    };
+    const value = { ...body, record_sha256: sha(body) };
+    writeAtomic(legacyDecompositionFile(cwd, mutation, true, true), JSON.stringify(value) + '\n', true, options, true);
+    return clone(value);
+  });
+}
+
+function createLegacyDecompositionRecovery(dependencies) {
+  if (typeof dependencies?.attestAuthorization !== 'function' || typeof dependencies?.inspectRecovery !== 'function') {
+    throw new ControllerError('attempt-inspector-required', 'live maintenance authority and writer/root reconciliation required');
+  }
+  return Object.freeze({ admit(cwd, input, options = {}) {
+    resolvePrefs(cwd, options);
+    return withMutex(cwd, 'unit-controller-transactions', () => {
+      const mutation = require('./forge-plan-validation').readDecompositionAdmission(cwd, input.mutation_ref);
+      const admitted = require('./forge-plan-validation').admittedDecompositions(cwd, { milestone: mutation.milestone, slice: mutation.slice });
+      if (!admitted.some(item => sha(item) === sha(mutation)) || typeof input.owner_token !== 'string' || !input.owner_token.trim()
+          || !['claude', 'codex'].includes(input.host_runtime) || typeof input.authorization_reference !== 'string' || !input.authorization_reference.trim()) {
+        throw new ControllerError('unit-identity-mismatch', 'exact current admission and explicit actor required');
+      }
+      const records = discoverRecords(cwd, 'transaction'), children = decompositionChildren(cwd, mutation, records);
+      if (!children) throw new ControllerError('decomposition-verification-required', 'every child requires its genuine completion and delivery');
+      const current = legacyDecompositionCurrent(cwd,mutation,children);
+      const context = { owner: fs.realpathSync.native(cwd), mutation: clone(mutation), children: clone(children), ...clone(current),
+        host_runtime: input.host_runtime, owner_digest: ownerDigest(input.owner_token), authorization_reference: input.authorization_reference };
+      const checkLive = () => {
+        if (!noOwnerLeases(cwd) || incompleteUnits(cwd, mutation.milestone).length) throw new ControllerError('lease-active', 'legacy recovery requires a settled owner boundary');
+        const authority = dependencies.attestAuthorization(clone(context));
+        if (authority?.authorized !== true || authority.reference !== input.authorization_reference) throw new ControllerError('maintenance-authorization-required', 'explicit scoped maintenance authority required');
+        const observed = dependencies.inspectRecovery(clone(context));
+        if (observed?.stopped !== true || observed.reconciled !== true || !Array.isArray(observed.pending_questions) || observed.pending_questions.length
+            || !Array.isArray(observed.roots) || sha([...new Set(observed.roots.map(root => fs.realpathSync.native(root)))].sort()) !== sha(context.roots)) {
+          throw new ControllerError('roots-unreconciled', 'every physical root and writer must be reconciled with no pending questions');
+        }
+      };
+      checkLive();
+      const prior = legacyDecompositionRecord(cwd, mutation, children);
+      if (prior) {
+        if (prior.owner_digest !== context.owner_digest || prior.host_runtime !== context.host_runtime
+            || prior.authorization_reference !== context.authorization_reference) throw new ControllerError('unit-identity-mismatch', 'legacy recovery belongs to another actor');
+        return clone(prior);
+      }
+      if (records.some(row => row.milestone === mutation.milestone && row.after?.state?.active_slice === mutation.slice
+          && (row.unit?.key === 'execute-task/' + mutation.parent_task_id
+            || mutation.added_task_ids.includes(row.unit?.id) && row.decomposition_entry))) {
+        throw new ControllerError('unit-identity-mismatch', 'normal or mixed decomposition lineage cannot use legacy recovery');
+      }
+      if (sha(decompositionChildren(cwd, mutation, discoverRecords(cwd, 'transaction'))) !== sha(children)) throw new ControllerError('attempt-evidence-changed', 'child evidence changed');
+      checkLive();
+      if (sha(legacyDecompositionCurrent(cwd,mutation,children)) !== sha(current)) throw new ControllerError('attempt-evidence-changed', 'current parent sources or roots changed');
+      const body = { schema_version: 1, kind: 'legacy-decomposition-recovery', owner: require('./forge-code-roots').key(context.owner),
+        mutation_ref: mutation.mutation_ref, admission_sha256: mutation.admission_sha256, parent_plan_sha256: mutation.parent_plan_sha256,
+        children_sha256: sha(children), current_evidence_sha256:sha(current), owner_digest: context.owner_digest, host_runtime: context.host_runtime,
+        authorization_reference: context.authorization_reference, created_at: new Date().toISOString() };
+      const value = { ...body, record_sha256: sha(body) };
+      const file = legacyDecompositionFile(cwd, mutation, true);
+      writeAtomic(file, JSON.stringify(value) + '\n', true, options, true);
+      return clone(value);
+    });
+  }, correct(cwd, input, options = {}) {
+    return authorizeLegacyCorrection(cwd, input, dependencies, options);
+  } });
+}
+function decompositionProgress(cwd, mutation, records) {
+  const children = decompositionChildren(cwd, mutation, records);
+  if (!children) return { verified: false, verification: null };
   const entries = records.filter(row => row.phase === 'committed' && row.action === 'begin' && row.decomposition_entry?.mutation_ref === mutation.mutation_ref
     && mutation.added_task_ids.includes(row.unit.id) && validDecompositionEntry(cwd, row));
   const pauses = [...new Set(entries.map(row => row.decomposition_entry.pause_key))];
-  if (pauses.length !== 1) return { verified: false, verification: null };
-  const paused = lookupRecord(cwd, 'transaction', pauses[0]);
-  const binding = { mutation_ref: mutation.mutation_ref, admission_sha256: mutation.admission_sha256,
-    pause_key: paused.idempotency_key, pause_checksum: sha(paused), children_sha256: sha(children), children };
+  let binding;
+  if (!entries.length) {
+    const recovery = legacyDecompositionRecord(cwd, mutation, children, false);
+    if (!recovery) return { verified: false, verification: null };
+    binding = { kind: 'legacy-recovery', mutation_ref: mutation.mutation_ref, admission_sha256: mutation.admission_sha256,
+      recovery_sha256: recovery.record_sha256, children_sha256: sha(children), children,
+      ...(recovery.kind === 'legacy-decomposition-correction' ? { correction_sha256: recovery.record_sha256 } : {}) };
+  } else {
+    if (pauses.length !== 1) return { verified: false, verification: null };
+    const paused = lookupRecord(cwd, 'transaction', pauses[0]);
+    binding = { mutation_ref: mutation.mutation_ref, admission_sha256: mutation.admission_sha256,
+      pause_key: paused.idempotency_key, pause_checksum: sha(paused), children_sha256: sha(children), children };
+  }
   const own = records.filter(row => row.unit.key === 'execute-task/' + mutation.parent_task_id
     && row.milestone === mutation.milestone && row.after.state.active_slice === mutation.slice);
   const begins = own.filter(row => row.action === 'begin' && row.phase === 'committed' && sha(row.decomposition_verification || null) === sha(binding));
-  const verified = begins.some(begin => scopedCompletion(cwd, mutation.milestone, mutation.slice, mutation.parent_task_id,
-    own.filter(row => row.owner_digest === begin.owner_digest && row.lease_generation === begin.lease_generation)));
+  const verified = begins.some(begin => {
+    const lineage = own.filter(row => row.owner_digest === begin.owner_digest && row.lease_generation === begin.lease_generation);
+    if (!scopedCompletion(cwd, mutation.milestone, mutation.slice, mutation.parent_task_id,lineage)) return false;
+    if (binding.kind !== 'legacy-recovery') return true;
+    return lineage.some(row => {
+      if(row.action !== 'complete' || row.phase !== 'committed')return false;
+      const proof=require('./forge-milestone-time-clock').readHistoricalTaskDelivery({cwd,milestone:mutation.milestone,
+        slice:mutation.slice,task:mutation.parent_task_id,completedAt:row.event.ts});
+      const saved=row.result?.output?.owner_delivery_proof;
+      return proof.status==='proven' && saved?.begin_key===begin.idempotency_key && saved.begin_sha256===sha(begin)
+        && saved.current_source_conformity==='matched' && saved.delivery_fingerprint===proof.fingerprint
+        && sha(saved.captures)===sha(proof.captures.map(c=>({reference:c.reference,sha256:c.sha256,captured_at:c.captured_at})))
+        && saved.captures.length>0 && saved.captures.every(c=>Date.parse(c.captured_at)>=Date.parse(begin.created_at));
+    });
+  });
+  // After a genuinely verified parent, successor tasks may change its code.
+  // Preserve historical completion; enforce immutable recovery pins only until
+  // that fresh completion (including at the public controller commit above).
+  if(binding.kind==='legacy-recovery'&&!verified)legacyDecompositionRecord(cwd,mutation,children);
   return { verified, verification: verified ? null : binding };
 }
 function decompositionVerification(cwd, input, unit, ownerToken, hostRuntime) {
@@ -4024,6 +4411,11 @@ function decompositionVerification(cwd, input, unit, ownerToken, hostRuntime) {
   if (unit.type !== 'execute-task' || unit.id !== mutation.parent_task_id || input.milestone !== mutation.milestone || input.slice !== mutation.slice) throw new ControllerError('unit-identity-mismatch', 'verification is of the exact original parent');
   const progress = decompositionProgress(cwd, mutation, discoverRecords(cwd, 'transaction'));
   if (!progress.verification || sha(progress.verification) !== sha(provided)) throw new ControllerError('decomposition-verification-required', 'actual child completion and delivery proofs required');
+  if (progress.verification.kind === 'legacy-recovery') {
+    const recovery = legacyDecompositionRecord(cwd, mutation, progress.verification.children);
+    if (recovery.owner_digest !== ownerDigest(ownerToken) || recovery.host_runtime !== hostRuntime) throw new ControllerError('unit-identity-mismatch', 'legacy verification belongs to another owner/host');
+    return progress.verification;
+  }
   const paused = lookupRecord(cwd, 'transaction', progress.verification.pause_key);
   if (paused.owner_digest !== ownerDigest(ownerToken) || paused.host_runtime !== hostRuntime) throw new ControllerError('unit-identity-mismatch', 'verification belongs to another owner/host');
   return progress.verification;
@@ -4449,6 +4841,8 @@ Object.defineProperties(module.exports, {
   revalidateStartedSidecarInterruption: { value: (cwd, handle, basis, options) => inspectInterruptionTargets(cwd, handle, basis, options), enumerable: false },
   verifyInterruptedClaimBoundary: { value: verifyInterruptedClaimBoundary, enumerable: false },
   hasPendingInvokedReentry: { value: (cwd, milestone) => pendingInvokedReentry(cwd, milestone) !== null, enumerable: false },
+  createLegacyDecompositionRecovery: { value: createLegacyDecompositionRecovery, enumerable: false },
+  hasPausedLegacyParent: { value: (cwd, mutation) => pausedLegacyParent(cwd, mutation) !== null, enumerable: false },
   ATTEMPT_SUCCESSOR_CODES: { value: ATTEMPT_SUCCESSOR_CODES, enumerable: false },
   admitAttemptSuccessor: { value: admitAttemptSuccessor, enumerable: false },
   dispatchPauseKey: { value: dispatchPauseKey, enumerable: false },

@@ -750,6 +750,14 @@ function runVerificationCommands(options) {
   };
 }
 
+function decodeVerifyScalar(raw, matchingDelimiters = false) {
+  // Decode complete YAML quoted scalars while keeping literal shell control
+  // escapes on their existing path.
+  if (/^"(?:[^"\\\x00-\x1f]|\\["\\])*"$/.test(raw)) return JSON.parse(raw);
+  if (/^'(?:[^'\x00-\x1f]|'')*'$/.test(raw)) return raw.slice(1, -1).replaceAll("''", "'");
+  return matchingDelimiters ? raw.replace(/^(["'])(.*)\1$/, "$2") : raw.replace(/^["']|["']$/g, "");
+}
+
 /**
  * Extract the `verify:` field from a plan's YAML frontmatter.
  *
@@ -789,13 +797,13 @@ function parsePlanVerify(planContent) {
     if (raw.startsWith("[")) {
       // Simple bracket array parse — strip brackets, split on comma
       const inner = raw.slice(1, raw.endsWith("]") ? raw.length - 1 : raw.length);
-      const items = inner.split(",").map(s => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+      const items = inner.split(",").map(item => decodeVerifyScalar(item.trim())).filter(Boolean);
       taskPlanVerify = items.join(" && ");
     } else if (raw === "|" || raw === ">") {
       // Block scalar — not supported; skip
     } else {
       // Plain string value
-      taskPlanVerify = raw.replace(/^["']|["']$/g, "");
+      taskPlanVerify = decodeVerifyScalar(raw);
     }
   } else {
     // Multi-line YAML array: verify:\n  - cmd1\n  - cmd2
@@ -804,7 +812,7 @@ function parsePlanVerify(planContent) {
       const items = verifyBlockMatch[1]
         .split("\n")
         .map(l => l.replace(/^\s+-\s+/, "").trim())
-        .map(command => command.replace(/^(["'])(.*)\1$/, "$2"))
+        .map(command => decodeVerifyScalar(command, true))
         .filter(Boolean);
       taskPlanVerify = items.join(" && ");
     }
@@ -1091,7 +1099,9 @@ function runRootVerification(contract, options = {}) {
   const results = measured.code_roots.map(root => {
     const sealed = options.verificationSeal?.roots.find(row => row.root_id === root.id);
     const snapshot = require('./forge-surgical-reset').captureAttemptSnapshot(root.path);
-    const sourceInventory = require('./forge-delivery-source-policy').capture(root.path, snapshot);
+    const sourcePolicy = require('./forge-delivery-source-policy');
+    const sourceInventory = sourcePolicy.capture(root.path, snapshot);
+    const svnSources = sourcePolicy.captureSvnSources(root.path, snapshot, options.svnSourcePaths?.[root.id]);
     const result = runVerificationGate({ ...options, cwd: root.path, gsdDir: require('path').join(measured.owner, '.gsd'), checkRootId: root.id,
       preferenceCommands: sealed?.commands || options.commandsByRoot?.[root.id] || options.preferenceCommands,
       ...(sealed ? { taskPlanVerify: null, commandTimeoutMs: options.verificationSeal.command_timeout_ms } : {}) });
@@ -1100,6 +1110,7 @@ function runRootVerification(contract, options = {}) {
       root_id: root.id, root_identity_sha256: root.identity_sha256, execution_contract_sha256: roots.digest(measured),
       code_dir: root.path, revision: snapshot.start_sha, workspace: snapshot.pre_dirty,
       ...(sourceInventory ? { source_inventory: sourceInventory } : {}),
+      ...(svnSources ? { svn_source_bindings: svnSources } : {}),
       environment: options.environment || `${process.platform}/${process.version}`, captured_at: new Date().toISOString(), result };
   });
   roots.validateContract(measured, { revalidate: true });
@@ -1118,7 +1129,13 @@ function captureRootDelivery(contract, planText, options = {}) {
     captureOptions.verificationIdentity, view ? { memberView: view } : undefined);
   const checked = roots.validatePlan(view ? view.runtime_plan_text : planText, contract);
   const parsed = require('./forge-must-haves').parseMustHaves(planText);
-  const gate = runRootVerification(contract, { ...captureOptions, taskPlanVerify: parsePlanVerify(planText), planFingerprint: roots.digest(planText) });
+  const sourcePaths = [...checked.writes, ...checked.outputs, ...checked.artifacts,
+    ...checked.must_haves.key_links.flatMap(link => [link.from, link.to]).map(value =>
+      roots.resolvePath(contract, value, { legacy: checked.schema_version === 1 }))];
+  const svnSourcePaths = Object.fromEntries(checked.contract.code_roots.filter(root => root.vcs === 'svn').map(root =>
+    [root.id, sourcePaths.filter(row => row.root_id === root.id).map(row => row.path)]));
+  const gate = runRootVerification(contract, { ...captureOptions, svnSourcePaths,
+    taskPlanVerify: parsePlanVerify(planText), planFingerprint: roots.digest(planText) });
   const artifacts = gate.roots.map(envelope => {
     const entries = checked.artifacts.filter(row => row.root_id === envelope.root_id);
     const result = require('./forge-verifier').verifyArtifact({ ...parsed, artifacts: entries, key_links: [] }, [], { cwd: envelope.code_dir });
@@ -1129,9 +1146,18 @@ function captureRootDelivery(contract, planText, options = {}) {
     }).map(row => ({ path: roots.qualified(row), reason: 'expected_output_missing' }));
     result.passed = result.missing.length === 0 && result.rows.every(row => row.exists === true);
     const observed = require('./forge-surgical-reset').captureAttemptSnapshot(envelope.code_dir);
-    const sourceInventory = require('./forge-delivery-source-policy').capture(envelope.code_dir, observed);
-    return { ...envelope, kind: 'artifact', revision: observed.start_sha, workspace: observed.pre_dirty,
+    const sourcePolicy = require('./forge-delivery-source-policy');
+    const sourceInventory = sourcePolicy.capture(envelope.code_dir, observed);
+    const svnSources = sourcePolicy.captureSvnSources(envelope.code_dir, observed, svnSourcePaths[envelope.root_id]);
+    if (Object.hasOwn(svnSourcePaths, envelope.root_id) && (observed.vcs !== 'svn'
+      || observed.start_sha !== envelope.revision || svnSources?.sha256 !== envelope.svn_source_bindings?.sha256)) {
+      result.passed = false;
+      result.svn_source_bindings_consistent = false;
+    }
+    const { svn_source_bindings: originalSvnSources, ...baseEnvelope } = envelope;
+    return { ...baseEnvelope, kind: 'artifact', revision: observed.start_sha, workspace: observed.pre_dirty,
       ...(sourceInventory ? { source_inventory: sourceInventory } : {}),
+      ...(svnSources ? { svn_source_bindings: svnSources } : {}),
       captured_at: new Date().toISOString(), result };
   });
   return { ...(options.verificationSeal ? { verification_policy_sha256: options.verificationSeal.sha256 } : {}), gate, artifacts, passed: gate.passed && artifacts.every(row => row.result.passed) };
