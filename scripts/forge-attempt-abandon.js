@@ -491,7 +491,8 @@ async function authorizeClosure(ctx) {
     nonce: crypto.randomUUID(), unit: ctx.unit, milestone: ctx.binding.milestone, dispatch_id: ctx.binding.dispatch_id,
     binding_sha256: ctx.bindingSha, receipt_sha256: ctx.binding.receipt_sha256, descendants: 'unproved',
     proof_reason: ctx.closure.proof_reason, observation_sha256: closureObservation(ctx),
-    owner_delta: ctx.ownerDelta, authority_reference_sha256: sha(ctx.authorityReference) });
+    owner_delta: ctx.ownerDelta, authority_reference_sha256: sha(ctx.authorityReference),
+    ...(ctx.closure.host_delta ? { host_delta: ctx.closure.host_delta } : {}) });
   let answer = null;
   try { answer = await live.authorizeClosure(clone(challenge)); } catch { answer = null; }
   const text = value => typeof value === 'string' && value.trim() && value.length <= 512 && !/[\r\n]/.test(value);
@@ -500,12 +501,18 @@ async function authorizeClosure(ctx) {
       || !text(answer.question_id) || !text(answer.reference) || answer.descendants_stopped !== undefined) {
     refuse('abandon-closure-unauthorized');
   }
+  // The host delta needs its own explicit decision covering exactly the listed paths.
+  const delta = ctx.closure.host_delta;
+  if (delta ? (answer.host_delta?.sha256 !== digest(delta) || !HEX64.test(answer.host_delta.question_identity_sha256 || '')
+      || !text(answer.host_delta.question_id)) : answer.host_delta !== undefined) refuse('abandon-closure-unauthorized', 'host-delta');
   // The same observation must still hold after the asynchronous decision.
   revalidate(ctx);
   ctx.closure = deepFreeze({ ...ctx.closure, version: CLOSURE_VERSION, challenge_sha256: digest(challenge),
     observation_sha256: challenge.observation_sha256, source: answer.source,
     question_identity_sha256: answer.question_identity_sha256, question_id: answer.question_id,
-    reference_sha256: sha(answer.reference) });
+    reference_sha256: sha(answer.reference),
+    ...(delta ? { host_delta: { sha256: digest(delta), paths: delta.length,
+      question_identity_sha256: answer.host_delta.question_identity_sha256, question_id: answer.host_delta.question_id } } : {}) });
   // Stable across the successor re-observation: the decision, never the nonce or the moving observation.
   ctx.descendantsSha = digest({ method: CLOSURE_VERSION, status: 'unproved', reason: ctx.closure.proof_reason,
     question_identity_sha256: ctx.closure.question_identity_sha256, question_id: ctx.closure.question_id });
@@ -592,6 +599,28 @@ function releasedLeaseRow(ctx, row) {
   const lease = require('./forge-unit-lease'), file = lease.leaseFile(ctx.owner, ctx.unit);
   return row.path === `.gsd/forge/leases/${path.basename(file)}` && !fs.existsSync(file);
 }
+// Closure over host bookkeeping written after the cut: every changed owner path is
+// listed with its before/after hash for the operator, only under .gsd/forge/ or this
+// unit's STATE, events and plan gate, and only while the worker census is stopped.
+const HOST_DELTA_MAX = 512;
+function hostDelta(ctx, before, current) {
+  let probe = null;
+  try { probe = ctx.options.processProbe(); } catch { probe = null; }
+  if (probe !== 'stopped') refuse('abandon-writer-live', 'closure-host-delta');
+  const m = ctx.binding.milestone, slice = ctx.raw.sliceId, task = ctx.raw.taskId;
+  const exact = new Set([`.gsd/milestones/${m}/${m}-STATE.md`, `.gsd/milestones/${m}/${m}-events.jsonl`,
+    `.gsd/milestones/${m}/slices/${slice}/tasks/${task}/${task}-PLAN-GATE.md`]);
+  const allowed = file => (file.startsWith('.gsd/forge/') && !file.split('/').includes('..')) || exact.has(file);
+  const list = [];
+  for (const file of [...new Set([...Object.keys(before || {}), ...Object.keys(current || {})])].sort()) {
+    const was = before?.[file] ?? null, now = current?.[file] ?? null;
+    if (was === now) continue;
+    if (!allowed(file)) refuse('abandon-delta-unexplained', { closure: 'host-delta-outside-scope', path: file });
+    list.push({ path: file, before: was, after: now });
+  }
+  if (!list.length || list.length > HOST_DELTA_MAX) refuse('abandon-delta-unexplained', { closure: 'host-delta-bounds', paths: list.length });
+  return deepFreeze(list);
+}
 function proveDelta(ctx) {
   const exec = execution(), live = adapters.get(ctx.options.adapter);
   const baseline = ctx.receipt.recovery_baseline;
@@ -602,14 +631,18 @@ function proveDelta(ctx) {
     status: row.status, reason_code: row.reason_code }));
   if (verdict.status === 'legacy') refuse('abandon-delta-legacy', { paths: rows.length });
   const unexplained = rows.filter(row => row.status !== 'attributed' && !releasedLeaseRow(ctx, row));
-  if (verdict.status !== 'attributed' && unexplained.length) refuse('abandon-delta-unexplained', { owner: unexplained });
+  if (verdict.status !== 'attributed' && unexplained.length) {
+    if (!ctx.closure) refuse('abandon-delta-unexplained', { owner: unexplained });
+    ctx.closure.host_delta = hostDelta(ctx, baseline.protected_owner, current);
+  }
   for (const root of ctx.contract.code_roots) {
     if (roots.key(root.path) === roots.key(ctx.owner)) continue;
     const saved = baseline.protected_roots.find(row => row.root_id === root.id);
     if (digest(exec.protectedSnapshot(root.path)) !== digest(saved.snapshot)) refuse('abandon-delta-unexplained', { root_id: root.id, surface: 'protected' });
   }
-  const released = rows.filter(row => row.status !== 'attributed').length;
-  ctx.ownerDelta = { paths: rows.length, attributed: rows.length - released, ...(released ? { released_lease: released } : {}) };
+  const released = rows.filter(row => row.status !== 'attributed').length, closed = ctx.closure?.host_delta;
+  ctx.ownerDelta = { paths: rows.length, attributed: rows.length - released,
+    ...(closed ? { operator_listed: closed.length } : released ? { released_lease: released } : {}) };
 }
 
 // ── Revalidation between the proof and every mutation ───────────────────────
@@ -718,7 +751,8 @@ async function observeLive(ctx) {
     descendants_method: ctx.closure ? CLOSURE_VERSION : ctx.descendants.method, writer_identity_sha256: sha(String(ctx.writerIdentity)),
     ...(ctx.closure ? { descendants_status: 'unproved', closure: { version: CLOSURE_VERSION, source: ctx.closure.source,
       question_identity_sha256: ctx.closure.question_identity_sha256, question_id: ctx.closure.question_id,
-      reference_sha256: ctx.closure.reference_sha256, proof_reason: ctx.closure.proof_reason } } : {}),
+      reference_sha256: ctx.closure.reference_sha256, proof_reason: ctx.closure.proof_reason,
+      ...(ctx.closure.host_delta ? { host_delta: ctx.closure.host_delta } : {}) } } : {}),
     authorization_reference_sha256: sha(ctx.authorityReference), reset_state_sha256: ctx.resetStateSha,
     classification_code: ctx.classification.code };
 }

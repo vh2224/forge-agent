@@ -566,6 +566,36 @@ async function operatorClosureReleasedLease() {
   });
 }
 
+// Host bookkeeping written in the owner after the cut (pause, questions) has no
+// producer journal. A closure covers it only through a second explicit decision
+// bound to the exact before/after list, and only inside the host's own surfaces.
+async function operatorClosureHostDelta() {
+  await withFixture({ host: 'claude', mode: 'started' }, async f => {
+    const m = f.request.milestoneId;
+    put(path.join(f.owner, '.gsd/forge/questions/fixture-question.json'), '{"q":1}\n');
+    fs.appendFileSync(path.join(f.owner, `.gsd/milestones/${m}/${m}-STATE.md`), '\n<!-- paused by host -->\n');
+    const outside = path.join(f.owner, '.gsd/PROJECT.md');
+    put(outside, '# changed outside the host surfaces\n');
+    const before = effects(f);
+    const scoped = restartChild(f, 'abandon', { closure: 'ok' });
+    assert.equal(scoped.reason_code, 'abandon-delta-unexplained', JSON.stringify(scoped));
+    fs.rmSync(outside);
+    for (const closure of ['no-delta', 'wrong-delta']) {
+      const child = restartChild(f, 'abandon', { closure });
+      assert.equal(child.reason_code, 'abandon-closure-unauthorized', `${closure}: ${JSON.stringify(child)}`);
+    }
+    assert.deepEqual(effects(f).roots, before.roots, 'no root touched before the decision');
+    assert(!kinds(f).includes('proofs') && !kinds(f).includes('backup'));
+    const closed = restartChild(f, 'abandon', { closure: 'ok' });
+    assert.equal(closed.status, 'abandoned', JSON.stringify(closed));
+    const proofs = lines(f).find(row => row.kind === 'proofs');
+    assert(proofs.closure.host_delta.paths >= 2, JSON.stringify(proofs.closure));
+    assert.equal(proofs.closure.host_delta.question_id, 'fixture-host-delta');
+    assert.equal(proofs.descendants_status, 'unproved');
+    assertAttemptOutput(f, 'before\n');
+  });
+}
+
 async function resetPartial() {
   await withFixture({ twoRoots: true }, async f => {
     if (!CUSTODY) { await refused(f, f.input(), 'abandon-descendants-unproved', 'no custody'); return; }
@@ -675,6 +705,7 @@ const cases = [
   { name: 'T6 copied, altered and linked records conflict', fn: forgedRecords },
   { name: 'T9 operator closure after coordinator exit never claims stopped descendants', fn: operatorClosure },
   { name: 'T10 operator closure tolerates only the lease released by the pause', fn: operatorClosureReleasedLease },
+  { name: 'T11 operator closure covers host bookkeeping only through the listed host delta', fn: operatorClosureHostDelta },
 ];
 
 async function restartMain(file) {
@@ -691,6 +722,8 @@ async function restartMain(file) {
         question_identity_sha256: 'a'.repeat(64), question_id: 'fixture-closure', reference: 'mock:operator-answer' };
       if (input.closure === 'claims-stopped') answer.descendants_stopped = true;
       if (input.closure === 'wrong-binding') answer.challenge_sha256 = 'b'.repeat(64);
+      if (challenge.host_delta && input.closure !== 'no-delta') answer.host_delta = { sha256: input.closure === 'wrong-delta' ? 'c'.repeat(64)
+        : digest(challenge.host_delta), question_identity_sha256: 'd'.repeat(64), question_id: 'fixture-host-delta' };
       return answer;
     } } : {}) });
   // The standing authority is re-opened from the same OS-profile store (live adapter).
