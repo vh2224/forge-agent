@@ -257,6 +257,47 @@ function cliLimits() {
   console.log('PASS release literals: terminalResult, preflightExecutionVerification, reviewDocumentary and const nonEmpty= remain');
 }
 
+function retainedLaunchGuidance() {
+  const shared = path.join(__dirname, '..', 'shared');
+  const deliveryGuide = fs.readFileSync(path.join(shared, 'forge-bidirectional-sidecar.md'), 'utf8');
+  const autoGuide = fs.readFileSync(path.join(shared, 'forge-sidecar-auto.md'), 'utf8');
+  const launch = deliveryGuide.match(/^6\. Run [\s\S]+?(?=^## Result and recovery)/m)?.[0];
+  const branch = autoGuide.match(/^\*\*Branch C — [\s\S]+?(?=^### Historical raw)/m)?.[0];
+  for (const entry of [launch, branch]) {
+    assert(entry?.includes('--retain-interruption-custody'), 'canonical launch documents the CLI opt-in');
+    assert(entry.includes('retainedInterruptedCustody: true'), 'canonical launch documents the API opt-in');
+  }
+  for (const prerequisite of ['active v2 claim', 'committed `BEGIN`', 'disjoint physical', 'preflight refusal']) {
+    assert(launch.includes(prerequisite), `numbered launch documents ${prerequisite}`);
+  }
+  assert.match(deliveryGuide, /siga o replay\s+canônico[\s\S]*?`interrupted_sidecar_generation` segue para `recoverInterruptedSidecar`[\s\S]*?`abandon-descendants-unproved`[\s\S]*?`recoverUnitSidecar`/);
+
+  const fixture = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'forge-retained-launch-'));
+  const requestFile = path.join(fixture, 'request.json');
+  const resultFile = path.join(fixture, 'result.json');
+  try {
+    fs.writeFileSync(requestFile, JSON.stringify({
+      scope: 'milestone',
+      phase: 'execute',
+      unitType: 'execute-task',
+      route: { host_runtime: 'codex', worker_mode: 'sidecar', resolved_worker_engine: 'codex' },
+      resultFile,
+    }));
+    const result = require('node:child_process').spawnSync(process.execPath, [
+      path.join(__dirname, 'forge-unit-sidecar.js'), '--request', requestFile,
+      '--retain-interruption-custody',
+    ], { encoding: 'utf8', timeout: 10000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /forge-unit-sidecar: interrupted-sidecar-profile-unsupported/);
+    assert.equal(fs.existsSync(resultFile), false, 'unsupported host stops before opening the delivery receipt');
+  } finally {
+    for (const file of [requestFile, resultFile]) fs.rmSync(file, { force: true });
+    fs.rmdirSync(fixture);
+  }
+  console.log('PASS retained launch guidance: canonical entry, recovery order and early refusal of unsupported host');
+}
+
 // ── Native recovery delivery: identity lifecycle with an external journal ────
 function nativeOptions(request, journal, taskName) {
   return { hostRuntime: 'codex', resolvedDispatch: request.route, activeCapabilities: transitionTests.capabilities,
@@ -791,7 +832,7 @@ async function runCohort(name) {
   xllm.runExecute = async options => transport(options);
   try {
     await milestonePhases(); await executedReplayAndFailure();
-    await observerParity(); cliLimits(); cliFreshness();
+    await observerParity(); cliLimits(); cliFreshness(); retainedLaunchGuidance();
   } finally { xllm.runExecute = realRunExecute; }
 }
 function closedVerificationDiagnostic(error) {
