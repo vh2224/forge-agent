@@ -456,10 +456,31 @@ function closureEligibility(ctx, live, proof) {
   // Enrolled attempts keep their authenticated retained-custody path.
   if (ctx.receipt.phase !== 'started' || ctx.receipt.interrupted_sidecar_generation !== undefined
       || ctx.receipt.interrupted_sidecar_producer !== undefined) refuse('abandon-closure-ineligible', 'enrolled-or-not-started');
-  if (!['process-tree-custody-unproved', 'process-tree-custody-unavailable'].includes(proof.reason_code)) {
+  if (!['process-tree-custody-unproved', 'process-tree-custody-unavailable'].includes(proof.reason_code)
+      && !(proof.reason_code === 'process-tree-binding-mismatch' && releasedLeaseOnly(ctx))) {
     refuse('abandon-closure-ineligible', safeCode(proof.reason_code) || 'proof');
   }
   return true;
+}
+// The canonical pause releases the unit lease, so the tree record keeps the lease
+// generation of the launch while the current binding has none. That one released
+// field is the only binding difference a closure accepts; any other is foreign.
+function releasedLeaseOnly(ctx) {
+  let header = null;
+  try {
+    const fd = fs.openSync(ctx.treeRecord, 'r');
+    try {
+      const buffer = Buffer.alloc(16384), size = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      const end = buffer.subarray(0, size).indexOf(10);
+      if (end > 0) header = JSON.parse(buffer.subarray(0, end).toString('utf8'));
+    } finally { fs.closeSync(fd); }
+  } catch { return false; }
+  const recorded = header?.kind === 'header' ? header.binding : null, current = treeBinding(ctx);
+  if (!recorded || typeof recorded !== 'object' || current.lease_generation !== null
+      || typeof recorded.lease_generation !== 'string' || !recorded.lease_generation) return false;
+  const keys = ['dispatch_id', 'fingerprint', 'recovery_identity_sha256', 'unit', 'claim_generation'];
+  return keys.every(key => recorded[key] === current[key])
+    && Object.keys(recorded).every(key => keys.includes(key) || key === 'lease_generation');
 }
 function closureObservation(ctx) {
   return digest({ observed: ctx.observed, binding_sha256: ctx.bindingSha, proof_reason: ctx.closure.proof_reason });
@@ -499,7 +520,10 @@ async function proveWriter(ctx) {
   if (proof.status === 'alive') refuse('abandon-descendants-alive', proof.reason_code);
   if (proof.status !== 'stopped' || proof.method !== processTree.CUSTODY_METHOD) {
     // Operator-authorized closure (see closureEligibility): never a stop proof.
-    if (closureEligibility(ctx, live, proof)) { ctx.closure = { proof_reason: safeCode(proof.reason_code) }; ctx.roots = []; return; }
+    if (closureEligibility(ctx, live, proof)) {
+      ctx.closure = { proof_reason: safeCode(proof.reason_code), released_lease: proof.reason_code === 'process-tree-binding-mismatch' };
+      ctx.roots = []; return;
+    }
     refuse('abandon-descendants-unproved', proof.reason_code);
   }
   ctx.descendants = proof;
@@ -561,6 +585,13 @@ function proveBaseline(ctx) {
     ctx.resetStateFile = baseline.state_file; ctx.resetStateSha = sha(read.bytes);
   });
 }
+// Closure with the lease released by the pause: the removal of exactly this unit's
+// lease file, absent now, is that same released field. Nothing else is tolerated.
+function releasedLeaseRow(ctx, row) {
+  if (!ctx.closure?.released_lease || typeof row.path !== 'string') return false;
+  const lease = require('./forge-unit-lease'), file = lease.leaseFile(ctx.owner, ctx.unit);
+  return row.path === `.gsd/forge/leases/${path.basename(file)}` && !fs.existsSync(file);
+}
 function proveDelta(ctx) {
   const exec = execution(), live = adapters.get(ctx.options.adapter);
   const baseline = ctx.receipt.recovery_baseline;
@@ -570,13 +601,15 @@ function proveDelta(ctx) {
   const rows = verdict.paths.map(row => ({ ...(row.path ? { path: row.path } : { path_sha256: row.path_sha256, class: row.class }),
     status: row.status, reason_code: row.reason_code }));
   if (verdict.status === 'legacy') refuse('abandon-delta-legacy', { paths: rows.length });
-  if (verdict.status !== 'attributed') refuse('abandon-delta-unexplained', { owner: rows.filter(row => row.status !== 'attributed') });
+  const unexplained = rows.filter(row => row.status !== 'attributed' && !releasedLeaseRow(ctx, row));
+  if (verdict.status !== 'attributed' && unexplained.length) refuse('abandon-delta-unexplained', { owner: unexplained });
   for (const root of ctx.contract.code_roots) {
     if (roots.key(root.path) === roots.key(ctx.owner)) continue;
     const saved = baseline.protected_roots.find(row => row.root_id === root.id);
     if (digest(exec.protectedSnapshot(root.path)) !== digest(saved.snapshot)) refuse('abandon-delta-unexplained', { root_id: root.id, surface: 'protected' });
   }
-  ctx.ownerDelta = { paths: rows.length, attributed: rows.length };
+  const released = rows.filter(row => row.status !== 'attributed').length;
+  ctx.ownerDelta = { paths: rows.length, attributed: rows.length - released, ...(released ? { released_lease: released } : {}) };
 }
 
 // ── Revalidation between the proof and every mutation ───────────────────────

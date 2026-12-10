@@ -537,6 +537,35 @@ async function operatorClosure() {
   });
 }
 
+// The canonical pause released the lease after launch: the tree record keeps the
+// launch lease generation. Only that released field is tolerated by a closure; a
+// different live generation is a foreign binding and stays refused.
+async function operatorClosureReleasedLease() {
+  await withFixture({ host: 'claude', mode: 'started' }, async f => {
+    const leaseMod = require('./forge-unit-lease'), leasePath = leaseMod.leaseFile(f.owner, 'execute-task/T01');
+    const held = fs.readFileSync(leasePath, 'utf8');
+    const other = JSON.parse(held); other.generation = 'f'.repeat(32);
+    fs.writeFileSync(leasePath, JSON.stringify(other));
+    const before = effects(f);
+    if (leaseMod.validRecord(leaseMod.readLease(leasePath).record, 'execute-task/T01')) {
+      const foreign = restartChild(f, 'abandon', { closure: 'ok' });
+      assert.equal(foreign.reason_code, 'abandon-closure-ineligible', JSON.stringify(foreign));
+      assert.deepEqual(effects(f), before, 'foreign lease: zero root effects');
+    }
+    fs.writeFileSync(leasePath, held);
+    const record = JSON.parse(held);
+    const released = leaseMod.release(f.owner, 'execute-task/T01', record.owner_token, record.generation);
+    assert(released && released.ok !== false, JSON.stringify(released));
+    const closed = restartChild(f, 'abandon', { closure: 'ok' });
+    assert.equal(closed.status, 'abandoned', JSON.stringify(closed));
+    assert.equal(closed.descendants_status, 'unproved');
+    const proofs = lines(f).find(row => row.kind === 'proofs');
+    assert.equal(proofs.closure.proof_reason, 'process-tree-binding-mismatch');
+    assert(JSON.stringify(lines(f)).includes('"released_lease":1'), 'released lease counted apart, never as attributed');
+    assertAttemptOutput(f, 'before\n');
+  });
+}
+
 async function resetPartial() {
   await withFixture({ twoRoots: true }, async f => {
     if (!CUSTODY) { await refused(f, f.input(), 'abandon-descendants-unproved', 'no custody'); return; }
@@ -645,6 +674,7 @@ const cases = [
   { name: 'T8 guarded owner events, busy fence and own-append explanation', fn: ownerEvents },
   { name: 'T6 copied, altered and linked records conflict', fn: forgedRecords },
   { name: 'T9 operator closure after coordinator exit never claims stopped descendants', fn: operatorClosure },
+  { name: 'T10 operator closure tolerates only the lease released by the pause', fn: operatorClosureReleasedLease },
 ];
 
 async function restartMain(file) {
