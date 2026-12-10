@@ -43,6 +43,7 @@ const REASON_CODES = Object.freeze([
   'abandon-baseline-missing', 'abandon-baseline-invalid', 'abandon-delta-legacy',
   'abandon-delta-unexplained', 'abandon-backup-unverified', 'abandon-changed-after-proof',
   'abandon-reset-partial', 'abandon-reset-unproved', 'abandon-record-conflict',
+  'abandon-closure-unauthorized', 'abandon-closure-ineligible',
   // Internal integrity only: malformed calls of the exported helpers.
   'abandon-input-invalid',
 ]);
@@ -94,13 +95,15 @@ function failpoint(ctx, name) {
 
 // ── Adapter: one opaque facade over the existing live capabilities ───────────
 function createAbandonmentAdapter(callbacks) {
-  const { attestWriter, attestRoot, revalidateAttribution } = callbacks || {};
-  if (typeof attestWriter !== 'function' || typeof attestRoot !== 'function' || typeof revalidateAttribution !== 'function') {
+  const { attestWriter, attestRoot, revalidateAttribution, authorizeClosure } = callbacks || {};
+  if (typeof attestWriter !== 'function' || typeof attestRoot !== 'function' || typeof revalidateAttribution !== 'function'
+      || (authorizeClosure !== undefined && typeof authorizeClosure !== 'function')) {
     refuse('abandon-adapter-required');
   }
   const handle = Object.freeze({ kind: 'attempt-abandon-adapter' });
   adapters.set(handle, Object.freeze({ writer: transition.createWriterObservationAdapter(attestWriter),
-    revalidation: managed.createAttributionRevalidationAdapter(revalidateAttribution), attestRoot }));
+    revalidation: managed.createAttributionRevalidationAdapter(revalidateAttribution), attestRoot,
+    ...(authorizeClosure ? { authorizeClosure } : {}) }));
   return handle;
 }
 
@@ -435,13 +438,70 @@ function rootObservation(ctx, root) {
   return digest({ protected: exec.protectedSnapshot(root.path),
     snapshot: surgical.captureAttemptSnapshot(root.path, { vcsName: root.vcs }) });
 }
+// ── Operator-authorized closure of an unenrolled attempt ────────────────────
+// An attempt launched without retained custody whose coordinator exited has no
+// authenticated origin, so descendant termination can never be proved after the
+// fact. The closure does not claim it: the descendants stay "unproved" in every
+// record. It only replaces the stop proof with an explicit live operator decision
+// bound to the single observation that the guard and the reset revalidate, after
+// the canonical question, authority, baseline and producer-attributed owner delta.
+const CLOSURE_VERSION = 'operator-closure-v1';
+const CLOSURE_SOURCES = Object.freeze(['user-text', 'tool-answer']);
+function closureEligibility(ctx, live, proof) {
+  if (typeof live.authorizeClosure !== 'function') return false;
+  // A live or unknown local writer is never closed: the probe must report stopped.
+  let probe = null;
+  try { probe = typeof ctx.options.processProbe === 'function' ? ctx.options.processProbe() : null; } catch { probe = null; }
+  if (probe !== 'stopped') refuse('abandon-writer-live', 'closure-probe');
+  // Enrolled attempts keep their authenticated retained-custody path.
+  if (ctx.receipt.phase !== 'started' || ctx.receipt.interrupted_sidecar_generation !== undefined
+      || ctx.receipt.interrupted_sidecar_producer !== undefined) refuse('abandon-closure-ineligible', 'enrolled-or-not-started');
+  if (!['process-tree-custody-unproved', 'process-tree-custody-unavailable'].includes(proof.reason_code)) {
+    refuse('abandon-closure-ineligible', safeCode(proof.reason_code) || 'proof');
+  }
+  return true;
+}
+function closureObservation(ctx) {
+  return digest({ observed: ctx.observed, binding_sha256: ctx.bindingSha, proof_reason: ctx.closure.proof_reason });
+}
+async function authorizeClosure(ctx) {
+  const live = adapters.get(ctx.options.adapter);
+  const challenge = deepFreeze({ schema: ABANDON_VERSION, operation: 'authorize-operator-closure', closure: CLOSURE_VERSION,
+    nonce: crypto.randomUUID(), unit: ctx.unit, milestone: ctx.binding.milestone, dispatch_id: ctx.binding.dispatch_id,
+    binding_sha256: ctx.bindingSha, receipt_sha256: ctx.binding.receipt_sha256, descendants: 'unproved',
+    proof_reason: ctx.closure.proof_reason, observation_sha256: closureObservation(ctx),
+    owner_delta: ctx.ownerDelta, authority_reference_sha256: sha(ctx.authorityReference) });
+  let answer = null;
+  try { answer = await live.authorizeClosure(clone(challenge)); } catch { answer = null; }
+  const text = value => typeof value === 'string' && value.trim() && value.length <= 512 && !/[\r\n]/.test(value);
+  if (!answer || answer.challenge_sha256 !== digest(challenge) || answer.decision !== 'close-without-stop-proof'
+      || !CLOSURE_SOURCES.includes(answer.source) || !HEX64.test(answer.question_identity_sha256 || '')
+      || !text(answer.question_id) || !text(answer.reference) || answer.descendants_stopped !== undefined) {
+    refuse('abandon-closure-unauthorized');
+  }
+  // The same observation must still hold after the asynchronous decision.
+  revalidate(ctx);
+  ctx.closure = deepFreeze({ ...ctx.closure, version: CLOSURE_VERSION, challenge_sha256: digest(challenge),
+    observation_sha256: challenge.observation_sha256, source: answer.source,
+    question_identity_sha256: answer.question_identity_sha256, question_id: answer.question_id,
+    reference_sha256: sha(answer.reference) });
+  // Stable across the successor re-observation: the decision, never the nonce or the moving observation.
+  ctx.descendantsSha = digest({ method: CLOSURE_VERSION, status: 'unproved', reason: ctx.closure.proof_reason,
+    question_identity_sha256: ctx.closure.question_identity_sha256, question_id: ctx.closure.question_id });
+  ctx.writerIdentity = `operator-closure:${ctx.closure.question_identity_sha256}`;
+}
+
 async function proveWriter(ctx) {
   const live = adapters.get(ctx.options.adapter);
   if (!live) refuse('abandon-adapter-required');
   const proof = attempt(ctx, 'descendants', 'abandon-descendants-unproved',
     () => processTree.proveDescendantsStopped({ recordFile: ctx.treeRecord, binding: treeBinding(ctx) }));
   if (proof.status === 'alive') refuse('abandon-descendants-alive', proof.reason_code);
-  if (proof.status !== 'stopped' || proof.method !== processTree.CUSTODY_METHOD) refuse('abandon-descendants-unproved', proof.reason_code);
+  if (proof.status !== 'stopped' || proof.method !== processTree.CUSTODY_METHOD) {
+    // Operator-authorized closure (see closureEligibility): never a stop proof.
+    if (closureEligibility(ctx, live, proof)) { ctx.closure = { proof_reason: safeCode(proof.reason_code) }; ctx.roots = []; return; }
+    refuse('abandon-descendants-unproved', proof.reason_code);
+  }
   ctx.descendants = proof;
   ctx.descendantsSha = digest({ method: proof.method, status: proof.status, record_sha256: proof.evidence.record_sha256,
     journal_sha256: proof.evidence.journal_sha256, binding_sha256: proof.evidence.binding_sha256 });
@@ -534,7 +594,13 @@ function revalidate(ctx, done = []) {
     if ((state ? sha(state.bytes) : null) !== ctx.observed.state) changed('recovery-state');
     if (fileSha(ctx.resetStateFile) !== ctx.observed.reset_state) changed('reset-state');
     if (fileSha(ctx.treeRecord) !== ctx.observed.tree) changed('process-tree');
-    try { processTree.assertDescendants(ctx.descendants.handle); transition.assertWriterObservation(ctx.writer); } catch { changed('writer'); }
+    if (ctx.closure) {
+      let probe = null;
+      try { probe = ctx.options.processProbe(); } catch { probe = null; }
+      if (probe !== 'stopped') changed('writer');
+    } else {
+      try { processTree.assertDescendants(ctx.descendants.handle); transition.assertWriterObservation(ctx.writer); } catch { changed('writer'); }
+    }
     try { ctx.options.recoveryAuthorization.adapter.readStandingAuthorization(ctx.authorityReference); } catch { changed('authority'); }
     if (liveQuestions(ctx).length) changed('questions');
     if (digest(execution().protectedSnapshot(ctx.owner)) !== ctx.observed.owner) changed('owner');
@@ -614,8 +680,12 @@ async function observeLive(ctx) {
   proveBaseline(ctx);
   proveDelta(ctx);
   snapshotInputs(ctx);
+  if (ctx.closure) await authorizeClosure(ctx);
   ctx.proofs = { receipt_sha256: ctx.binding.receipt_sha256, descendants_sha256: ctx.descendantsSha,
-    descendants_method: ctx.descendants.method, writer_identity_sha256: sha(String(ctx.writerIdentity)),
+    descendants_method: ctx.closure ? CLOSURE_VERSION : ctx.descendants.method, writer_identity_sha256: sha(String(ctx.writerIdentity)),
+    ...(ctx.closure ? { descendants_status: 'unproved', closure: { version: CLOSURE_VERSION, source: ctx.closure.source,
+      question_identity_sha256: ctx.closure.question_identity_sha256, question_id: ctx.closure.question_id,
+      reference_sha256: ctx.closure.reference_sha256, proof_reason: ctx.closure.proof_reason } } : {}),
     authorization_reference_sha256: sha(ctx.authorityReference), reset_state_sha256: ctx.resetStateSha,
     classification_code: ctx.classification.code };
 }
@@ -652,9 +722,10 @@ async function abandonAttempt(input = {}) {
     const recorded = latest(ctx, 'proofs');
     if (recorded && recorded.proofs_sha256 !== digest(ctx.proofs)) refuse('abandon-changed-after-proof', 'proofs-changed');
     if (!recorded) appendLine(ctx, 'proofs', { proofs_sha256: digest(ctx.proofs), ...ctx.proofs,
-      writer: { evidence: 'live-writer-observation', identity_sha256: ctx.proofs.writer_identity_sha256 },
+      writer: { evidence: ctx.closure ? 'operator-closure-unproved' : 'live-writer-observation', identity_sha256: ctx.proofs.writer_identity_sha256 },
       roots: ctx.roots.map(row => ({ root_id: row.root_id, evidence_reference_sha256: sha(row.evidence_reference) })),
-      owner_delta: ctx.ownerDelta, recovery_state_sha256: ctx.stateSha });
+      owner_delta: ctx.ownerDelta, recovery_state_sha256: ctx.stateSha,
+      ...(ctx.closure ? { closure_binding: { challenge_sha256: ctx.closure.challenge_sha256, observation_sha256: ctx.closure.observation_sha256 } } : {}) });
     // Boundaries reached on every run (fresh or resumed), not only on first append.
     failpoint(ctx, 'proofs-observed');
     takeBackup(ctx);
@@ -665,7 +736,8 @@ async function abandonAttempt(input = {}) {
     const summary = { status: 'abandoned', manifest_sha256: ctx.backup.manifest_sha256, receipt_sha256: ctx.binding.receipt_sha256,
       request_identity_sha256: ctx.binding.recovery_identity_sha256, classification_code: ctx.classification.code,
       roots_reset: reset.roots_done, altered: reset.altered, operation_provider_called: false,
-      original_provider_called: tri(ctx.classification.provider_called), descendants_sha256: ctx.descendantsSha };
+      original_provider_called: tri(ctx.classification.provider_called), descendants_sha256: ctx.descendantsSha,
+      ...(ctx.closure ? { closure: CLOSURE_VERSION, descendants_status: 'unproved' } : {}) };
     appendLine(ctx, 'abandoned', { result: summary });
     const value = historical(ctx);
     if (options.emitEvents === true) emitEvent(ctx, 'attempt-abandoned', null);

@@ -179,7 +179,7 @@ async function contractPins() {
     'abandon-descendants-alive', 'abandon-root-unproved', 'abandon-questions-pending', 'abandon-authority-missing',
     'abandon-authority-invalid', 'abandon-baseline-missing', 'abandon-baseline-invalid', 'abandon-delta-legacy',
     'abandon-delta-unexplained', 'abandon-backup-unverified', 'abandon-changed-after-proof', 'abandon-reset-partial',
-    'abandon-reset-unproved', 'abandon-record-conflict', 'abandon-input-invalid']);
+    'abandon-reset-unproved', 'abandon-record-conflict', 'abandon-closure-unauthorized', 'abandon-closure-ineligible', 'abandon-input-invalid']);
   assert.deepEqual([...abandon.EVENT_NAMES], ['attempt-replay-refused', 'attempt-abandon-refused', 'attempt-abandoned',
     'attempt-successor-admitted', 'attempt-successor-refused']);
   assert.deepEqual([...abandon.LINE_KINDS], ['refusal', 'owner-event', 'proofs', 'backup', 'reset-started', 'reset-root',
@@ -453,9 +453,9 @@ async function changedAfterProof() {
   });
 }
 
-function restartChild(f, operation) {
-  const input = path.join(f.dir, `restart-${operation}.json`);
-  fs.writeFileSync(input, JSON.stringify({ request: f.request, operation, profile: f.profile }));
+function restartChild(f, operation, extra = {}) {
+  const input = path.join(f.dir, `restart-${operation}-${extra.closure || 'none'}.json`);
+  fs.writeFileSync(input, JSON.stringify({ request: f.request, operation, profile: f.profile, ...extra }));
   const run = cp.spawnSync(process.execPath, [__filename, '--restart-child', input], { encoding: 'utf8', timeout: 120000, windowsHide: true, env: process.env });
   assert.equal(run.status, 0, run.stderr);
   return JSON.parse(run.stdout.trim().split('\n').at(-1));
@@ -497,6 +497,43 @@ async function restartEveryBoundary() {
     const invalid = await abandon.recordSuccessorAdmission(f.input({ successor: { dispatch_id: 'unrelated' } }));
     assert.equal(invalid.reason_code, 'abandon-input-invalid');
     assert.equal(abandon.readAbandonment({ request: f.request }).status, 'successor-admitted');
+  });
+}
+
+// Coordinator exit of an unenrolled attempt: a fresh process has no custody origin,
+// so the stop proof is impossible. Only an explicit live operator closure bound to the
+// guarded observation abandons it, and the record keeps the descendants unproved.
+async function operatorClosure() {
+  await withFixture({ host: 'claude', mode: 'started' }, async f => {
+    const before = effects(f);
+    for (const [closure, probe, code] of [[undefined, 'stopped', 'abandon-descendants-unproved'],
+      ['wrong-binding', 'stopped', 'abandon-closure-unauthorized'], ['claims-stopped', 'stopped', 'abandon-closure-unauthorized'],
+      ['ok', 'running', 'abandon-writer-live']]) {
+      const child = restartChild(f, 'abandon', { closure, probe });
+      assert.equal(child.reason_code, code, `${closure}/${probe}: ${JSON.stringify(child)}`);
+      assert.deepEqual(effects(f), before, `${closure}/${probe}: zero root effects`);
+      assert(!kinds(f).includes('proofs') && !kinds(f).includes('backup'), `${closure}/${probe}: nothing recorded as proved`);
+    }
+    const closed = restartChild(f, 'abandon', { closure: 'ok' });
+    assert.equal(closed.status, 'abandoned', JSON.stringify(closed));
+    assert.equal(closed.closure, 'operator-closure-v1');
+    assert.equal(closed.descendants_status, 'unproved');
+    assertAttemptOutput(f, 'before\n');
+    assert.equal(text(path.join(f.a, 'operator.txt')), 'operator\r\n', 'pre-dirty operator file untouched');
+    const proofs = lines(f).find(row => row.kind === 'proofs');
+    assert.equal(proofs.descendants_method, 'operator-closure-v1');
+    assert.equal(proofs.descendants_status, 'unproved');
+    assert.equal(proofs.writer.evidence, 'operator-closure-unproved');
+    assert.deepEqual(proofs.roots, [], 'no root is attested as stopped');
+    assert.equal(proofs.closure.question_id, 'fixture-closure');
+    assert(/^[a-f0-9]{64}$/.test(proofs.closure_binding.observation_sha256));
+    assert(!JSON.stringify(lines(f)).includes('"descendants_stopped"'));
+    assert(fs.existsSync(path.join(`${f.files.resultFile}.abandon`, 'backup', 'manifest.json')), 'backup taken before reset');
+    // Successor admission reobserves live and needs the same decision again.
+    const refusedSuccessor = restartChild(f, 'successor');
+    assert.equal(refusedSuccessor.reason_code, 'abandon-descendants-unproved', JSON.stringify(refusedSuccessor));
+    const admitted = restartChild(f, 'successor', { closure: 'ok' });
+    assert.equal(admitted.status, 'successor-admitted', JSON.stringify(admitted));
   });
 }
 
@@ -607,6 +644,7 @@ const cases = [
   { name: 'T7 partial reset blocks and resumes from the same backup', fn: resetPartial },
   { name: 'T8 guarded owner events, busy fence and own-append explanation', fn: ownerEvents },
   { name: 'T6 copied, altered and linked records conflict', fn: forgedRecords },
+  { name: 'T9 operator closure after coordinator exit never claims stopped descendants', fn: operatorClosure },
 ];
 
 async function restartMain(file) {
@@ -616,11 +654,19 @@ async function restartMain(file) {
     attestWriter: challenge => ({ status: 'stopped', binding_sha256: digest(challenge), writer_identity: 'mock-restarted-host',
       evidence_reference: 'mock:restart', ...challenge }),
     attestRoot: challenge => ({ binding_sha256: digest(challenge), status: 'stopped', root_id: challenge.root_id, evidence_reference: 'mock:restart' }),
-    revalidateAttribution: challenge => ({ observed: true, journal_sha256: challenge.journal_sha256, attempt_sha256: challenge.attempt_sha256, reference: 'mock:restart' }) });
+    revalidateAttribution: challenge => ({ observed: true, journal_sha256: challenge.journal_sha256, attempt_sha256: challenge.attempt_sha256, reference: 'mock:restart' }),
+    ...(input.closure ? { authorizeClosure: challenge => {
+      if (challenge.descendants !== 'unproved' || challenge.operation !== 'authorize-operator-closure') throw new Error('unexpected closure challenge');
+      const answer = { challenge_sha256: digest(challenge), decision: 'close-without-stop-proof', source: 'user-text',
+        question_identity_sha256: 'a'.repeat(64), question_id: 'fixture-closure', reference: 'mock:operator-answer' };
+      if (input.closure === 'claims-stopped') answer.descendants_stopped = true;
+      if (input.closure === 'wrong-binding') answer.challenge_sha256 = 'b'.repeat(64);
+      return answer;
+    } } : {}) });
   // The standing authority is re-opened from the same OS-profile store (live adapter).
   const recoveryAuthorization = { reference: REFERENCE, adapter: require('./forge-interaction').createRecoveryAuthorizationAdapter(
     observed => ({ ...observed, received: true, answer: 'authorize', resolved_at: Date.now() - 1000 }), { resolveProfile: () => input.profile }) };
-  const options = { request: input.request, adapter, processProbe: () => 'stopped', recoveryAuthorization };
+  const options = { request: input.request, adapter, processProbe: () => input.probe || 'stopped', recoveryAuthorization };
   const value = input.operation === 'successor'
     ? await abandon.recordSuccessorAdmission({ ...options, successor: { dispatch_id: require('./forge-recovery-dispatch-id').recoveryDispatchId(input.request.dispatchId, 'restart') } })
     : await abandon.abandonAttempt(options);
