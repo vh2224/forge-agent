@@ -37,7 +37,13 @@ for both Codex and Claude execution. Use that invocation and complete request:
 authoritative route/model/effort, actual CODE_DIR,
 owner, plan, execution contract, held claim, gates, verification commands and
 criterion bindings, external result channel and exact unit identity. Retain and
-join its process; recover/replay through the same unit adapter. On success that
+join its process; recover/replay through the same unit adapter. On a Windows
+Claude host with a Codex App Server worker, launch that request with
+`--retain-interruption-custody` (runtime `retainedInterruptedCustody: true`) so
+the attempt is enrolled in retained custody before any provider call; an exit of
+the coordinator (host background limit, killed session) then stays recoverable
+through `recoverInterruptedSidecar`. Enrollment is never retrospective: an
+unenrolled `started` attempt refuses abandonment with `abandon-descendants-unproved`. On success that
 adapter publishes DELIVERY-INPUT, DELIVERY and contemporaneous workspace/source
 captures before controller completion. Run the existing delivery verification;
 only then complete the same begin through the loop. Missing proof returns

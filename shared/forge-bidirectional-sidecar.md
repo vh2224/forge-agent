@@ -788,6 +788,9 @@ Native recovery uses createRecoveryAuthorizationAdapter registration and createR
 
 #### Replay, recusa operacional, abandono e novo begin
 
+Um host Claude no Windows lança o `execute-task` Codex com
+`--retain-interruption-custody`; sem inscrição antes do provider, a saída do
+coordenador deixa a tentativa sem prova de descendentes.
 Receipt `failed` ou `started` segue para `recoverUnitSidecar` com o adaptador vivo
 de abandono; nunca relance manualmente com dispatch id novo. A ordem do módulo
 obrigatório `shared/forge-procedure-recovery.md` é replay primeiro, recusa operacional
