@@ -842,7 +842,10 @@ function startAppServerTurn(options) {
       });
     } catch (error) {
       if (String(error.code || '').startsWith('batch-')) { reject(error); return; }
-      fail(`spawn failed: ${error.message}`, null, false);
+      const executableRefusal = retainedOwner && error.code === 'interrupted-sidecar-executable-unproved'
+        && error.provider_called === false;
+      fail(`spawn failed: ${error.message}`, executableRefusal
+        ? { code: error.code, provider_called: false } : null, false);
       return;
     }
     // The pid must escape this module the moment it exists: the adapter's heartbeat
