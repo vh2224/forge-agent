@@ -175,6 +175,18 @@ the evidence in the personal checkpoint and honor the user's recovery policy.
    public observation as authorization. A lease renewal refusal stops delivery
    and enters recovery; the provider heartbeat does not renew a workflow lease.
 
+   On a Windows Claude host with a Codex App Server worker, append
+   `--retain-interruption-custody` to the request command for a new, ordinary
+   single-task milestone `execute-task`. The API equivalent is
+   `retainedInterruptedCustody: true`. Use this profile with the live Claude
+   session, active v2 claim, lease, and committed `BEGIN`. Set the request's
+   `workflowId` to that begin's workflow binding and `runId` to `milestoneId`.
+   It requires disjoint physical owner and code roots and external
+   result channels. Batch members, resumed or decomposition entries, and linked
+   requests use their existing launch paths. A custody preflight refusal stops
+   the eligible launch before inference. Preserve that refusal and the
+   original request for diagnosis.
+
    For a fresh, ordinary milestone v2 execute-task with an actual controller
    begin, `runUnitSidecar` opens a `forge-protected-owner-activity` boundary before
    S0. Its private lease window covers the resolved worker ceiling; polling the
@@ -788,9 +800,18 @@ Native recovery uses createRecoveryAuthorizationAdapter registration and createR
 
 #### Replay, recusa operacional, abandono e novo begin
 
-Receipt `failed` ou `started` segue para `recoverUnitSidecar` com o adaptador vivo
-de abandono; nunca relance manualmente com dispatch id novo. A ordem do módulo
-obrigatório `shared/forge-procedure-recovery.md` é replay primeiro, recusa operacional
+O lançamento elegível no Windows usa a custódia retida do passo 6. A inscrição
+acontece antes da inferência. Havendo resposta retida válida, siga o replay
+canônico. Depois da saída do coordenador, um recibo `started` com
+`interrupted_sidecar_generation` segue para `recoverInterruptedSidecar` com o
+custodiante original vivo, dentro dos prazos de
+[custódia do Sidecar](forge-owner-recovery.md#custódia-do-sidecar-após-a-saída-do-coordenador-no-windows).
+Uma tentativa anterior sem inscrição ainda exige prova de que os descendentes
+pararam. Preserve `abandon-descendants-unproved` quando essa prova faltar.
+
+Nos demais casos, o recibo `failed` ou `started` segue para `recoverUnitSidecar`
+com o adaptador vivo de abandono; nunca relance manualmente com dispatch id novo.
+A ordem do módulo obrigatório `shared/forge-procedure-recovery.md` é replay primeiro, recusa operacional
 fechada (`replay-refusal-v1`), abandono provado e novo begin na mesma geração de
 lease e claim. Exiba recusas pelo código. Autoridade, perguntas, writer/descendentes,
 owner e raízes, baseline, backup/reset, tempo e limites de review-fix continuam exigidos.

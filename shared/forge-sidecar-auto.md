@@ -43,6 +43,16 @@ captures before controller completion. Run the existing delivery verification;
 only then complete the same begin through the loop. Missing proof returns
 `execution-delivery-required` without a completion intent or lease release.
 
+For a new, ordinary single-task milestone `execute-task` on a Windows Claude
+host with a Codex App Server worker, apply the eligibility checks in step 6 of
+[bidirectional delivery](forge-bidirectional-sidecar.md) and append
+`--retain-interruption-custody` to its request command. API callers pass
+`retainedInterruptedCustody: true`. Enrollment preserves evidence for gated
+recovery after coordinator exit, within the original keeper's lifetime. Use the
+documented [retained recovery](forge-owner-recovery.md#custódia-do-sidecar-após-a-saída-do-coordenador-no-windows)
+for an enrolled attempt. A preflight refusal stops the launch. Preserve the
+refusal and the original request for diagnosis.
+
 Do not run raw `forge-xllm --mode execute` as the single-task forge-auto entry.
 It is a lower-level code transport, not the owner delivery publisher. A done result,
 SUMMARY or plan status cannot replace delivery. Already committed old completions
