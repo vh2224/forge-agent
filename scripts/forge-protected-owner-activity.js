@@ -20,19 +20,19 @@ const attemptResumes = new WeakMap();
 const ownerTransfers = new WeakMap();
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function fail(code) { throw Object.assign(new Error(code), { code }); }
-// Refusals raised while the launch is still being assembled: no provider process
-// exists yet, so the attempt evidence states provider_called:false, never unknown.
-function failPreSpawn(code) { throw Object.assign(new Error(code), { code, provider_called: false }); }
-// Retained custody only launches the native, signed Codex executable. Checked in the
-// profile admission, before any receipt, so an npm wrapper (node.exe + codex.js)
-// refuses like any unsupported profile instead of leaving an unrecoverable attempt.
-function retainedExecutable(resolve = () => require('./forge-xllm').resolveCodexCommand(),
+function refuseRetainedExecutable() {
+  const code = 'interrupted-sidecar-executable-unproved';
+  throw Object.assign(new Error(code), { code, provider_called: false });
+}
+function retainedExecutable(command, excludedRoots,
   verify = file => require('./forge-interrupted-sidecar-custody').verifyCodexExecutable(file)) {
-  const command = resolve();
-  if (typeof command?.cmd !== 'string' || !path.isAbsolute(command.cmd) || !Array.isArray(command.prefixArgs)
-      || command.prefixArgs.length) failPreSpawn('interrupted-sidecar-executable-unproved');
-  const identity = verify(command.cmd);
-  if (!identity) failPreSpawn('interrupted-sidecar-executable-unproved');
+  const binary = command?.cmd;
+  if (typeof binary !== 'string' || !path.isAbsolute(binary) || !Array.isArray(command.prefixArgs)
+      || command.prefixArgs.length || excludedRoots.some(root => roots.within(root, path.normalize(binary)))) {
+    refuseRetainedExecutable();
+  }
+  const identity = verify(binary);
+  if (!identity || excludedRoots.some(root => roots.within(root, identity.file))) refuseRetainedExecutable();
   return identity;
 }
 function currentScope() { return contexts.getStore() || null; }
@@ -140,14 +140,26 @@ async function withExecutionActivity(request, runtime, action) {
     && begin.workflow_binding?.workflow_id === r.workflowId && r.runId === r.milestoneId
     && !!r.workflowId && !r.linked_begin_key && r.claim?.schema_version === 2;
   const planHash = sha(regular(r.planFile)), claimHash = roots.digest(run.write_claim);
+  let admittedExecutable;
   if (retainProduction) {
     if (!eligibleRetention || actor.hostRuntime !== 'claude' || process.platform !== 'win32'
         || processTreePreparation !== undefined || begin.batch || begin.resumed_pause || begin.decomposition_entry
         || r.execution_contract.code_roots.some(row => roots.within(owner, row.path) || roots.within(row.path, owner))) {
       fail('interrupted-sidecar-profile-unsupported');
     }
-    retainedExecutable();
+    const command = require('./forge-xllm').resolveCodexCommand();
+    const control = windows.controlRoot(owner);
+    const physicalControl = fs.existsSync(control) ? roots.realDirectory(control)
+      : path.join(roots.realDirectory(path.dirname(control)), path.basename(control));
+    const channels = [r.resultFile, r.recoveryStateFile].filter(Boolean)
+      .map(file => roots.realDirectory(path.dirname(path.resolve(file))));
+    const excluded = [owner, ...r.execution_contract.code_roots.map(row => roots.realDirectory(row.path)),
+      physicalControl, ...channels];
+    admittedExecutable = retainedExecutable(command, excluded);
     processTreePreparation = await tree.prepareRetainedCustody();
+    const vault = tree.retainedCustodyVault(processTreePreparation);
+    if ([path.normalize(command.cmd), admittedExecutable.file].some(file => roots.within(vault, file))
+        || !admittedExecutable.unchanged()) refuseRetainedExecutable();
   }
   const retainsInterruptedCustody = eligibleRetention && tree.supportsRetainedCustody(processTreePreparation);
   const retainsInterruptedProducer = retainsInterruptedCustody && (retainProduction || runtime.retainedInterruptedProducer === true);
@@ -254,15 +266,9 @@ async function withExecutionActivity(request, runtime, action) {
         fail('interrupted-sidecar-worker-profile-invalid');
       }
       if (retainProduction) {
-        const binary = command?.cmd;
-        if (typeof binary !== 'string' || !path.isAbsolute(binary) || !Array.isArray(command.prefixArgs)
-            || command.prefixArgs.length || [owner, ...declared, ...protectedDirectories].some(directory => roots.within(directory, binary))) {
-          failPreSpawn('interrupted-sidecar-executable-unproved');
-        }
-        const identity = require('./forge-interrupted-sidecar-custody').verifyCodexExecutable(binary);
-        if (!identity || [owner, ...declared, ...protectedDirectories].some(directory => roots.within(directory, identity.file))) {
-          failPreSpawn('interrupted-sidecar-executable-unproved');
-        }
+        if (spawnAttempted) fail('protected-owner-writer-exists');
+        const identity = retainedExecutable(command, [owner, ...declared, ...protectedDirectories]);
+        if (roots.key(identity.file) !== roots.key(admittedExecutable.file) || !admittedExecutable.unchanged()) refuseRetainedExecutable();
         appServerIdentity = identity;
       }
       const id = 'forge-custody-' + crypto.randomBytes(16).toString('hex');
@@ -287,10 +293,10 @@ async function withExecutionActivity(request, runtime, action) {
     },
     spawn(command, args, options) {
       assertLive();
-      if (retainProduction && (command !== appServerIdentity?.file || !appServerIdentity.unchanged())) {
-        failPreSpawn('interrupted-sidecar-executable-unproved');
-      }
       if (spawnAttempted) fail('protected-owner-writer-exists');
+      if (retainProduction && (command !== appServerIdentity?.file || !appServerIdentity.unchanged())) {
+        refuseRetainedExecutable();
+      }
       spawnAttempted = true;
       // The family custody starts the transport itself (supervisor on win32,
       // plain spawn for forms it cannot reproduce). A module error BEFORE any
@@ -1649,4 +1655,4 @@ async function withReconciliationHandoff(request, runtime, action) {
 module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, assertVerificationWindowFits, expectedProtectedOwner, reconciliationDecision,
   createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff,
   codeRootAppendDecision, withOwnerReconciliationRead,
-  resumeAttemptOwner, inspectAttemptResume, hookAppendProof, retainedExecutable };
+  resumeAttemptOwner, inspectAttemptResume, hookAppendProof };
