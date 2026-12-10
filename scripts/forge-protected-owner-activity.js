@@ -20,6 +20,21 @@ const attemptResumes = new WeakMap();
 const ownerTransfers = new WeakMap();
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function fail(code) { throw Object.assign(new Error(code), { code }); }
+// Refusals raised while the launch is still being assembled: no provider process
+// exists yet, so the attempt evidence states provider_called:false, never unknown.
+function failPreSpawn(code) { throw Object.assign(new Error(code), { code, provider_called: false }); }
+// Retained custody only launches the native, signed Codex executable. Checked in the
+// profile admission, before any receipt, so an npm wrapper (node.exe + codex.js)
+// refuses like any unsupported profile instead of leaving an unrecoverable attempt.
+function retainedExecutable(resolve = () => require('./forge-xllm').resolveCodexCommand(),
+  verify = file => require('./forge-interrupted-sidecar-custody').verifyCodexExecutable(file)) {
+  const command = resolve();
+  if (typeof command?.cmd !== 'string' || !path.isAbsolute(command.cmd) || !Array.isArray(command.prefixArgs)
+      || command.prefixArgs.length) failPreSpawn('interrupted-sidecar-executable-unproved');
+  const identity = verify(command.cmd);
+  if (!identity) failPreSpawn('interrupted-sidecar-executable-unproved');
+  return identity;
+}
 function currentScope() { return contexts.getStore() || null; }
 // One window covers every sealed check in sequence. A seal it cannot cover is
 // refused here, and the sidecar asks the same question before any provider call.
@@ -131,6 +146,7 @@ async function withExecutionActivity(request, runtime, action) {
         || r.execution_contract.code_roots.some(row => roots.within(owner, row.path) || roots.within(row.path, owner))) {
       fail('interrupted-sidecar-profile-unsupported');
     }
+    retainedExecutable();
     processTreePreparation = await tree.prepareRetainedCustody();
   }
   const retainsInterruptedCustody = eligibleRetention && tree.supportsRetainedCustody(processTreePreparation);
@@ -241,11 +257,11 @@ async function withExecutionActivity(request, runtime, action) {
         const binary = command?.cmd;
         if (typeof binary !== 'string' || !path.isAbsolute(binary) || !Array.isArray(command.prefixArgs)
             || command.prefixArgs.length || [owner, ...declared, ...protectedDirectories].some(directory => roots.within(directory, binary))) {
-          fail('interrupted-sidecar-executable-unproved');
+          failPreSpawn('interrupted-sidecar-executable-unproved');
         }
         const identity = require('./forge-interrupted-sidecar-custody').verifyCodexExecutable(binary);
         if (!identity || [owner, ...declared, ...protectedDirectories].some(directory => roots.within(directory, identity.file))) {
-          fail('interrupted-sidecar-executable-unproved');
+          failPreSpawn('interrupted-sidecar-executable-unproved');
         }
         appServerIdentity = identity;
       }
@@ -272,7 +288,7 @@ async function withExecutionActivity(request, runtime, action) {
     spawn(command, args, options) {
       assertLive();
       if (retainProduction && (command !== appServerIdentity?.file || !appServerIdentity.unchanged())) {
-        fail('interrupted-sidecar-executable-unproved');
+        failPreSpawn('interrupted-sidecar-executable-unproved');
       }
       if (spawnAttempted) fail('protected-owner-writer-exists');
       spawnAttempted = true;
@@ -1633,4 +1649,4 @@ async function withReconciliationHandoff(request, runtime, action) {
 module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, assertVerificationWindowFits, expectedProtectedOwner, reconciliationDecision,
   createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff,
   codeRootAppendDecision, withOwnerReconciliationRead,
-  resumeAttemptOwner, inspectAttemptResume, hookAppendProof };
+  resumeAttemptOwner, inspectAttemptResume, hookAppendProof, retainedExecutable };
