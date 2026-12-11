@@ -12,7 +12,7 @@ issue463SourceConsumer.validateSourceConsumer(() => {
 // it never becomes a skip. Other platforms prove the fail-closed census path.
 const assert = require('assert/strict'), fs = require('fs'), os = require('os'), path = require('path');
 const cp = require('child_process'), crypto = require('crypto');
-const { xllmBeforeScopedPrompt } = require('./fixtures/issue-440/xllm-scoped-prompt.cjs');
+const { xllmBeforeScopedPrompt } = require('./forge-xllm-test-support.cjs');
 const tree = require('./forge-process-tree');
 const transition = require('./forge-recovery-transition');
 const WIN = process.platform === 'win32';

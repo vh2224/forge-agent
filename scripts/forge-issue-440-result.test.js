@@ -13,7 +13,7 @@
 // the account lookup before any adapter module is loaded.
 const harness = require('./fixtures/issues-434-436/execution-fixtures.cjs').createFixtureHarness();
 const assert = require('assert/strict'), fs = require('fs'), path = require('path'), crypto = require('crypto'), cp = require('child_process');
-const { xllmBeforeScopedPrompt } = require('./fixtures/issue-440/xllm-scoped-prompt.cjs');
+const { xllmBeforeScopedPrompt } = require('./forge-xllm-test-support.cjs');
 
 const SCRIPTS = __dirname;
 const MAP_FILE = path.join(SCRIPTS, '..', 'docs', 'issue-440', 'canonical-result-consumers.md');
