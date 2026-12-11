@@ -9,7 +9,13 @@ function run(){const f=lab.fixture();let checks=0;try{
  const build=x=>delivery.buildDelivery(x||input,{ownerRoot:f.owner,codeDir:f.a}),notVerified=out=>{assert(out.criteria.length>0);assert(out.criteria.every(c=>c.status==='n\u00e3o verificado'));};
  const output=build();assert(delivery.renderDeliveryMarkdown(output).includes('Implementa\u00e7\u00e3o'));assert(output.diagnostics.includes('plan_legacy'));notVerified(output);assert(output.criteria.every(c=>c.evidence.length===0));checks++;
  const single={...f.contract,code_roots:[f.contract.code_roots[0]]};notVerified(build({...input,execution_contract:single}));checks++;
- for(const type of ['task','slice']){assert.throws(()=>build({...input,unit:{type,id:type==='task'?'T01':'S01',milestone:'M001',slice:'S01'}}),/execution-plan-frontmatter-required/);checks++;}
+ for (const unit of [
+   { type: 'task', id: 'T01', milestone: 'M001', slice: 'S01' },
+   { type: 'slice', id: 'S01', milestone: 'M001' },
+ ]) {
+   assert.throws(() => build({ ...input, unit }), /execution-plan-frontmatter-required/);
+   checks++;
+ }
  const changed=structuredClone(f.contract);changed.code_roots[0].identity_sha256='0'.repeat(64);assert.throws(()=>build({...input,execution_contract:changed}),/root-identity-changed/);checks++;
  assert.throws(()=>delivery.buildDelivery(input,{ownerRoot:f.owner,codeDir:f.b}),/delivery-primary-root-mismatch/);checks++;
  const mismatch=build({...input,plan_fingerprint:'0'.repeat(64)});assert(mismatch.diagnostics.includes('plan_fingerprint_mismatch'));notVerified(mismatch);checks++;

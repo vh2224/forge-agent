@@ -96,6 +96,24 @@ function persistQuestionState(file, identity, questions, answers = []) {
   return rows;
 }
 const QUESTION_ROUND_OUTCOMES = Object.freeze(['presented', 'handle-accepted', 'closed-unanswered', 'cancelled', 'empty', 'timeout', 'answered']);
+const QUESTION_ANSWER_SOURCES = Object.freeze(['user-text', 'tool-answer']);
+const LEGACY_QUESTION_ANSWER_SOURCE = 'legacy-answered-round';
+function isAnswerChannel(channel) {
+  return channel !== 'worker-partial' && require('./forge-question-channel').CHANNELS.includes(channel);
+}
+function validQuestionAnswerEvidence(evidence) {
+  return !!evidence && Object.keys(evidence).length === 2 && isAnswerChannel(evidence.channel)
+    && (QUESTION_ANSWER_SOURCES.includes(evidence.source) || evidence.source === LEGACY_QUESTION_ANSWER_SOURCE);
+}
+function answeredQuestionRounds(rounds = []) {
+  const answered = new Map();
+  for (const round of rounds) {
+    if (round?.outcome === 'answered' && Array.isArray(round.ids) && isAnswerChannel(round.channel)) {
+      for (const id of round.ids) answered.set(id, round.channel);
+    }
+  }
+  return answered;
+}
 function recordQuestionRound(file, identity, round, limit) {
   if (!fs.existsSync(file)) throw new Error('pending-question-state-required');
   if (fs.lstatSync(file).isSymbolicLink()) throw new Error('pending-question-path-link');
@@ -116,10 +134,21 @@ function recordQuestionRound(file, identity, round, limit) {
 // Serialized size is part of the contract: every later read enforces the limit,
 // so trim the oldest rounds (counted in rounds_dropped) or refuse before writing.
 function boundedRoundState(old, round, limit = 256 * 1024) {
+  // Preserve the proof from previously retained host answers before the
+  // bounded telemetry history can evict it. Keep proof beside the identity's
+  // question rows, whose exact bytes are part of the recovery contract.
+  const answered = answeredQuestionRounds(old.rounds);
+  const evidence = new Map(Object.entries(old.answer_evidence || {}));
+  for (const question of old.questions) {
+    const channel = answered.get(question.id);
+    if (!channel || question.status !== 'resolved' || evidence.has(question.id)) continue;
+    evidence.set(question.id, { source: LEGACY_QUESTION_ANSWER_SOURCE, channel });
+  }
+  const state = evidence.size ? { ...old, answer_evidence: Object.fromEntries(evidence) } : old;
   let rounds = [...(old.rounds || []), { ids: [...round.ids], channel: round.channel, outcome: round.outcome }];
   let dropped = Math.max(0, rounds.length - 64);
   rounds = rounds.slice(-64);
-  const build = () => ({ ...old, rounds, rounds_dropped: (old.rounds_dropped || 0) + dropped });
+  const build = () => ({ ...state, rounds, rounds_dropped: (old.rounds_dropped || 0) + dropped });
   while (Buffer.byteLength(JSON.stringify(build())) > limit) {
     if (rounds.length <= 1) throw new Error('pending-question-state-too-large');
     rounds = rounds.slice(1); dropped++;
@@ -133,4 +162,5 @@ function createRecoveryAuthorizationAdapter(attestAuthorization, dependencies = 
   if (typeof attestAuthorization !== 'function') throw new Error('recovery-host-attestation-required');
   return require('./forge-recovery-authority').createRecoveryAuthority({ ...dependencies, attestAuthorization });
 }
-module.exports = { START, END, contract, renderBlock, renderEntryBlock, project, sync, mergePendingQuestions, resolvePendingQuestions, persistQuestionState, QUESTION_ROUND_OUTCOMES, recordQuestionRound, boundedRoundState, createRecoveryAuthorizationAdapter };
+module.exports = { START, END, contract, renderBlock, renderEntryBlock, project, sync, mergePendingQuestions, resolvePendingQuestions, persistQuestionState,
+  QUESTION_ROUND_OUTCOMES, QUESTION_ANSWER_SOURCES, validQuestionAnswerEvidence, answeredQuestionRounds, recordQuestionRound, boundedRoundState, createRecoveryAuthorizationAdapter };

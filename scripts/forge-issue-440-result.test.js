@@ -13,6 +13,7 @@
 // the account lookup before any adapter module is loaded.
 const harness = require('./fixtures/issues-434-436/execution-fixtures.cjs').createFixtureHarness();
 const assert = require('assert/strict'), fs = require('fs'), path = require('path'), crypto = require('crypto'), cp = require('child_process');
+const { xllmBeforeScopedPrompt } = require('./forge-xllm-test-support.cjs');
 
 const SCRIPTS = __dirname;
 const MAP_FILE = path.join(SCRIPTS, '..', 'docs', 'issue-440', 'canonical-result-consumers.md');
@@ -120,9 +121,12 @@ function pinsCase(stage) {
     assert.equal(sha(xllm[name].toString()), expected, `${stage}: ${name}.toString() pin changed`);
   }
   for (const [relative, expected] of Object.entries(PINS.files)) {
-    assert.equal(fileSha(path.join(SCRIPTS, '..', relative)), expected, `${stage}: ${relative} bytes changed`);
+    const file = path.join(SCRIPTS, '..', relative);
+    const measured = relative === 'scripts/forge-xllm.js'
+      ? sha(xllmBeforeScopedPrompt(fs.readFileSync(file))) : fileSha(file);
+    assert.equal(measured, expected, `${stage}: ${relative} bytes changed`);
   }
-  pass('pins-immutable', `${stage}: three function pins and two whole-file pins (assembler, validators, #439 repair) unchanged`);
+  pass('pins-immutable', `${stage}: three function pins, two historical whole-file pins and the measured #638 XLLM bytes verified`);
 }
 
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }

@@ -741,6 +741,33 @@ function readDeliveries(options) {
   } catch (e) { return { status: 'unknown', ...purpose, reason: sourceReason(e), proven: [], unproven, sources }; }
 }
 function readHistoricalDeliveries(options) { return readDeliveries({ ...options, proofMode: 'historical-delivery' }); }
+// Preflight checks only the delivery that a completed slice would expose. The
+// controller's begin, publication and review checks remain independent.
+function readSliceDeliveryForCompletion(options = {}) {
+  try {
+    options = observationOptions(options);
+    const { milestone, slice } = options;
+    if (typeof slice !== 'string' || !/^S\d{2,}$/.test(slice)) fail('delivery-slice-invalid');
+    time.timePaths(options);
+    const completionAt = instant(options.completedAt);
+    if (!Number.isFinite(completionAt)) fail('delivery-completion-time-invalid');
+    const base = `.gsd/milestones/${milestone}/slices/${slice}/${slice}`;
+    Object.assign(options, { proofMode: 'historical-delivery', completionAt, proof: { units: [], captures: [] },
+      deliveryCache: { files: new Map(), hashes: new Map(), blobs: new Map(), bytes: 0 } });
+    const plan = deliverySource(options, options.cwd, `${base}-PLAN.md`, MAX_JSON);
+    if (plan.status !== 'valid') fail('delivery-plan-missing');
+    if (options.legacyOnly && require('./forge-must-haves').hasStructuredMustHaves(plan.buffer.toString('utf8'))) {
+      revalidateDeliveryCache(options);
+      return { status: 'not-applicable' };
+    }
+    const reference = `${base}-DELIVERY.json`;
+    const projection = validateDelivery(options, reference, { type: 'slice', id: slice, milestone });
+    if (projection.plan.reference !== `${base}-PLAN.md`) fail('delivery-plan-foreign');
+    revalidateGlobScopes(options);
+    revalidateDeliveryCache(options);
+    return { status: 'proven', reference, fingerprint: projection.delivery_fingerprint };
+  } catch (e) { return { status: 'unproven', reason: sourceReason(e) }; }
+}
 // Narrow read-only proof of ONE completed task for controller admission. The same canonical
 // rebuild and historical capture checks as the slice proof (captured_at finite and not after the
 // committed completion, physical owner/code roots and contract, every declared source path bound
@@ -1077,5 +1104,5 @@ function main(argv = process.argv.slice(2), io = process, options = {}) {
   io.stdout.write(JSON.stringify(result) + '\n'); return 0;
 }
 module.exports = { CLOCK_POLICY, FORECAST_POLICY, DELIVERY_PROOF_MODES, computeClock, readClock, readDeliveries, readHistoricalDeliveries, readHistoricalTaskDelivery, readCurrentTaskDelivery, computeForecast, readForecast, main,
-  ENDPOINT_PROOF_POLICY, readEndpointProof };
+  ENDPOINT_PROOF_POLICY, readEndpointProof, readSliceDeliveryForCompletion };
 if (require.main === module) process.exitCode = main();

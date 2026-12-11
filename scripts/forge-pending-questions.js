@@ -9,7 +9,8 @@ const ids = require('./forge-ids');
 const { plainText } = require('./forge-sidecar-identity');
 const { readBoundedStableFile } = require('./forge-autonomy-sources');
 const { withOwnerLock } = require('./forge-artifact-reconciliation');
-const { mergePendingQuestions, resolvePendingQuestions, persistQuestionState, recordQuestionRound, boundedRoundState } = require('./forge-interaction');
+const { mergePendingQuestions, resolvePendingQuestions, persistQuestionState, recordQuestionRound, boundedRoundState,
+  QUESTION_ANSWER_SOURCES, validQuestionAnswerEvidence, answeredQuestionRounds } = require('./forge-interaction');
 const { CHANNELS } = require('./forge-question-channel');
 const MAX_STATE = 256 * 1024;
 function fail(reason) { throw Object.assign(new Error(reason), { code: reason }); }
@@ -80,15 +81,19 @@ function loadState(owner, hash) {
   const identity = origin.identity;
   const rebuilt = bindingIdentity(identity, identity.origin, { dispatch_id: identity.dispatch_id, fingerprint: identity.request_fingerprint, phase: identity.receipt_phase });
   if (JSON.stringify(rebuilt) !== JSON.stringify(identity) || !['owner', 'worker'].includes(identity.origin)) fail('pending-question-origin-invalid');
-  const seen = new Set();
+  const statuses = new Map();
   for (const row of state.questions) {
-    if (!row || !validCode(row.id) || seen.has(row.id) || typeof row.question !== 'string' || !row.question.trim()
+    if (!row || !validCode(row.id) || statuses.has(row.id) || typeof row.question !== 'string' || !row.question.trim()
         || !['pending', 'resolved'].includes(row.status) || row.status === 'resolved' && (typeof row.answer !== 'string' || !row.answer.trim())) fail('pending-question-state-invalid');
-    seen.add(row.id);
+    statuses.set(row.id, row.status);
   }
+  const evidence = state.answer_evidence;
+  if (evidence !== undefined && (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)
+      || Object.entries(evidence).some(([id, proof]) => statuses.get(id) !== 'resolved'
+        || !validQuestionAnswerEvidence(proof)))) fail('pending-question-state-invalid');
   if (state.rounds !== undefined && (!Array.isArray(state.rounds) || state.rounds.length > 64
       || state.rounds.some(round => !round || !Array.isArray(round.ids) || !round.ids.length || new Set(round.ids).size !== round.ids.length
-        || round.ids.some(id => !seen.has(id) || round.outcome === 'answered' && state.questions.find(q => q.id === id).status !== 'resolved') || !CHANNELS.includes(round.channel)
+        || round.ids.some(id => !statuses.has(id) || round.outcome === 'answered' && statuses.get(id) !== 'resolved') || !CHANNELS.includes(round.channel)
         || !require('./forge-interaction').QUESTION_ROUND_OUTCOMES.includes(round.outcome)))
       || state.rounds_dropped !== undefined && (!Number.isSafeInteger(state.rounds_dropped) || state.rounds_dropped < 0)) fail('pending-question-state-invalid');
   return { ...files, identity, state, origin_bytes: originRead.buffer };
@@ -113,7 +118,9 @@ function persist(owner, identity, questions) {
     if (existing && !existing.origin_bytes.equals(Buffer.from(originBytes))) fail('pending-question-origin-mismatch');
     const rows = mergePendingQuestions(existing?.state.questions || [], questions);
     if (Buffer.byteLength(JSON.stringify({ ...(existing?.state || { schema_version: 1, identity_sha256: hash }), questions: rows })) > MAX_STATE - 32768) fail('pending-question-state-too-large');
-    if (existing && JSON.stringify(rows) === JSON.stringify(existing.state.questions)) return { identity_sha256: hash, identity, questions: rows, status: rows.some(q => q.status === 'pending') ? 'pending' : 'resolved' };
+    const result = { identity_sha256: hash, identity, questions: rows,
+      status: rows.some(q => q.status === 'pending') ? 'pending' : 'resolved' };
+    if (existing && JSON.stringify(rows) === JSON.stringify(existing.state.questions)) return result;
     if (!fs.existsSync(files.directory)) fs.mkdirSync(files.directory, { recursive: false });
     if (!fs.lstatSync(files.directory).isDirectory()) fail('pending-question-path-invalid');
     if (!existing && !originOnly) {
@@ -121,7 +128,7 @@ function persist(owner, identity, questions) {
       fs.writeFileSync(files.origin, originBytes, { flag: 'wx', mode: 0o600 });
     }
     persistQuestionState(files.file, identity, questions);
-    return { identity_sha256: hash, identity, questions: rows, status: rows.some(q => q.status === 'pending') ? 'pending' : 'resolved' };
+    return result;
   });
 }
 function openQuestions(options) {
@@ -179,7 +186,7 @@ function answer(options) {
     const answers = options.answers;
     if (!Array.isArray(answers) || !answers.length) fail('pending-explicit-answers-required');
     for (const row of answers) {
-      if (!row || !['user-text', 'tool-answer'].includes(row.source)) fail('pending-answer-source-invalid');
+      if (!row || !QUESTION_ANSWER_SOURCES.includes(row.source)) fail('pending-answer-source-invalid');
       if (Object.keys(row).some(key => !['id', 'answer', 'source'].includes(key))) fail('pending-answer-fields-invalid');
     }
     const channel = options.channel || 'text-fallback';
@@ -187,12 +194,19 @@ function answer(options) {
     // Validate every answer and round before either write: a partial invalid
     // request must leave all state bytes untouched.
     const resolved = resolvePendingQuestions(loaded.state.questions, answers);
-    if (Buffer.byteLength(JSON.stringify({ ...loaded.state, rounds: undefined, questions: resolved })) > MAX_STATE - 32768) fail('pending-question-state-too-large');
+    const evidence = new Map(Object.entries(loaded.state.answer_evidence || {}));
+    for (const row of answers) {
+      const proof = { source: row.source, channel };
+      if (validQuestionAnswerEvidence(proof) && !evidence.has(row.id)) evidence.set(row.id, proof);
+    }
+    const state = { ...loaded.state, questions: resolved,
+      ...(evidence.size ? { answer_evidence: Object.fromEntries(evidence) } : {}) };
+    if (Buffer.byteLength(JSON.stringify({ ...state, rounds: undefined })) > MAX_STATE - 32768) fail('pending-question-state-too-large');
     if (loaded.state.rounds_dropped !== undefined && (!Number.isSafeInteger(loaded.state.rounds_dropped) || loaded.state.rounds_dropped < 0)) fail('pending-question-round-invalid');
     const answeredRound = { ids: answers.map(row => row.id), channel, outcome: 'answered' };
     // Publish answers and bounded history together: every visible state must
     // remain readable even if execution stops immediately after publication.
-    const next = boundedRoundState({ ...loaded.state, questions: resolved }, answeredRound, MAX_STATE);
+    const next = boundedRoundState(state, answeredRound, MAX_STATE);
     require('./forge-surgical-reset').writeJsonAtomic(loaded.file, next);
     return { ok: true, identity_sha256: options.identity, pending_ids: resolved.filter(q => q.status === 'pending').map(q => q.id) };
   });
@@ -242,13 +256,29 @@ function listPendingQuestions(options = {}) {
   }
   return { ...base, empty_reason: questions.length ? null : 'no-matching-questions' };
 }
-// Planning consumes the complete canonical answer, never the status-only UI
-// projection. Filter by immutable origin, not by words found in an answer.
 function readPlanningQuestions(options = {}) {
+  return readScopedQuestions(options, false);
+}
+
+function readExecutionQuestions(options = {}) {
+  // Older execution IDs without a representable question scope retain the
+  // original prompt. They cannot acquire answers by a guessed or broader ID.
+  if (!ids.isValid(options.milestone) || ids.entityKind(options.milestone) !== 'milestone'
+      || !shortId(options.slice, 'S') || !validCode(options.task)
+      || !(/^T\d+(?:\.\d+)?$/.test(options.task) || ids.entityKind(options.task) === 'task')) {
+    return { records: [], sources: [] };
+  }
+  return readScopedQuestions(options, true);
+}
+
+// Workers consume complete canonical answers, never the status-only UI
+// projection. Filter by immutable origin, not by words found in an answer.
+function readScopedQuestions(options, execution) {
   const milestone = options.milestone, slice = options.slice ?? null;
+  const task = execution ? options.task : null, workflow = options.workflowId ?? milestone;
   if (!ids.isValid(milestone) || ids.entityKind(milestone) !== 'milestone'
       || slice !== null && !shortId(slice, 'S')) fail('planning-question-scope-invalid');
-  const empty = { schema_version: 1, milestone, slice, records: [], sources: [] };
+  const empty = { schema_version: 1, milestone, slice, ...(execution ? { task } : {}), records: [], sources: [] };
   const absolute = path.resolve(options.cwd || '.');
   noLinks(absolute);
   try {
@@ -284,19 +314,30 @@ function readPlanningQuestions(options = {}) {
     if (origin?.schema_version !== 1 || origin.identity_sha256 !== hash || digest(origin.identity) !== hash) fail('planning-question-origin-invalid');
     const identity = origin.identity;
     if (identity.milestone !== milestone) continue;
-    const match = /^(?:discuss|research|plan)-(milestone|slice)\/(.+)$/.exec(identity.unit || '');
-    if (!match || identity.task !== null) continue;
-    if (match[1] === 'milestone') {
-      if (match[2] !== milestone || identity.slice !== null) fail('planning-question-origin-invalid');
-    } else {
-      if (!shortId(match[2], 'S') || identity.slice !== match[2]) fail('planning-question-origin-invalid');
-      if (slice !== null && identity.slice !== slice) continue;
+    if (execution) {
+      if (identity.workflow_id !== null && identity.workflow_id !== workflow) continue;
+      if (identity.task !== null && (identity.task !== task || identity.slice !== slice)) continue;
+    } else if (identity.task !== null) continue;
+    const exactExecution = execution && identity.unit === `execute-task/${task}` && identity.slice === slice;
+    if (!exactExecution) {
+      const match = /^(?:discuss|research|plan)-(milestone|slice)\/(.+)$/.exec(identity.unit || '');
+      if (!match) continue;
+      if (match[1] === 'milestone') {
+        if (match[2] !== milestone || identity.slice !== null) fail('planning-question-origin-invalid');
+      } else {
+        if (!shortId(match[2], 'S') || identity.slice !== match[2]) fail('planning-question-origin-invalid');
+        if (slice !== null && identity.slice !== slice) continue;
+      }
     }
     if (++selected > 64) fail('planning-question-source-limit');
     const current = stable(files.file), loaded = loadState(owner, hash);
     if (!loaded.origin_bytes.equals(original.buffer) || digest(loaded.state) !== digest(JSON.parse(current.buffer.toString('utf8')))) fail('planning-question-source-unstable');
-    result.sources.push(original.source, current.source);
-    for (const row of loaded.state.questions) result.records.push({ identity_sha256: hash,
+    const answered = execution ? answeredQuestionRounds(loaded.state.rounds) : null;
+    const rows = execution ? loaded.state.questions.filter(row => row.status === 'resolved'
+      && ((loaded.state.answer_evidence && Object.hasOwn(loaded.state.answer_evidence, row.id)) || answered.has(row.id)))
+      : loaded.state.questions;
+    if (rows.length || !execution) result.sources.push(original.source, current.source);
+    for (const row of rows) result.records.push({ identity_sha256: hash,
       origin: loaded.identity, id: row.id, question: row.question, status: row.status,
       ...(row.status === 'resolved' ? { answer: row.answer } : {}) });
   }
@@ -344,5 +385,5 @@ function main(argv = process.argv.slice(2), io = process) {
     return refusal ? 3 : 2;
   }
 }
-module.exports = { openQuestions, handoff, answer, recordRound, continuation, listPendingQuestions, readPlanningQuestions, main };
+module.exports = { openQuestions, handoff, answer, recordRound, continuation, listPendingQuestions, readPlanningQuestions, readExecutionQuestions, main };
 if (require.main === module) process.exitCode = main();

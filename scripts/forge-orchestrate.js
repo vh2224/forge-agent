@@ -446,7 +446,13 @@ function complete(inputValue, options) {
     catch { output.details = { time: { presence: 'unknown', unknowns: ['time-presence-unrecorded'] } }; }
     return attachWorkers(output, observeWorkers(input, selected.key, key, `${key}:complete`, 'complete', options));
   } catch (cause) {
-    return attachPlanRefusal(base('complete', 'blocked', cause.code || 'completion-failed', input), cause);
+    const refused = attachPlanRefusal(base('complete', 'blocked', cause.code || 'completion-failed', input), cause);
+    if (cause.details?.delivery && ['execution-delivery-required', 'execution-resume-delivery-required'].includes(cause.code)) {
+      refused.unit = selected;
+      refused.details = { delivery: { ...cause.details.delivery,
+        next_action: 'Publish the canonical slice delivery and retry the same completion through the controller.' } };
+    }
+    return refused;
   }
 }
 function publicState(value) {

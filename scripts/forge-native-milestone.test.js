@@ -113,9 +113,16 @@ async function main() {
   if (process.argv.includes('--bounded-inputs-only')) return boundedInputs();
   const positive = fixture();
   try {
+    positive.request.workflowId = 'M902';
+    const questions = require('./forge-pending-questions');
+    const decision = questions.openQuestions({ cwd: positive.owner, unit: 'execute-task/T01',
+      milestone: 'M901', slice: 'S01', task: 'T01', workflow_id: 'M902', decision_set: 'fixture-native-execution',
+      questions: [{ id: 'owner-format', question: 'Which format should the fixture use?' }] });
+    questions.answer({ cwd: positive.owner, identity: decision.identity_sha256,
+      answers: [{ id: 'owner-format', answer: 'FRESH_NATIVE_OWNER_ANSWER_638', source: 'user-text' }] });
     const rendered = require('./forge-prompt').renderPrompt({ unitType: 'execute-task', cwd: positive.owner,
       codeDir: positive.a, milestoneId: 'M901', sliceId: 'S01', taskId: 'T01', isolationMode: 'worktree',
-      branch: 'fixture-native', autoCommit: false, unitEffort: 'high', standards: {},
+      branch: 'fixture-native', autoCommit: false, unitEffort: 'high', standards: {}, workflowId: 'M902',
       templateDir: path.resolve(__dirname, '../shared/templates/dispatch'), forgeHome: process.env.FORGE_HOME });
     const sentinel = 'SENTINEL_PRIVATE_NATIVE_PROMPT_62584';
     positive.request.prompt = rendered.prompt + '\n' + sentinel; positive.request.procedure_context = rendered.procedure_context;
@@ -127,6 +134,7 @@ async function main() {
     positive.options.invokeNative = async (...args) => {
       const prompt = args[0].message;
       effectivePrompt = prompt; invocationHash = sha(JSON.stringify(args[1]));
+      assert.equal(prompt.split('FRESH_NATIVE_OWNER_ANSWER_638').length, 2, 'only the final canonical owner packet is included');
       assert(prompt.includes(sentinel), 'actual worker still receives the exact required prompt');
       assert(prompt.includes('## Worker instructions'));
       assert(/^DELIVERY_MODE: owner-managed-worker-result$/m.test(prompt));

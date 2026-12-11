@@ -1195,7 +1195,9 @@ test('completion content demands paired owner guard and preserves earlier inconc
     '--unit complete-slice/SLICE_ID', '--gsd-dir', '--run RUN_ID', 'same real run ID, unit, owner/gsd-dir and physical CODE_DIR',
     'consumed exactly once', 'snapshot-missing/inconclusive', 'exit zero alone does not prove clean',
     'Preserve any earlier inconclusive/snapshot-missing guard result',
-    'retroactively declare it valid', 'current slice', 'its own fresh pre-dispatch snapshot']) {
+    'retroactively declare it valid', 'current slice', 'its own fresh pre-dispatch snapshot',
+    'Slice identity uses `type: slice`, `id` and `milestone`', 'planned child deliveries',
+    'physical workspace proof']) {
     assert(content.includes(clause), clause); assert(result.prompt.includes(clause), clause);
   }
   assert.doesNotMatch(content, /\bS(?:03|04)\b/, 'distributed procedure must not assert a consumer-specific slice history');

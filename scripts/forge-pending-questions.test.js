@@ -45,8 +45,21 @@ try {
   const restart = run(['--continuation', '--identity', identity]);
   assert.strictEqual(restart.status, 3); assert.deepStrictEqual(JSON.parse(restart.stdout).pending_ids, ['scope']);
   api.answer({ ...base, channel: 'codex-request-user-input', answers: [{ id: 'scope', answer: 'second', source: 'tool-answer' }] });
-  assert.strictEqual(api.continuation(base).ok, true);
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file)).rounds.map(row => row.outcome), ['closed-unanswered', 'answered', 'answered']);
+  const resolved = api.continuation(base);
+  assert.strictEqual(resolved.ok, true);
+  const saved = JSON.parse(fs.readFileSync(file));
+  assert.deepStrictEqual(saved.rounds.map(row => row.outcome), ['closed-unanswered', 'answered', 'answered']);
+  assert.deepStrictEqual(saved.questions, [
+    { ...questions[0], status: 'resolved', answer: 'first' },
+    { ...questions[1], status: 'resolved', answer: 'second' },
+  ]);
+  assert.deepStrictEqual(resolved.questions, saved.questions);
+  assert.deepStrictEqual(api.openQuestions({ cwd: owner, unit: 'execute-task/T01', milestone: 'M001', slice: 'S04', task: 'T01',
+    decision_set: 'owner-choice', questions }).questions, saved.questions);
+  assert.deepStrictEqual(saved.answer_evidence, {
+    root: { source: 'user-text', channel: 'text-fallback' },
+    scope: { source: 'tool-answer', channel: 'codex-request-user-input' },
+  });
   api.openQuestions({ cwd: owner, unit: 'execute-task/T01', milestone: 'M001', slice: 'S04', task: 'T01', decision_set: 'owner-choice', questions: [{ id: 'extra', question: 'Outra decisão?' }] });
   assert.deepStrictEqual(api.continuation(base).pending_ids, ['extra']);
   console.log('PASS owner lifecycle: immutable origin, idempotence, explicit partial answers, round history and child-process restart');

@@ -12,6 +12,7 @@ issue463SourceConsumer.validateSourceConsumer(() => {
 // it never becomes a skip. Other platforms prove the fail-closed census path.
 const assert = require('assert/strict'), fs = require('fs'), os = require('os'), path = require('path');
 const cp = require('child_process'), crypto = require('crypto');
+const { xllmBeforeScopedPrompt } = require('./forge-xllm-test-support.cjs');
 const tree = require('./forge-process-tree');
 const transition = require('./forge-recovery-transition');
 const WIN = process.platform === 'win32';
@@ -213,17 +214,23 @@ test('T1 libuv quoting executable search and effective environment tables', () =
 
 test('T0 adapters verification helpers and xllm match measured bytes', () => {
   const root = path.resolve(__dirname, '..');
+  const read = file => fs.readFileSync(path.join(root, file));
   const delta = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/issue-440/distribution-delta.json'), 'utf8'));
   for (const [file, digestValue] of Object.entries(SOURCE_PINS)) {
-    const actual = sha(file === 'scripts/forge-verification-process.js' ? require('./fixtures/issue-463/distribution.cjs').projectRead(p => fs.readFileSync(path.join(root, p)))(file) : fs.readFileSync(path.join(root, file)));
-    if (['scripts/forge-appserver-client.js', 'scripts/forge-claude-sidecar.js'].includes(file)) {
+    if (file === 'scripts/forge-xllm.js') {
+      assert.equal(sha(xllmBeforeScopedPrompt(read(file))), digestValue, file);
+    } else if (['scripts/forge-appserver-client.js', 'scripts/forge-claude-sidecar.js'].includes(file)) {
       const row = delta.files[file];
       assert.equal(row.before, digestValue, 'exact immutable adapter predecessor pin');
       const preimage = require('zlib').gunzipSync(Buffer.from(row.before_gzip_base64, 'base64'), { maxOutputLength: 4 * 1024 * 1024 });
       assert.equal(sha(preimage), digestValue, 'measured real historical adapter preimage');
-      const admittedPredecessor = require('./fixtures/issue-463/distribution.cjs').projectIssue463Read(p => fs.readFileSync(path.join(root, p)))(file);
+      const admittedPredecessor = issue463SourceConsumer.projectIssue463Read(read)(file);
       assert.equal(sha(admittedPredecessor), row.after, 'exact measured current-layer adapter predecessor');
-    } else assert.equal(actual, digestValue, file);
+    } else {
+      const measured = file === 'scripts/forge-verification-process.js'
+        ? issue463SourceConsumer.projectRead(read)(file) : read(file);
+      assert.equal(sha(measured), digestValue, file);
+    }
   }
 });
 

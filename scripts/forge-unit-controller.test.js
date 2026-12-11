@@ -995,6 +995,7 @@ function slicePlanFile(cwd, slice, ids) {
 const BLOB = 'b'.repeat(40);
 function taskDelivery(cwd, slice, task, options = {}) {
   const milestone = options.milestone || TM;
+  const codeDir = options.codeDir || cwd;
   const delivery = require('./forge-delivery.js'), unit = { type: 'task', id: task, slice, milestone }, key = delivery.unitKey(unit);
   const base = `.gsd/milestones/${milestone}/slices/${slice}/tasks/${task}`, rel = name => `${base}/${task}-${name}`, source = `src/${task}.js`;
   // bare: a genuine delivery whose plan declares no source path at all (no inventory to bind).
@@ -1004,7 +1005,7 @@ function taskDelivery(cwd, slice, task, options = {}) {
     + `    - "${task} segundo comportamento"\n  artifacts:\n    - path: "${source}"\n      provides: "${task} source"\n      min_lines: 1\n  key_links: []\nexpected_output:\n  - "${source}"\n---\n# ${task}\n`;
   writeFile(cwd, rel('PLAN.md'), planText);
   const at = options.capturedAt || new Date(TNOW).toISOString();
-  const context = { schema_version: 1, unit, plan_fingerprint: delivery.sha256(planText), code_dir: cwd, revision: 'abc123',
+  const context = { schema_version: 1, unit, plan_fingerprint: delivery.sha256(planText), code_dir: codeDir, revision: 'abc123',
     workspace: [{ path: source, hash: BLOB }], environment: 'node-test', captured_at: at };
   const checks = [{ command: 'node check.js one', exitCode: options.exitCode || 0 }, { command: 'node check.js two', exitCode: 0 }];
   writeFile(cwd, rel('VERIFY-ENVELOPE.json'), JSON.stringify({ ...context, kind: 'verification', result: { passed: !options.exitCode, checks } }));
@@ -1014,7 +1015,7 @@ function taskDelivery(cwd, slice, task, options = {}) {
     { criterion_id: `${key}:truth:1`, coverage: 'behavioral', source: { kind: 'verification', path: rel('VERIFY-ENVELOPE.json'), check_index: 1 } },
     ...(options.bare ? [] : [{ criterion_id: `${key}:artifact:0`, coverage: 'structural', source: { kind: 'artifact', path: rel('ARTIFACT-ENVELOPE.json'), row_index: 0, property: 'exists' } }])] };
   writeFile(cwd, rel('DELIVERY-INPUT.json'), JSON.stringify(input));
-  const built = delivery.buildDelivery(input, { ownerRoot: cwd, codeDir: cwd });
+  const built = delivery.buildDelivery(input, { ownerRoot: cwd, codeDir });
   if (!options.exitCode) assert.ok(built.criteria.length === (options.bare ? 2 : 3) && built.criteria.every(item => item.status === 'verificado'), JSON.stringify(built.diagnostics));
   return writeFile(cwd, rel('DELIVERY.json'), JSON.stringify(built));
 }
@@ -1633,8 +1634,10 @@ function testTaskBindingContextAndEightIdentifiers() {
   } finally { cleanup(legacy); cleanup(pending); cleanup(cwd); }
 }
 function testCrossSliceBarriersAndDuplicateTaskIds() {
-  const cwd = decidedRoot();
+  const cwd = decidedRoot(), codeDir = temp();
   try {
+    const git = spawnSync('git', ['init', '--quiet', codeDir], { encoding: 'utf8', timeout: 15000 });
+    assert.strictEqual(git.status, 0, git.stderr);
     // Checkboxes alone satisfy the roadmap-level slice guard; the task barrier asks for the real proof.
     conformantRoadmap(cwd, ['S01', 'S02']);
     assert.strictEqual(timeSelection.prepareBoundary(cwd, TM, { now: TNOW + 1000 }).status, 'allocated');
@@ -1654,7 +1657,7 @@ function testCrossSliceBarriersAndDuplicateTaskIds() {
     // S02/T01 waits for the real predecessor proof of S01/T01, never for S03/T01's.
     refusedWithoutWrites(cwd, 'execute-task/T01', 'S02-before-S01', 'time-task-dependency-pending', forSlice('S02'));
     completeTask(cwd, 'S01', 'T01', 5000);
-    taskDelivery(cwd, 'S01', 'T01');
+    taskDelivery(cwd, 'S01', 'T01', { codeDir });
     assert.strictEqual(taskProof(cwd, 'S01', 'T01'), 'proven');
     // Task proof alone is not the slice: the unchecked slice without SUMMARY still blocks the dependent slice.
     const barrierOf = (offset = 0) => assertThrowsDetails(() => explicitBegin(cwd, 'execute-task/T01', `S02-barrier-${Math.random()}`, forSlice('S02'), timeOptions(offset)), 'barrier');
@@ -1669,13 +1672,59 @@ function testCrossSliceBarriersAndDuplicateTaskIds() {
     // A genuine slice delivery without the committed complete-slice transition still blocks.
     closeSlice(cwd, 'S01', ['T01'], 0, { complete: false });
     assert.deepStrictEqual(slicesOf(barrierOf(1000)), [['S01', null, 'slice-incomplete', 'delivery-completion-missing']], 'delivery without completion');
+    const base = `.gsd/milestones/${TM}/slices/S01`, file = name => path.join(cwd, ...`${base}/${name}`.split('/'));
+    const delivery = require('./forge-delivery.js');
+    const inputFile = 'S01-DELIVERY-INPUT.json', storedFile = 'S01-DELIVERY.json';
+    const input = JSON.parse(fs.readFileSync(file(inputFile), 'utf8'));
+    const stored = JSON.parse(fs.readFileSync(file(storedFile), 'utf8'));
+    const build = value => delivery.buildDelivery(value, { ownerRoot: cwd, codeDir });
+    const publish = (value, output) => {
+      fs.writeFileSync(file(inputFile), JSON.stringify(value));
+      fs.writeFileSync(file(storedFile), JSON.stringify(output));
+    };
+    const unit = 'complete-slice/S01', key = 'close-S01';
+    const began = explicitBegin(cwd, unit, key, forSlice('S01'), timeOptions(6000));
+    const complete = () => controller.complete(cwd, { milestone: TM, unit, host_runtime: 'codex', owner_token: 'explicit-owner',
+      generation: began.generation, idempotency_key: `${key}-done`, result: { status: 'succeeded' } }, timeOptions(6500));
+    const events = fs.readFileSync(controller.eventsFile(cwd, TM));
+    const refuse = reason => {
+      const proof = require('./forge-milestone-time-clock').readSliceDeliveryForCompletion({ cwd, milestone: TM,
+        slice: 'S01', completedAt: TNOW + 6500, legacyOnly: true });
+      assert.deepStrictEqual(proof, { status: 'unproven', reason });
+      assert.throws(complete, error => error.code === 'execution-delivery-required', reason);
+      assert.strictEqual(controller.lookupRecord(cwd, 'transaction', `${key}-done`), null);
+      assert.deepStrictEqual(fs.readFileSync(controller.eventsFile(cwd, TM)), events);
+      assert.strictEqual(lease.observe(cwd, unit).lease.generation, began.generation);
+    };
+    const invalidUnit = { ...input.unit, slice: 'S01' };
+    assert.throws(() => build({ ...input, unit: invalidUnit }), /input\.unit\.slice/);
+    publish({ ...input, unit: invalidUnit }, delivery.finalizeOutput({ ...stored, unit: invalidUnit }));
+    refuse('delivery-unit-mismatch');
+    const envelope = `${base}/S01-VERIFY-ENVELOPE.json`;
+    writeFile(cwd, envelope, JSON.stringify({ schema_version: 1, kind: 'verification', unit: input.unit,
+      plan_fingerprint: input.plan_fingerprint, code_dir: codeDir, revision: 'abc123', environment: 'fixture',
+      captured_at: new Date(TNOW + 6100).toISOString(), result: { passed: true, checks: [{ command: 'node demo.js', exitCode: 0 }] } }));
+    const withOwnClaim = { ...input, additional_criteria: [{ id: 'demo', text: 'Slice demo', reference: input.plan, type: 'functional' }],
+      bindings: [{ criterion: { kind: 'additional', id: 'demo' }, coverage: 'behavioral',
+        source: { kind: 'verification', path: envelope, check_index: 0 } }] };
+    const ownClaim = build(withOwnClaim);
+    assert(ownClaim.criteria.every(item => item.status === 'verificado'), JSON.stringify(ownClaim.diagnostics));
+    publish(withOwnClaim, ownClaim);
+    refuse('delivery-current-source-binding-missing');
+    for (const empty of [null, '', ' ']) {
+      const historical = { ...input, unit: { ...input.unit, slice: empty } };
+      publish(historical, build(historical));
+      const accepted = require('./forge-milestone-time-clock').readSliceDeliveryForCompletion({ cwd, milestone: TM,
+        slice: 'S01', completedAt: TNOW + 6500, legacyOnly: true });
+      assert.strictEqual(accepted.status, 'proven', 'an empty historical alias adds no component to the unit key');
+    }
+    publish(input, stored);
     // The genuine closure: review record, verified historical slice delivery and committed complete-slice.
-    closeSlice(cwd, 'S01', ['T01'], 6000);
+    assert.strictEqual(complete().transaction.phase, 'committed');
     const later = timeOptions(9000);
     const s02Dag = () => controller.discoverInventory(cwd, TM, state.read(cwd, TM), later).slices.find(item => item.id === 'S02').task_dag;
     assert.deepStrictEqual([s02Dag().status, s02Dag().tasks[0].barrier], ['valid', []], 'closed and reviewed S01 clears the S02 barrier');
     // Negatives on the closed slice: each tamper refuses with zero writes and its typed proof, then is restored.
-    const base = `.gsd/milestones/${TM}/slices/S01`, file = name => path.join(cwd, ...`${base}/${name}`.split('/'));
     const tamperedSlice = (label, tamper, reason, proof) => {
       const names = ['S01-DELIVERY.json', 'S01-DELIVERY-INPUT.json', 'S01-PLAN.md', 'S01-REVIEW.md', 'tasks/T01/T01-DELIVERY.json'];
       const saved = Object.fromEntries(names.filter(name => fs.existsSync(file(name))).map(name => [name, fs.readFileSync(file(name))]));
@@ -1690,7 +1739,6 @@ function testCrossSliceBarriersAndDuplicateTaskIds() {
         for (const [name, bytes] of Object.entries(saved)) fs.writeFileSync(file(name), bytes);
       }
     };
-    const delivery = require('./forge-delivery.js');
     const edit = (name, change) => { const value = JSON.parse(fs.readFileSync(file(name), 'utf8')); change(value); fs.writeFileSync(file(name), JSON.stringify(value)); };
     tamperedSlice('forged slice status re-fingerprinted', () => {
       const value = JSON.parse(fs.readFileSync(file('S01-DELIVERY.json'), 'utf8')); value.diagnostics = []; value.criteria[0].note = 'forged';
@@ -1735,7 +1783,7 @@ function testCrossSliceBarriersAndDuplicateTaskIds() {
     // The admitted begin replays idempotently even after the review record disappears.
     fs.rmSync(file('S01-REVIEW.md'));
     assert.strictEqual(explicitBegin(cwd, 'execute-task/T01', 'S02-admitted', forSlice('S02'), timeOptions(12500)).reason, 'already-committed');
-  } finally { cleanup(cwd); }
+  } finally { cleanup(codeDir); cleanup(cwd); }
 }
 function testScopedSliceProofSurvivesOtherMilestone() {
   const cwd = decidedRoot(), other = 'M992';
@@ -2943,4 +2991,6 @@ if (process.argv[2] === '--discovery-reads-only') {
   assert.strictEqual(fixture.settle().status, 'interrupted-and-transferred');
 } else if (process.argv[2] === '--delivery-successor-only') {
   testCurrentDeliverySuccessorUnblocksDependencies();
+} else if (process.argv[2] === '--cross-slice-delivery-only') {
+  test('legacy slice delivery preflight and dependent tasks', testCrossSliceBarriersAndDuplicateTaskIds);
 } else main();

@@ -266,11 +266,14 @@ const resultContract = api('forge-worker-result-contract').contract('milestone-r
   })),
 }));
 function packagePrompt(request, prompt, options = {}) {
+  const milestoneExecute = request.scope !== 'standalone-task' && request.unitType === 'execute-task';
+  const promptApi = milestoneExecute ? api('forge-prompt') : null;
   // A string/flag cannot select the file-only captured channel. The same live,
   // request-bound WeakMap admission used by actual writers must be current.
   const captured = options.nativeHostAdmission !== undefined;
+  if (captured) api('forge-native-host-bridge').assertNativeAdmission(options.nativeHostAdmission,request);
+  if (promptApi && typeof prompt === 'string') prompt = promptApi.stripExecutionQuestionContext(prompt);
   if(captured){
-    api('forge-native-host-bridge').assertNativeAdmission(options.nativeHostAdmission,request);
     const checks='Claimed CODE_DIR product edits only; run plan checks.';
     if(typeof prompt!=='string'||prompt.split(checks).length!==2)fail('native-host-file-worker-prompt-shape');
     prompt=prompt.replace(checks,()=> 'Claimed CODE_DIR product edits only; the owner runs plan checks after the original tool return.');
@@ -285,7 +288,8 @@ function packagePrompt(request, prompt, options = {}) {
   const sections = standalone ? [] : inputSections(request);
   const inputs = sections.map(([label, file]) => {
     if (!file) fail('milestone-payload-input-required');
-    return '\n## ' + label + '\n' + readInput(file).toString('utf8');
+    const text = readInput(file).toString('utf8');
+    return '\n## ' + label + '\n' + (promptApi ? promptApi.escapeExecutionQuestionFrames(text) : text);
   }).join('\n');
   const plan = readInput(request.planFile).toString('utf8');
   const checked = roots.validatePlan(plan, contract);
@@ -302,10 +306,15 @@ function packagePrompt(request, prompt, options = {}) {
     prompt += '\n\n' + recovery.content.split(/(?=<!-- forge-procedure:)/)
       .filter(segment => segment.trim() && !present.has(/^<!-- forge-procedure:([^>]+) -->/.exec(segment)?.[1])).join('');
   }
-  return prompt + '\n## Execution boundaries\nPhysical CODE_DIR: ' + request.cwd
+  const packaged = prompt + '\n## Execution boundaries\nPhysical CODE_DIR: ' + request.cwd
     + '\nOwner (parent publication only): ' + contract.owner + '\nDeclared writes: ' + JSON.stringify(checked.writes)
     + (captured ? '\nDo not edit owner metadata or write any TEMP/spool response file. Return the exact native result envelope through the ORIGINAL Agent tool response. The owner retains the original capture and writes its already-admitted spool; only the owner verifies commands and publishes.' : '\nDo not edit owner metadata. Write the response only to this validated TEMP result path: ' + request.resultFile)
     + '\nVerification policy: ' + JSON.stringify(verificationPolicy(request, plan).seal) + inputs + '\n' + resultContract.instruction();
+  if (!promptApi) return packaged;
+  return promptApi.appendExecutionQuestionContext(packaged, promptApi.executionQuestionContext({
+    cwd: contract.owner, milestoneId: request.milestoneId, sliceId: request.sliceId,
+    taskId: request.taskId, workflowId: request.workflowId,
+  }));
 }
 function inputSections(request) {
   const sections = [['Plan', request.planFile], ['Context', request.contextFile]];
