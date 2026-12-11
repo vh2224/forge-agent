@@ -1711,7 +1711,7 @@ function testCrossSliceBarriersAndDuplicateTaskIds() {
     assert(ownClaim.criteria.every(item => item.status === 'verificado'), JSON.stringify(ownClaim.diagnostics));
     publish(withOwnClaim, ownClaim);
     refuse('delivery-current-source-binding-missing');
-    for (const empty of [null, '']) {
+    for (const empty of [null, '', ' ']) {
       const historical = { ...input, unit: { ...input.unit, slice: empty } };
       publish(historical, build(historical));
       const accepted = require('./forge-milestone-time-clock').readSliceDeliveryForCompletion({ cwd, milestone: TM,
