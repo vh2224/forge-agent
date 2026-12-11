@@ -240,6 +240,13 @@ async function withExecutionActivity(request, runtime, action) {
   }
   const scope = Object.freeze({
     owner, unit, generation, retainsInterruptedCustody, retainsInterruptedProducer,
+    withSuccessorStart(request, start) {
+      if (contexts.getStore() !== scope || request !== r || spawnAttempted) fail('recovery-successor-owner-window-required');
+      return windows.withMutation(owner, () => {
+        assertLive();
+        return start();
+      });
+    },
     retainedCoordinationGeneration,
     retainedAppServerProfile(cwd, writableRoots, sandbox, command) {
       if (!retainsInterruptedProducer) return null;

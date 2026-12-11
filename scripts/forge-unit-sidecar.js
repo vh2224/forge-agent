@@ -3623,6 +3623,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       .some(key => before[key] !== after[key])) fail('provisional-response-anchor-changed');
   }
   const existing = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : null;
+  const startRecoverySuccessor = runtime[START_RECOVERY_SUCCESSOR];
+  if (existing && startRecoverySuccessor) fail('recovery-successor-receipt-present');
   if (!existing && milestoneScopeMissing(r)) refuseMilestoneScope();
   const verificationIdentity = { dispatch_id: dispatchId, fingerprint, recovery_identity_sha256: recoveryIdentity(r) };
   const verificationApi = require('./forge-verify');
@@ -3935,7 +3937,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     ...(reviewPrelaunchPreparation ? { review_fix_prelaunch: reviewPrelaunchPreparation.origin } : {}),
     ...(fix ? { kind: 'review-fix', review_fix_identity: fix.brief.identity, reset_state_file: fix.stateFile,
       route_identity: routeIdentity(route, r.unitType), review_snapshot: fix.reviewSnapshot } : {}) });
-  const startedReceipt = reviewPrelaunchPreparation ? reviewPrelaunch.start(r, reviewPrelaunchPreparation, writeStarted) : writeStarted();
+  const startedReceipt = startRecoverySuccessor ? startRecoverySuccessor(r, writeStarted)
+    : reviewPrelaunchPreparation ? reviewPrelaunch.start(r, reviewPrelaunchPreparation, writeStarted) : writeStarted();
   resumedPublication = startedReceipt.resumed_publication_binding;
   await event('started', null, null, false, fix ? { boundary: loc.reviewFix.boundary, items_total: fix.items.length } : null);
   const dispatchEvent = require('./forge-dispatch-event').buildDispatchEvent({
@@ -4862,6 +4865,7 @@ function milestoneScopeMissing(request) {
 }
 
 const RETAINED_REVIEW_FIX_SUCCESSOR = Symbol('retained review-fix successor');
+const START_RECOVERY_SUCCESSOR = Symbol('start admitted recovery sidecar successor');
 function refuseMilestoneScope() {
   throw Object.assign(new Error('execution-request-scope-required'), { code: 'execution-request-scope-required', provider_called: false });
 }
@@ -5113,6 +5117,7 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
   }
   if (runtime.artifactAdvisoryReview !== undefined) fail('artifact-advisory-replay-only');
   return require('./forge-attempt-recovery').recoverAttempt({ ...recovery, request,
+    deferSidecarSuccessorReservation: true,
     reviewFixPrelaunch: reviewFixPrelaunch?.handle,
     reviewFixStopped: reviewFixPrelaunch?.stoppedHandle,
     nativeJournalFile: runtime.nativeLifecycle?.journal?.file,
@@ -5300,11 +5305,12 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
         return invoke(runtime.invokeNative);
       }
       return asSuccessor(next, () => runUnitSidecar(next, { ...runtime,
+        ...(successor?.start ? { [START_RECOVERY_SUCCESSOR]: successor.start } : {}),
         ...(reviewFixPrelaunch?.handle ? { retainedReviewFixCustody: reviewFixPrelaunch.preserveCustody === true,
           [RETAINED_REVIEW_FIX_SUCCESSOR]: reviewFixPrelaunch.preserveCustody === true } : {}),
         ...(reviewFixPrelaunch ? { assertRecoveryAuthority: assertReady } : {}),
         ...(assertReady?.enter ? { assertRecoveryReady: assertReady.enter }
-          : assertReady?.appendOwnerEvent ? { assertRecoveryReady: assertReady } : {}) }));
+          : successor?.start || assertReady?.appendOwnerEvent ? { assertRecoveryReady: assertReady } : {}) }));
     },
   });
 }

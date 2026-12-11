@@ -1443,14 +1443,21 @@ async function recoverAttempt(options) {
     if (admitted.stop) return tag(admitted.stop);
     decision.abandonment = admitted.abandonment;
   }
+  const successorDispatch = decision.abandonment?.successor_admission?.dispatch_id;
+  // The real Sidecar adapter owns an admission gate before it can write a
+  // started receipt. Reserve inside that gate so a refused window leaves the
+  // same admitted successor available with no new reservation to reconcile.
+  const deferReservation = !!successorDispatch && decision.route.worker_mode === 'sidecar'
+    && options.deferSidecarSuccessorReservation === true && typeof options.invoke === 'function';
+  const reserve = (requestHash = correction?.request_sha256 || (abandonmentFlow
+    ? session.inspect().attempts.at(-1)?.request_sha256 ?? null : state.attempts.at(-1).request_sha256)) =>
+    session.reserve(decision, requestHash,
+      !!(preSpawn || transitionGuard) && options.externalNativeHandoff === true && decision.route.worker_mode === 'native');
   let stoppedSuccessor;
   if (stopped && typeof options.invoke !== 'function') fail('review-fix-recovery-adapter-required');
-  if (!options.resumeReservation) {
+  if (!options.resumeReservation && !deferReservation) {
     assertLegacyReviewFix?.();
     verifyPrelaunch?.();
-    const reserve = () => session.reserve(decision, correction?.request_sha256 || (abandonmentFlow
-      ? session.inspect().attempts.at(-1)?.request_sha256 ?? null : state.attempts.at(-1).request_sha256),
-      !!(preSpawn || transitionGuard) && options.externalNativeHandoff === true && decision.route.worker_mode === 'native');
     if (provedOriginal) {
       const reserveWithAuthority = () => {
         if (binding) binding.adapter.readStandingAuthorization(authorizedReference);
@@ -1481,7 +1488,7 @@ async function recoverAttempt(options) {
   // sidecar route, never a remainder of a cumulative clock. Native authorization
   // validity is returned separately, never as a sidecar wait.
   preSpawn?.assertUnchanged();
-  let reservedStateHash = digest(require('fs').readFileSync(options.stateFile));
+  let reservedStateHash = deferReservation ? expectedStateHash : digest(fs.readFileSync(options.stateFile));
   const reservedRequestHash = callerRequestHash(options.request);
   const reservedRouteHash = provedOriginal ? digest(decision.route) : null;
   const checkAuthority = beforeWrite => {
@@ -1536,13 +1543,44 @@ async function recoverAttempt(options) {
       }
     };
   }
-  const successorDispatch = decision.abandonment?.successor_admission?.dispatch_id;
+  const successorRouteHash = deferReservation ? digest(decision.route) : null;
+  const startSuccessor = !deferReservation ? undefined : (successor, writeStarted) => {
+    const activity = require('./forge-protected-owner-activity');
+    activity.assertPreflightAdmission();
+    const owner = activity.currentScope();
+    if (!owner?.withSuccessorStart) fail('recovery-successor-owner-window-required');
+    return owner.withSuccessorStart(successor, () => {
+      if (decision.reservation_sha256) fail('recovery-reservation-consumed');
+      if (successor.dispatchId !== successorDispatch || digest(decision.route) !== successorRouteHash
+          || routeKey(successor.route) !== routeKey(decision.route)
+          || path.resolve(successor.recoveryStateFile) !== path.resolve(options.stateFile)
+          || digest(successor.execution_contract) !== digest(options.executionContract)) fail('recovery-successor-dispatch-invalid');
+      assertReady();
+      if (!exceptionFor(exception, session.inspect(), (options.clock || Date.now)()).routes.includes(routeKey(decision.route))) {
+        fail('recovery-exception-invalid');
+      }
+      abandonmentFlow.assertSuccessor(successorDispatch);
+      const admission = abandonmentFlow.admit();
+      if (admission.stop) fail(admission.stop.reason_code);
+      const files = require('./forge-unit-sidecar').artifactAttemptFiles(successor);
+      for (const file of [files.resultFile, files.receiptFile, `${files.resultFile}.returned.json`]) {
+        try { fs.lstatSync(file); }
+        catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+        fail('recovery-successor-receipt-present');
+      }
+      const saved = reserve(callerRequestHash(successor));
+      decision.reservation_sha256 = digest(saved.reservations.at(-1));
+      reservedStateHash = expectedStateHash;
+      return writeStarted();
+    });
+  };
   const invoke = () => {
     if (successorDispatch) abandonmentFlow.assertSuccessor(successorDispatch);
     return options.invoke(decision.route, decision.invocation, decision.sidecar_ceiling,
       assertReady, decision.reservation_sha256,
       decision.resume ? { ...decision.resume, session: resumeSession } : undefined,
-      ...(successorDispatch ? [{ dispatch_id: successorDispatch }] : stoppedSuccessor ? [{ dispatch_id: stoppedSuccessor.dispatch_id }] : []));
+      ...(successorDispatch ? [{ dispatch_id: successorDispatch, ...(startSuccessor ? { start: startSuccessor } : {}) }]
+        : stoppedSuccessor ? [{ dispatch_id: stoppedSuccessor.dispatch_id }] : []));
   };
   // The adapter repeats assertReady at the actual native callback. Do not hold
   // the publication mutex while awaiting a provider or its publication.
@@ -1558,6 +1596,7 @@ async function recoverAttempt(options) {
     }
     throw error;
   }
+  if (deferReservation && !decision.reservation_sha256) fail('recovery-reservation-required');
   // Phase one exposes only a durable reservation, never executable arguments.
   // The next phase must rebuild and validate them under fresh live authority.
   if ((preSpawn || transitionGuard) && options.externalNativeHandoff === true && !options.resumeReservation
