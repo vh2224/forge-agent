@@ -3102,6 +3102,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   let partialFixResult = false;
   let retainedReviewFixJoined = false;
   let recoveryReady = runtime.assertRecoveryReady;
+  const startRecoverySuccessor = runtime[START_RECOVERY_SUCCESSOR];
   let resumedPublication;
   let resumedTransportEntered = false;
   // Phase observer (bound below once the unit identity is validated). It only
@@ -3144,6 +3145,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       // enrolled plan-slice generation of a milestone execute-task, immediately before spawn.
       if (transport.mode === 'execute') assertExecutionPlanGeneration(r, root);
       assertResumedLaunch();
+      if (startRecoverySuccessor) runtime.assertRecoveryAuthority();
       if (r.unitType === 'review-fix' && r.reviewFixRecoveryOf !== undefined) runtime.assertRecoveryAuthority?.();
     } catch (refusal) {
       if ((admissionRefusal(refusal) || planGenerationRefusal(refusal)) && refusal.provider_called === false) packagingRefusal = refusal;
@@ -3623,7 +3625,6 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       .some(key => before[key] !== after[key])) fail('provisional-response-anchor-changed');
   }
   const existing = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : null;
-  const startRecoverySuccessor = runtime[START_RECOVERY_SUCCESSOR];
   if (existing && startRecoverySuccessor) fail('recovery-successor-receipt-present');
   if (!existing && milestoneScopeMissing(r)) refuseMilestoneScope();
   const verificationIdentity = { dispatch_id: dispatchId, fingerprint, recovery_identity_sha256: recoveryIdentity(r) };
@@ -5305,12 +5306,14 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
         return invoke(runtime.invokeNative);
       }
       return asSuccessor(next, () => runUnitSidecar(next, { ...runtime,
-        ...(successor?.start ? { [START_RECOVERY_SUCCESSOR]: successor.start } : {}),
+        ...(successor?.start ? { [START_RECOVERY_SUCCESSOR]: successor.start,
+          assertRecoveryAuthority: () => successor.assertReserved(next),
+          assertRecoveryReady: () => successor.assertReserved(next) } : {}),
         ...(reviewFixPrelaunch?.handle ? { retainedReviewFixCustody: reviewFixPrelaunch.preserveCustody === true,
           [RETAINED_REVIEW_FIX_SUCCESSOR]: reviewFixPrelaunch.preserveCustody === true } : {}),
         ...(reviewFixPrelaunch ? { assertRecoveryAuthority: assertReady } : {}),
         ...(assertReady?.enter ? { assertRecoveryReady: assertReady.enter }
-          : successor?.start || assertReady?.appendOwnerEvent ? { assertRecoveryReady: assertReady } : {}) }));
+          : assertReady?.appendOwnerEvent ? { assertRecoveryReady: assertReady } : {}) }));
     },
   });
 }

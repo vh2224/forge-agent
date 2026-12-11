@@ -1544,6 +1544,7 @@ async function recoverAttempt(options) {
     };
   }
   const successorRouteHash = deferReservation ? digest(decision.route) : null;
+  let successorRequestHash;
   const startSuccessor = !deferReservation ? undefined : (successor, writeStarted) => {
     const activity = require('./forge-protected-owner-activity');
     activity.assertPreflightAdmission();
@@ -1554,7 +1555,8 @@ async function recoverAttempt(options) {
       if (successor.dispatchId !== successorDispatch || digest(decision.route) !== successorRouteHash
           || routeKey(successor.route) !== routeKey(decision.route)
           || path.resolve(successor.recoveryStateFile) !== path.resolve(options.stateFile)
-          || digest(successor.execution_contract) !== digest(options.executionContract)) fail('recovery-successor-dispatch-invalid');
+          || digest(successor.execution_contract) !== digest(options.executionContract)
+          || digest(successor.claim) !== digest(originalAuthority.claim)) fail('recovery-successor-dispatch-invalid');
       assertReady();
       if (!exceptionFor(exception, session.inspect(), (options.clock || Date.now)()).routes.includes(routeKey(decision.route))) {
         fail('recovery-exception-invalid');
@@ -1568,18 +1570,28 @@ async function recoverAttempt(options) {
         catch (error) { if (error.code === 'ENOENT') continue; throw error; }
         fail('recovery-successor-receipt-present');
       }
-      const saved = reserve(callerRequestHash(successor));
+      successorRequestHash = callerRequestHash(successor);
+      const saved = reserve(successorRequestHash);
       decision.reservation_sha256 = digest(saved.reservations.at(-1));
       reservedStateHash = expectedStateHash;
       return writeStarted();
     });
+  };
+  const assertSuccessorReserved = !deferReservation ? undefined : successor => {
+    const owner = require('./forge-protected-owner-activity').currentScope();
+    if (!owner?.assertSuccessorWindow) fail('recovery-successor-owner-window-required');
+    owner.assertSuccessorWindow(successor);
+    if (!decision.reservation_sha256 || !successorRequestHash) fail('recovery-reservation-required');
+    if (callerRequestHash(successor) !== successorRequestHash) fail('recovery-successor-dispatch-invalid');
+    assertReady();
   };
   const invoke = () => {
     if (successorDispatch) abandonmentFlow.assertSuccessor(successorDispatch);
     return options.invoke(decision.route, decision.invocation, decision.sidecar_ceiling,
       assertReady, decision.reservation_sha256,
       decision.resume ? { ...decision.resume, session: resumeSession } : undefined,
-      ...(successorDispatch ? [{ dispatch_id: successorDispatch, ...(startSuccessor ? { start: startSuccessor } : {}) }]
+      ...(successorDispatch ? [{ dispatch_id: successorDispatch,
+        ...(startSuccessor ? { start: startSuccessor, assertReserved: assertSuccessorReserved } : {}) }]
         : stoppedSuccessor ? [{ dispatch_id: stoppedSuccessor.dispatch_id }] : []));
   };
   // The adapter repeats assertReady at the actual native callback. Do not hold

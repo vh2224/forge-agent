@@ -240,10 +240,14 @@ async function withExecutionActivity(request, runtime, action) {
   }
   const scope = Object.freeze({
     owner, unit, generation, retainsInterruptedCustody, retainsInterruptedProducer,
+    assertSuccessorWindow(request) {
+      if (contexts.getStore() !== scope || request !== r) fail('recovery-successor-owner-window-required');
+      assertLive();
+    },
     withSuccessorStart(request, start) {
-      if (contexts.getStore() !== scope || request !== r || spawnAttempted) fail('recovery-successor-owner-window-required');
       return windows.withMutation(owner, () => {
-        assertLive();
+        if (spawnAttempted) fail('protected-owner-writer-exists');
+        scope.assertSuccessorWindow(request);
         return start();
       });
     },
