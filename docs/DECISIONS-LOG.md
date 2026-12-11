@@ -1342,3 +1342,11 @@ The started receipt binds the original review admission, held claim, and strict 
 On a supported Windows Codex host, `--retain-review-fix-custody` on the unit sidecar request selects the MXC launch profile for this Claude CLI route. The signed worker receives the original model, effort and selected account after the launch environment is checked inside the sandbox. The keeper binds the suspended worker to the original review admission before release and retains the Job Object across coordinator exit. Verification waits for the Job Object to be empty.
 
 Recovery checks the original SVN and owner bytes and the live keeper. With no retained response to replay, it can record that the writer stopped while preserving the original receipt and unknown historical provider contact. After the worker was released, an authorized successor also requires the complete original snapshot over its writable SVN checkout. The successor can use a different eligible native destination under the original review cycle. Prior receipts without those original proofs retain their named refusals.
+
+## 2026-12-11 — Reserve abandonment successors after Sidecar admission (#642)
+
+An admitted Sidecar successor could hit the lease deadline before writing its start receipt. The previously saved reservation then kept the admitted dispatch pending across restarts.
+
+The Sidecar path now persists the reservation inside the admitted owner window before starting the successor. A lease refusal at window entry leaves the admitted dispatch available for a later attempt with fresh authorization, lease and recovery checks. Previously recorded reservations retain their history and still require proof of their own outcome.
+
+The regression uses the real protected window with a controlled clock. Two refused starts leave the original receipt, lease and reservation count intact. With a valid lease, the same admitted dispatch receives one reservation and one Sidecar invocation through the existing transport fixture.

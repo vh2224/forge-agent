@@ -240,6 +240,17 @@ async function withExecutionActivity(request, runtime, action) {
   }
   const scope = Object.freeze({
     owner, unit, generation, retainsInterruptedCustody, retainsInterruptedProducer,
+    assertSuccessorWindow(request) {
+      if (contexts.getStore() !== scope || request !== r) fail('recovery-successor-owner-window-required');
+      assertLive();
+    },
+    withSuccessorStart(request, start) {
+      return windows.withMutation(owner, () => {
+        if (spawnAttempted) fail('protected-owner-writer-exists');
+        scope.assertSuccessorWindow(request);
+        return start();
+      });
+    },
     retainedCoordinationGeneration,
     retainedAppServerProfile(cwd, writableRoots, sandbox, command) {
       if (!retainsInterruptedProducer) return null;
