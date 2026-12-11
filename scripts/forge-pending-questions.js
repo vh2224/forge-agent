@@ -242,13 +242,29 @@ function listPendingQuestions(options = {}) {
   }
   return { ...base, empty_reason: questions.length ? null : 'no-matching-questions' };
 }
-// Planning consumes the complete canonical answer, never the status-only UI
-// projection. Filter by immutable origin, not by words found in an answer.
 function readPlanningQuestions(options = {}) {
+  return readScopedQuestions(options, false);
+}
+
+function readExecutionQuestions(options = {}) {
+  // Older execution IDs without a representable question scope retain the
+  // original prompt. They cannot acquire answers by a guessed or broader ID.
+  if (!ids.isValid(options.milestone) || ids.entityKind(options.milestone) !== 'milestone'
+      || !shortId(options.slice, 'S') || !validCode(options.task)
+      || !(/^T\d+(?:\.\d+)?$/.test(options.task) || ids.entityKind(options.task) === 'task')) {
+    return { records: [], sources: [] };
+  }
+  return readScopedQuestions(options, true);
+}
+
+// Workers consume complete canonical answers, never the status-only UI
+// projection. Filter by immutable origin, not by words found in an answer.
+function readScopedQuestions(options, execution) {
   const milestone = options.milestone, slice = options.slice ?? null;
+  const task = execution ? options.task : null, workflow = options.workflowId ?? milestone;
   if (!ids.isValid(milestone) || ids.entityKind(milestone) !== 'milestone'
       || slice !== null && !shortId(slice, 'S')) fail('planning-question-scope-invalid');
-  const empty = { schema_version: 1, milestone, slice, records: [], sources: [] };
+  const empty = { schema_version: 1, milestone, slice, ...(execution ? { task } : {}), records: [], sources: [] };
   const absolute = path.resolve(options.cwd || '.');
   noLinks(absolute);
   try {
@@ -284,19 +300,30 @@ function readPlanningQuestions(options = {}) {
     if (origin?.schema_version !== 1 || origin.identity_sha256 !== hash || digest(origin.identity) !== hash) fail('planning-question-origin-invalid');
     const identity = origin.identity;
     if (identity.milestone !== milestone) continue;
-    const match = /^(?:discuss|research|plan)-(milestone|slice)\/(.+)$/.exec(identity.unit || '');
-    if (!match || identity.task !== null) continue;
-    if (match[1] === 'milestone') {
-      if (match[2] !== milestone || identity.slice !== null) fail('planning-question-origin-invalid');
-    } else {
-      if (!shortId(match[2], 'S') || identity.slice !== match[2]) fail('planning-question-origin-invalid');
-      if (slice !== null && identity.slice !== slice) continue;
+    if (execution) {
+      if (identity.workflow_id !== null && identity.workflow_id !== workflow) continue;
+      if (identity.task !== null && (identity.task !== task || identity.slice !== slice)) continue;
+    } else if (identity.task !== null) continue;
+    const exactExecution = execution && identity.unit === `execute-task/${task}` && identity.slice === slice;
+    if (!exactExecution) {
+      const match = /^(?:discuss|research|plan)-(milestone|slice)\/(.+)$/.exec(identity.unit || '');
+      if (!match) continue;
+      if (match[1] === 'milestone') {
+        if (match[2] !== milestone || identity.slice !== null) fail('planning-question-origin-invalid');
+      } else {
+        if (!shortId(match[2], 'S') || identity.slice !== match[2]) fail('planning-question-origin-invalid');
+        if (slice !== null && identity.slice !== slice) continue;
+      }
     }
     if (++selected > 64) fail('planning-question-source-limit');
     const current = stable(files.file), loaded = loadState(owner, hash);
     if (!loaded.origin_bytes.equals(original.buffer) || digest(loaded.state) !== digest(JSON.parse(current.buffer.toString('utf8')))) fail('planning-question-source-unstable');
-    result.sources.push(original.source, current.source);
-    for (const row of loaded.state.questions) result.records.push({ identity_sha256: hash,
+    const answered = execution ? new Set((loaded.state.rounds || [])
+      .filter(round => round.outcome === 'answered').flatMap(round => round.ids)) : null;
+    const rows = execution ? loaded.state.questions.filter(row => row.status === 'resolved' && answered.has(row.id))
+      : loaded.state.questions;
+    if (rows.length || !execution) result.sources.push(original.source, current.source);
+    for (const row of rows) result.records.push({ identity_sha256: hash,
       origin: loaded.identity, id: row.id, question: row.question, status: row.status,
       ...(row.status === 'resolved' ? { answer: row.answer } : {}) });
   }
@@ -344,5 +371,5 @@ function main(argv = process.argv.slice(2), io = process) {
     return refusal ? 3 : 2;
   }
 }
-module.exports = { openQuestions, handoff, answer, recordRound, continuation, listPendingQuestions, readPlanningQuestions, main };
+module.exports = { openQuestions, handoff, answer, recordRound, continuation, listPendingQuestions, readPlanningQuestions, readExecutionQuestions, main };
 if (require.main === module) process.exitCode = main();

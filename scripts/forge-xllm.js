@@ -951,7 +951,9 @@ function buildExecutePrompt(planText, extras) {
       '---END-RESULT---'
     );
   }
-  return prompt.join('\n');
+  const text = prompt.join('\n');
+  return extras?.executionQuestions === undefined ? text
+    : require('./forge-prompt').appendExecutionQuestionContext(text, extras.executionQuestions);
 }
 
 // SOLE sandbox gate of the adapter since M018 S05 T02 removed codexSandboxArgs (the
@@ -2556,7 +2558,8 @@ function executeContract(opts) {
     buildPrompt(extras) {
       const contextText = require('./forge-prompt').separateProcedurePrompt(extras.contextText || '', procedure,
         provenance);
-      return buildExecutePrompt(planText, { ...extras, contextText, capability: cap.capability, procedure });
+      return buildExecutePrompt(planText, { ...extras, contextText, capability: cap.capability, procedure,
+        executionQuestions: opts.executionQuestions });
     },
     schema: executeSchema,
     validate,

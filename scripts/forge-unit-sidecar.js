@@ -12,7 +12,7 @@ const { createStderrAnnouncer } = require('./forge-sidecar-identity');
 const { evaluateDispatchGuard } = require('./forge-dispatch-guard');
 const { ceilingFromRoute } = require('./forge-worker-timeout');
 const { capability } = require('./forge-transport-capabilities');
-const { renderPrompt } = require('./forge-prompt');
+const { renderPrompt, executionQuestionContext } = require('./forge-prompt');
 const { diagnostic } = require('./forge-sidecar-diagnostic');
 const memory = require('./forge-memory');
 const forgeIds = require('./forge-ids');
@@ -2616,7 +2616,8 @@ async function runNativeExecutionTransport(r, runtime, execution, options, proce
   let prompt = xllm.buildExecutePrompt(planText, {
     capability: require('./forge-must-haves').resolveCapability(planText).capability,
     constraints: r.constraints, securityText: execution.securityText,
-    contextText: execution.contextText, procedure, outputChannel: 'json-only' });
+    contextText: execution.contextText, procedure, outputChannel: 'json-only',
+    executionQuestions: options.executionQuestions });
   if (r.recoveryStateFile) {
     const recovery = require('./forge-procedure-context').loadProcedureContext({ cwd: r.cwd, phase: 'recovery',
       forgeHome: process.env.FORGE_HOME || path.resolve(__dirname, '..') });
@@ -3837,7 +3838,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   const execution = executionApi ? executionApi.prepare({ ...r, ...(nativeBinding ? { nativeInvocation: nativeBinding } : {}) }, root, cwd) : null;
   const partialContinuation = runtime.partialContinuation === undefined ? null
     : require('./forge-execution-continuation').apply(runtime.partialContinuation, r, execution);
-  let executeProcedure;
+  let executeProcedure, executeQuestions;
   if (transport.mode === 'execute') {
     executeProcedure = require('./forge-procedure-context').loadProcedureContext({ cwd,
       phase: r.scope === 'standalone-task' ? 'execute-loose-task' : 'execute-task',
@@ -3846,6 +3847,10 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       || fs.readFileSync(r.promptFile, 'utf8'), executeProcedure, r.procedure_context);
     if (r.contextFile) require('./forge-prompt').separateProcedurePrompt(fs.readFileSync(r.contextFile, 'utf8'),
       executeProcedure, r.procedure_context);
+    if (r.scope === 'milestone' && r.unitType === 'execute-task') {
+      executeQuestions = executionQuestionContext({ cwd: root,
+        milestoneId: r.milestoneId, sliceId: r.sliceId, taskId: r.taskId, workflowId: r.workflowId });
+    }
   }
   // Compose at the delivery boundary, using the physical code checkout.
   // Explicit/file prompts carry no exemption from fresh corpus validation.
@@ -4354,8 +4359,10 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       }
       finishContinuation = finishExecute;
       result = nativeExecution ? await runNativeExecutionTransport(r, runtime, execution,
-        { ...options, captureLateNativeResult: preserveReturnedResponse, recordNativeIdentity: fields => { nativeIdentity = fields; } },
-        procedure) : await xllm.runExecute({ ...options, reconcileProtectedChanges, scope: r.scope, planFile: r.planFile, securityFile: r.securityFile,
+        { ...options, executionQuestions: executeQuestions, captureLateNativeResult: preserveReturnedResponse,
+          recordNativeIdentity: fields => { nativeIdentity = fields; } },
+        procedure) : await xllm.runExecute({ ...options, executionQuestions: executeQuestions, reconcileProtectedChanges,
+        scope: r.scope, planFile: r.planFile, securityFile: r.securityFile,
         contextFile: r.contextFile, writableRoots: execution ? execution.writableRoots
           : r.execution_contract ? r.execution_contract.code_roots.filter(code =>
             require('./forge-code-roots').key(fs.realpathSync.native(code.path)) !==
