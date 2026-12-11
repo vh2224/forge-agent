@@ -696,6 +696,33 @@ async function successorBoundaries() {
     const unauthorized = await recover(f, {}, { recoveryAuthorization: undefined }).catch(error => ({ reason_code: error.code }));
     assert.notEqual(unauthorized.action, 'invoke', JSON.stringify(unauthorized)); nothingReserved('no live authority');
     assert(!stateBytes || state(f).reservations === undefined || state(f).reservations.length === 0);
+    // An admitted successor can reach the real owner window after the lease deadline.
+    // Advance only that window's clock to exercise the real refusal without editing the lease.
+    const leaseApi = require('./forge-unit-lease');
+    const open = leaseApi.openProtectedWindow;
+    const originalReceipt = fs.readFileSync(f.files.receiptFile);
+    const beforeWindow = fs.readFileSync(leaseFile);
+    let windowRefusals = 0;
+    leaseApi.openProtectedWindow = (owner, unit, token, generation, options) => {
+      assert.equal(owner, fs.realpathSync.native(f.owner));
+      assert.equal(unit, 'execute-task/T01');
+      assert.equal(generation, f.lease.generation);
+      const refused = open(owner, unit, token, generation, { ...options, now: () => leaseRecord(f).expires_at + 1 });
+      assert.deepEqual([refused.ok, refused.reason], [false, 'expired-awaiting-grace']);
+      windowRefusals++;
+      return refused;
+    };
+    try {
+      for (let retry = 0; retry < 2; retry++) {
+        const refusal = await recover(f).catch(error => ({ reason_code: error.code }));
+        assert.equal(refusal.reason_code, 'protected-owner-lease-window-refused');
+        nothingReserved('expired protected window');
+        assert(fs.readFileSync(f.files.receiptFile).equals(originalReceipt));
+        assert(fs.readFileSync(leaseFile).equals(beforeWindow));
+        assert.equal(abandon.readAbandonment({ request: f.request }).successor.dispatch_id, admittedId);
+      }
+    } finally { leaseApi.openProtectedWindow = open; }
+    assert.equal(windowRefusals, 2);
     // Live resume: exactly one reservation and one successor, both the admitted identity.
     const resumed = await recover(f);
     assert.equal(resumed.action, 'invoke', JSON.stringify(resumed)); assert.equal(f.calls, 2);
