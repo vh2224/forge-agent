@@ -64,7 +64,8 @@ async function planningScope() { return fixture(async f => {
     } else questions.answer({ cwd: f.owner, identity: current.identity_sha256, channel, answers: [answer] });
   }
   const legacy = JSON.parse(fs.readFileSync(currentStateFile, 'utf8'));
-  for (const row of legacy.questions.filter(row => row.id.startsWith('legacy-'))) delete row.answer_evidence;
+  delete legacy.answer_evidence['legacy-retained'];
+  delete legacy.answer_evidence['legacy-pruned'];
   legacy.rounds = legacy.rounds.filter(round => !round.ids.includes('legacy-pruned'));
   put(currentStateFile, JSON.stringify(legacy));
   const beforePruning = questions.readExecutionQuestions({ cwd: f.owner, milestone: 'M001', slice: 'S01', task: 'T01' });
@@ -77,8 +78,9 @@ async function planningScope() { return fixture(async f => {
   const currentState = JSON.parse(fs.readFileSync(currentStateFile, 'utf8'));
   assert.equal(currentState.rounds.length, 64);
   assert(!currentState.rounds.some(round => round.outcome === 'answered'));
-  assert.deepEqual(currentState.questions.find(row => row.id === 'legacy-retained').answer_evidence,
+  assert.deepEqual(currentState.answer_evidence['legacy-retained'],
     { source: 'legacy-answered-round', channel: 'codex-request-user-input' });
+  assert(!currentState.questions.some(row => Object.hasOwn(row, 'answer_evidence')));
   decision(f.owner, 'M001', 'execute-task/T01', 'S01', 'same-task-continuation', 'SAME_TASK_638', { task: 'T01' });
   decision(f.owner, 'M001', 'plan-slice/S01', 'S01', 'foreign-task', 'OTHER_TASK_638', { task: 'T02' });
   decision(f.owner, 'M001', 'plan-slice/S01', 'S01', 'foreign-workflow', 'OTHER_WORKFLOW_638', { workflow_id: 'M003' });
@@ -88,8 +90,11 @@ async function planningScope() { return fixture(async f => {
   const suspect = path.join(f.owner, '.gsd/forge/questions', unknown.identity_sha256 + '.json');
   const statusOnly = JSON.parse(fs.readFileSync(suspect, 'utf8'));
   const unobserved = statusOnly.questions.find(question => question.id === 'status-only');
-  Object.assign(unobserved, { status: 'resolved', answer: 'NO_ANSWER_ROUND_638',
-    answer_evidence: { source: 'tool-answer', channel: 'worker-partial' } });
+  Object.assign(unobserved, { status: 'resolved', answer: 'NO_ANSWER_ROUND_638' });
+  put(suspect, JSON.stringify({ ...statusOnly, answer_evidence: {
+    'status-only': { source: 'tool-answer', channel: 'worker-partial' },
+  } }));
+  assert.throws(() => prompt.renderPrompt({ ...options(f.owner, 'execute-task'), codeDir: f.a }), /pending-question-state-invalid/);
   put(suspect, JSON.stringify(statusOnly));
   const execution = prompt.renderPrompt({ ...options(f.owner, 'execute-task'), codeDir: f.a });
   for (const answer of ['SOURCE_432_CANONICAL', 'LOCAL_432_CANONICAL', 'CURRENT_TASK_638', 'SAME_TASK_638',

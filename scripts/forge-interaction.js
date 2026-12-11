@@ -135,17 +135,20 @@ function recordQuestionRound(file, identity, round, limit) {
 // so trim the oldest rounds (counted in rounds_dropped) or refuse before writing.
 function boundedRoundState(old, round, limit = 256 * 1024) {
   // Preserve the proof from previously retained host answers before the
-  // bounded telemetry history can evict it. A status alone cannot supply it.
+  // bounded telemetry history can evict it. Keep proof beside the identity's
+  // question rows, whose exact bytes are part of the recovery contract.
   const answered = answeredQuestionRounds(old.rounds);
-  const questions = old.questions.map(question => {
+  const evidence = new Map(Object.entries(old.answer_evidence || {}));
+  for (const question of old.questions) {
     const channel = answered.get(question.id);
-    if (!channel || question.status !== 'resolved' || validQuestionAnswerEvidence(question.answer_evidence)) return question;
-    return { ...question, answer_evidence: { source: LEGACY_QUESTION_ANSWER_SOURCE, channel } };
-  });
+    if (!channel || question.status !== 'resolved' || evidence.has(question.id)) continue;
+    evidence.set(question.id, { source: LEGACY_QUESTION_ANSWER_SOURCE, channel });
+  }
+  const state = evidence.size ? { ...old, answer_evidence: Object.fromEntries(evidence) } : old;
   let rounds = [...(old.rounds || []), { ids: [...round.ids], channel: round.channel, outcome: round.outcome }];
   let dropped = Math.max(0, rounds.length - 64);
   rounds = rounds.slice(-64);
-  const build = () => ({ ...old, questions, rounds, rounds_dropped: (old.rounds_dropped || 0) + dropped });
+  const build = () => ({ ...state, rounds, rounds_dropped: (old.rounds_dropped || 0) + dropped });
   while (Buffer.byteLength(JSON.stringify(build())) > limit) {
     if (rounds.length <= 1) throw new Error('pending-question-state-too-large');
     rounds = rounds.slice(1); dropped++;
