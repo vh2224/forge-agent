@@ -1711,6 +1711,13 @@ function testCrossSliceBarriersAndDuplicateTaskIds() {
     assert(ownClaim.criteria.every(item => item.status === 'verificado'), JSON.stringify(ownClaim.diagnostics));
     publish(withOwnClaim, ownClaim);
     refuse('delivery-current-source-binding-missing');
+    for (const empty of [null, '']) {
+      const historical = { ...input, unit: { ...input.unit, slice: empty } };
+      publish(historical, build(historical));
+      const accepted = require('./forge-milestone-time-clock').readSliceDeliveryForCompletion({ cwd, milestone: TM,
+        slice: 'S01', completedAt: TNOW + 6500, legacyOnly: true });
+      assert.strictEqual(accepted.status, 'proven', 'an empty historical alias adds no component to the unit key');
+    }
     publish(input, stored);
     // The genuine closure: review record, verified historical slice delivery and committed complete-slice.
     assert.strictEqual(complete().transaction.phase, 'committed');

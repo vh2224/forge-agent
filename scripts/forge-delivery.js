@@ -621,7 +621,7 @@ function buildDelivery(input, options = {}) {
   if (!isObject(input) || ![1, 2].includes(input.schema_version)) throw new Error('input schema_version 1 or 2 is required');
   const unit = input.unit;
   if (!unitKey(unit)) throw new Error('input.unit must contain a valid type and id');
-  if (unit.type === 'slice' && Object.hasOwn(unit, 'slice')) throw new Error('input.unit.slice must be omitted for slice delivery');
+  if (unit.type === 'slice' && unit.slice) throw new Error('input.unit.slice must be omitted for slice delivery');
   if (!nonEmpty(options.ownerRoot) || !nonEmpty(options.codeDir)) throw new Error('ownerRoot and codeDir are required');
   const [ownerRootReal, codeDirReal] = rootRealpaths([options.ownerRoot, options.codeDir]);
   const executionContract = input.schema_version === 2 ? require('./forge-code-roots').validateContract(input.execution_contract, { owner: ownerRootReal, revalidate: true }) : null;
