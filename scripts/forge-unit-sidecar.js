@@ -5015,6 +5015,7 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     }
   }
   const promptTransports = new Map();
+  const milestoneExecute = canonical.scope === 'milestone' && canonical.unitType === 'execute-task' && canonical.phase === 'execute';
   const nativeOptions = (route, { fileBacked = false } = {}) => {
     // Binding preflight uses the real task plan; the transport composes the
     // complete execution/security/context prompt after prepare.
@@ -5035,13 +5036,15 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     const rendered = !reviewPrompt && !executionPlan && !request.prompt && !request.promptFile ? renderPrompt({
       unitType: canonical.scope === 'standalone-task' && canonical.phase === 'execute' ? 'execute-loose-task' : request.unitType,
       cwd: canonical.contextRoot, codeDir: canonical.cwd, milestoneId: request.milestoneId, sliceId: request.sliceId,
-      taskId: request.taskId, description: request.description, unitEffort: route.effort, autoCommit: false }) : null;
+      taskId: request.taskId, workflowId: canonical.workflowId, description: request.description,
+      unitEffort: route.effort, autoCommit: false }, { deferExecutionQuestions: milestoneExecute }) : null;
     let prompt = reviewPrompt || executionPlan || request.prompt || (request.promptFile ? fs.readFileSync(request.promptFile, 'utf8') : rendered.prompt);
+    const promptApi = require('./forge-prompt');
     const procedure = require('./forge-procedure-context').loadProcedureContext({ cwd: canonical.cwd,
       phase: canonical.scope === 'standalone-task' && canonical.phase === 'execute' ? 'execute-loose-task' : request.unitType,
       forgeHome: process.env.FORGE_HOME || path.resolve(__dirname, '..') });
-    prompt = require('./forge-prompt').composeProcedurePrompt(prompt, procedure,
-      rendered ? rendered.procedure_context : request.procedure_context);
+    prompt = promptApi.composeProcedurePrompt(prompt, procedure,
+      rendered ? rendered.procedure_context : request.procedure_context, { stripExecutionQuestions: milestoneExecute });
     // The recovered worker receives recovery obligations too. Fresh loader
     // segments are instructions; shared dependencies already present stay once.
     const present = new Set(procedure.modules.map(module => module.id));
@@ -5056,6 +5059,11 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
       if (seed && !seed.ok) fail(seed.reason_code);
       const successor = finalRequest(route);
       prompt = asSuccessorSync(successor, () => deliveryHelper.packagePrompt(successor, prompt, { nativeInvocation: seed }));
+    } else if (milestoneExecute) {
+      prompt = promptApi.appendExecutionQuestionContext(prompt, promptApi.executionQuestionContext({
+        cwd: canonical.contextRoot, milestoneId: canonical.milestoneId, sliceId: canonical.sliceId,
+        taskId: canonical.taskId, workflowId: canonical.workflowId,
+      }));
     }
     let transport = null;
     if (deliveryHelper && (fileBacked || retainedFileTransport || request.nativePromptFile || recovery.transitions?.some(row => row.type === 'uninvoked-native-repackage'))) {

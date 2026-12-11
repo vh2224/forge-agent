@@ -126,10 +126,14 @@ async function runFresh(options) {
   const inputPins = new Map(inputFiles.map(file => [file, crypto.createHash('sha256').update(delivery.readInput(file)).digest('hex')]));
   const procedure = require('./forge-procedure-context').loadProcedureContext({ cwd: request.cwd,
     phase: 'execute-task', forgeHome: process.env.FORGE_HOME || path.resolve(__dirname, '..') });
-  const packaged = delivery.packagePrompt(request, request.prompt || invocationOptions.prompt || '', { nativeInvocation: preflight,
+  const promptApi = require('./forge-prompt');
+  const seed = promptApi.composeProcedurePrompt(request.prompt || invocationOptions.prompt || '', procedure,
+    options.procedureContext || request.procedure_context, { stripExecutionQuestions: true });
+  const packaged = delivery.packagePrompt(request, seed, { nativeInvocation: preflight,
     ...(options.nativeHostAdmission === undefined ? {} : { nativeHostAdmission: options.nativeHostAdmission }) });
-  const prompt = require('./forge-prompt').composeProcedurePrompt(packaged, procedure,
-    options.procedureContext || request.procedure_context);
+  const { content: procedureContent, ...procedureMetadata } = procedure;
+  if (!packaged.includes(procedureContent)) fail('procedure-composition-inconsistent');
+  const prompt = promptApi.composeProcedurePrompt(packaged, procedure, procedureMetadata);
   const effectiveInvocation = { ...invocationOptions, prompt, promptContext: prompt };
   const binding = native.buildNativeInvocation(effectiveInvocation);
   if (!binding.ok) fail(binding.reason_code);

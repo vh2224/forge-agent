@@ -73,6 +73,13 @@ function statePaths(owner, hash) {
   const directory = path.join(owner, '.gsd/forge/questions');
   return { directory, file: path.join(directory, `${hash}.json`), origin: path.join(directory, `${hash}.origin.json`) };
 }
+function validAnswerEvidence(value) {
+  return value && Object.keys(value).length === 2 && (
+    value.source === 'user-text' && value.channel === 'text-fallback'
+    || value.source === 'tool-answer' && CHANNELS.includes(value.channel)
+      && !['text-fallback', 'worker-partial'].includes(value.channel)
+  );
+}
 function loadState(owner, hash) {
   const files = statePaths(owner, hash), originRead = readJson(files.origin, MAX_STATE, true), origin = originRead.value, state = readJson(files.file);
   if (origin?.schema_version !== 1 || !origin.identity || origin.identity_sha256 !== hash || digest(origin.identity) !== hash
@@ -187,6 +194,12 @@ function answer(options) {
     // Validate every answer and round before either write: a partial invalid
     // request must leave all state bytes untouched.
     const resolved = resolvePendingQuestions(loaded.state.questions, answers);
+    for (const row of answers) {
+      const evidence = { source: row.source, channel };
+      if (!validAnswerEvidence(evidence)) continue;
+      const question = resolved.find(q => q.id === row.id);
+      if (!validAnswerEvidence(question.answer_evidence)) question.answer_evidence = evidence;
+    }
     if (Buffer.byteLength(JSON.stringify({ ...loaded.state, rounds: undefined, questions: resolved })) > MAX_STATE - 32768) fail('pending-question-state-too-large');
     if (loaded.state.rounds_dropped !== undefined && (!Number.isSafeInteger(loaded.state.rounds_dropped) || loaded.state.rounds_dropped < 0)) fail('pending-question-round-invalid');
     const answeredRound = { ids: answers.map(row => row.id), channel, outcome: 'answered' };
@@ -320,7 +333,8 @@ function readScopedQuestions(options, execution) {
     if (!loaded.origin_bytes.equals(original.buffer) || digest(loaded.state) !== digest(JSON.parse(current.buffer.toString('utf8')))) fail('planning-question-source-unstable');
     const answered = execution ? new Set((loaded.state.rounds || [])
       .filter(round => round.outcome === 'answered').flatMap(round => round.ids)) : null;
-    const rows = execution ? loaded.state.questions.filter(row => row.status === 'resolved' && answered.has(row.id))
+    const rows = execution ? loaded.state.questions.filter(row => row.status === 'resolved'
+      && (validAnswerEvidence(row.answer_evidence) || answered.has(row.id)))
       : loaded.state.questions;
     if (rows.length || !execution) result.sources.push(original.source, current.source);
     for (const row of rows) result.records.push({ identity_sha256: hash,
