@@ -156,6 +156,93 @@ async function resumedNativePublication(staleDelivery = false) {
   }
 }
 
+async function resumedNativeSlicePublication(host) {
+  const loop = require('./forge-loop-controller'), state = require('./forge-state');
+  const controller = require('./forge-unit-controller'), lease = require('./forge-unit-lease');
+  const delivery = require('./forge-delivery'), fixture = require('./fixtures/completion-delivery.cjs');
+  const adapter = require('./forge-long-workflow-adapter');
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'forge-native-resumed-slice-')));
+  const agent = host === 'claude' ? agentFixture('forge-completer', 'medium') : null;
+  const milestone = 'M-20261211000000-resumed-slice', slice = 'S01';
+  const unit = 'complete-slice/S01', workflowId = 'resumed-native-slice';
+  const project = `.gsd/milestones/${milestone}/slices/${slice}`;
+  const plan = `${project}/${slice}-PLAN.md`;
+  const planText = '# S01: Fixture slice\n\n## Tasks\n\n- [x] **T01**: Fixture task\n';
+  const input = { cwd, milestone, workflow_id: workflowId, owner_token: 'fixture-owner' };
+  const options = { prefsReader: () => ({ ok: true, prefs: { workflow: { skip_discuss: true, skip_research: true } } }),
+    inventoryReader: () => ({ roadmap_exists: true, context_exists: true, research_exists: true,
+      slices: [{ id: slice, checked: false, plan_exists: true, research_exists: true, tasks: [] }] }) };
+  const command = (name, snapshot, extra = {}, overrides = {}) =>
+    adapter.invoke(host, 'step', name, { ...input, ...extra }, snapshot, { ...options, ...overrides }).result;
+  try {
+    const child = fixture.publish(cwd, { milestone, slice });
+    const references = { [plan]: planText, [`${project}/S01-REVIEW.md`]: '# Review\nCompleted fixture review.\n' };
+    for (const [reference, bytes] of Object.entries(references)) fs.writeFileSync(path.join(cwd, reference), bytes);
+    state.write(cwd, { milestone, phase: 'idle', active_slice: slice });
+    const next = command('next', loop.create({ mode: 'step', workflow_id: workflowId, host_runtime: host }));
+    assert.equal(next.unit?.key, unit, JSON.stringify(next));
+    const paused = command('pause', next.snapshot);
+    assert.equal(paused.lifecycle, 'paused', JSON.stringify(paused));
+    const resumed = command('resume', paused.snapshot, { resume_intent: 'execute' });
+    assert.equal(resumed.outcome, 'dispatch_required', JSON.stringify(resumed));
+    const resumedPublication = resumed.controller_result.details.resumed_publication;
+    const key = resumed.controller_result.details.transaction.idempotency_key;
+    assert.equal(resumedPublication?.idempotency_key, key);
+    const before = command('complete', resumed.snapshot, { result: { status: 'done' } });
+    assert.equal(before.reason_code, 'execution-resume-delivery-required');
+    assert(lease.observe(cwd, unit).lease);
+    assert.equal(controller.lookupRecord(cwd, 'transaction', key + ':complete'), null);
+    const genuine = await invokeNative({
+      hostRuntime: host, agentType: 'forge-completer', prompt: 'Complete the isolated fixture slice.',
+      resolvedDispatch: host === 'codex' ? dispatch('gpt-6-luna', 'medium', host) : dispatch('claude-sonnet-5', 'medium', host, 'sonnet'),
+      activeCapabilities: host === 'codex' ? codexCapabilities : claudeCapabilities,
+      ...(agent ? { effortBinding: { transport: 'agent-frontmatter', agentType: 'forge-completer',
+        agentPath: agent.filename, sourceFingerprint: agent.fingerprint } } : {}),
+      milestoneTimeContext: { cwd, milestone, unit }, resumedPublication,
+      telemetryIdentity: { cwd, contextRoot: cwd, scope: 'milestone', milestoneId: milestone,
+        sliceId: slice, unitType: 'complete-slice', workflowId, dispatchId: 'fixture-native-slice' },
+    }, () => {
+      const report = { schema_version: 1, unit: { type: 'slice', id: slice, milestone },
+        plan, plan_fingerprint: delivery.sha256(planText), bindings: [],
+        expected_children: [{ unit: child.unit, delivery: `${child.base}/T01-DELIVERY.json` }],
+        facts: { review: { status: 'completed', reference: 'S01-REVIEW.md' } } };
+      const built = delivery.buildDelivery(report, { ownerRoot: cwd, codeDir: cwd });
+      assert(built.criteria.length && built.criteria.every(item => item.status === 'verificado'));
+      for (const [file, content] of Object.entries({
+        'S01-DELIVERY-INPUT.json': JSON.stringify(report), 'S01-DELIVERY.json': JSON.stringify(built),
+        'S01-SUMMARY.md': '# Slice summary\n', 'S01-UAT.md': '# Slice UAT\n',
+      })) fs.writeFileSync(path.join(cwd, project, file), content);
+      return { status: 'done', finalText: '---GSD-WORKER-RESULT---\nstatus: done\nsummary: Slice fixture\n---END-RESULT---' };
+    });
+    assert.equal(genuine.ok, true, JSON.stringify(genuine));
+
+    const done = { result: { status: 'done' } };
+    const interrupted = command('complete', resumed.snapshot, done, { failpoint: stage => stage === 'after-intent' });
+    assert.notEqual(interrupted.outcome, 'completed');
+    const completeKey = key + ':complete';
+    assert.equal(controller.lookupRecord(cwd, 'transaction', completeKey)?.phase, 'intent');
+    const childDelivery = path.join(cwd, child.base, 'T01-DELIVERY.json');
+    const childBytes = fs.readFileSync(childDelivery);
+    fs.writeFileSync(childDelivery, '{}');
+    const refused = command('complete', resumed.snapshot, done);
+    assert.equal(refused.reason_code, 'execution-resume-delivery-required');
+    assert.equal(controller.lookupRecord(cwd, 'transaction', completeKey).phase, 'intent');
+    assert(lease.observe(cwd, unit).lease);
+    fs.writeFileSync(childDelivery, childBytes);
+    const complete = command('complete', resumed.snapshot, done);
+    assert.equal(complete.outcome, 'completed', JSON.stringify(complete));
+    const tx = controller.lookupRecord(cwd, 'transaction', completeKey);
+    assert.equal(tx.result.resumed_publication.begin_key, key);
+    assert.equal(tx.result.resumed_publication.dispatch_id, 'fixture-native-slice');
+    assert.equal(tx.result.resumed_publication.artifacts.length, 4);
+    assert.equal(lease.observe(cwd, unit).lease, null);
+    console.log(`PASS ${host} resumed slice requires exact supervised publication before completion`);
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    if (agent) fs.rmSync(agent.dir, { recursive: true, force: true });
+  }
+}
+
 function boundedAgentSourceObservations() {
   const f=agentFixture('forge-reviewer','medium'),saved={open:fs.openSync,read:fs.readSync,readFile:fs.readFileSync};
   const input={agentType:'forge-reviewer',agentPath:f.filename,sourceFingerprint:f.fingerprint},limit=1024*1024;
@@ -191,6 +278,8 @@ async function osDiagnosticFailureCases() {
 async function main() {
   await resumedNativePublication(true);
   await resumedNativePublication();
+  await resumedNativeSlicePublication('codex');
+  await resumedNativeSlicePublication('claude');
   await osDiagnosticFailureCases();
   // These are forgery negatives, not a live-host positive. The actual positive
   // requires the original Bridge/Profile/Hook flow and cannot be minted here.
@@ -1006,7 +1095,11 @@ async function main() {
   process.stdout.write('forge-native-invocation: ok\n');
 }
 
-if(process.argv[2]==='--bounded-agent-source-only')Promise.resolve().then(()=>boundedAgentSourceObservations()).then(()=>osDiagnosticFailureCases()).catch(error=>{console.error(error.code||'bounded-os-diagnostic-fixture-failed');process.exitCode=1;});
+if (process.argv[2] === '--resumed-slice-only') {
+  resumedNativeSlicePublication('codex').then(() => resumedNativeSlicePublication('claude'))
+    .catch(error => { console.error(error); process.exitCode = 1; });
+}
+else if(process.argv[2]==='--bounded-agent-source-only')Promise.resolve().then(()=>boundedAgentSourceObservations()).then(()=>osDiagnosticFailureCases()).catch(error=>{console.error(error.code||'bounded-os-diagnostic-fixture-failed');process.exitCode=1;});
 else main().catch((error) => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exit(1);

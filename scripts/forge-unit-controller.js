@@ -777,6 +777,17 @@ function readTimeOptions(cwd, milestone, options) {
   return timeSelection.readSelectionState(cwd, milestone, code ? { code } : {});
 }
 function taskDagApplies(state) { return state?.status === 'decided' && !!state.contract; }
+function assertCompletableSlice(cwd, milestone, unit, completedAt, resumedPublication, options) {
+  if (unit.type !== 'complete-slice' || (!resumedPublication && !taskDagApplies(readTimeOptions(cwd, milestone, options)))) return;
+  const proof = require('./forge-milestone-time-clock').readSliceDeliveryForCompletion({
+    cwd, milestone, slice: unit.id, completedAt, legacyOnly: !resumedPublication,
+  });
+  if (proof.status === 'proven' || (!resumedPublication && proof.status === 'not-applicable')) return;
+  const code = resumedPublication ? 'execution-resume-delivery-required' : 'execution-delivery-required';
+  throw new ControllerError(code, 'canonical slice delivery is unproven', {
+    delivery: { status: 'unproven', reason: proof.reason || 'slice-delivery-unproven' },
+  });
+}
 function taskPlanFile(cwd, milestone, slice, task) {
   return path.join(cwd, '.gsd', 'milestones', milestone, 'slices', slice, 'tasks', task, `${task}-PLAN.md`);
 }
@@ -1405,7 +1416,7 @@ function resumedPause(cwd, input, unit, options) {
     const live = inspectSettledAttempt(cwd, origin.begin, options, ['partial', 'blocked'], false);
     if (!live || sha(live) !== sha(paused.result.output.partial_attempt)) throw new ControllerError('attempt-evidence-changed', 'paused attempt changed before resume');
   }
-  const observesPublication = origin.kind === 'dispatch' && !['execute-task', 'complete-slice'].includes(unit.type)
+  const observesPublication = origin.kind === 'dispatch' && unit.type !== 'execute-task'
     && (!origin.begin.resumed_pause || origin.begin.resumed_pause.publication_required);
   return { key: paused.idempotency_key, checksum: sha(paused),
     begin_key: origin.begin.idempotency_key, begin_checksum: sha(origin.begin),
@@ -1793,6 +1804,9 @@ function runTransaction(cwd, transaction, ownerToken, generation, options, sessi
         || sha(proveResumedPublication(cwd, begin)) !== sha(publication)) {
       throw new ControllerError('execution-resume-delivery-required', 'owner publication changed after completion intent');
     }
+  }
+  if (publication && transaction.action === 'complete' && transaction.result?.status === 'succeeded') {
+    assertCompletableSlice(cwd, transaction.milestone, transaction.unit, transaction.created_at, publication, options);
   }
   // Issue 343 U0d: an uncommitted plan-slice intent (new or recovered by resume) proves its
   // saved evidence before anything is published or republished; committed history above never is.
@@ -2243,7 +2257,9 @@ function transitionInside(cwd, request, options, verifiedPartial = false) {
   const planValidationRecord = success && unit.type === 'plan-slice'
     ? admitPlanCompletion(cwd, opaque(input.milestone, 'milestone', true), unit, generation, ownerToken, hostRuntime, options) : null;
   if (planValidationRecord) fail(options, 'after-plan-validation');
-  const transaction = makeTransaction(cwd, input, action, unit, key, ownerToken, generation, hostRuntime, nowOf(options),
+  const completedAt = nowOf(options);
+  if (success) assertCompletableSlice(cwd, input.milestone, unit, completedAt, resumedPublication, options);
+  const transaction = makeTransaction(cwd, input, action, unit, key, ownerToken, generation, hostRuntime, completedAt,
     { planValidation: planValidationRecord, resumedPublication });
   if (options && options.batchTerminalState) transaction.after.prepared_state = clone(options.batchTerminalState);
   saveTransaction(cwd, transaction, nowOf(options), options);

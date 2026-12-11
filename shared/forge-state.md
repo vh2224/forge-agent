@@ -665,16 +665,19 @@ Only the later canonical `complete` call may finish that resumed task, after a
 genuine task delivery with complete independently captured source/verification
 evidence from the resumed begin. A claimed `status: done`, missing/invalid delivery
 or a capture from before that begin returns `execution-resume-delivery-required`.
-An ordinary resumed research, planning, estimate or milestone completion
-dispatch uses the normal CLI completion after owner publication. Carry the
+An ordinary resumed research, planning, estimate, slice completion or milestone
+completion dispatch uses the normal CLI completion after owner publication. Carry the
 resumed decision's `details.resumed_publication` as `resumedPublication` to the
 publisher. Its selected BEGIN key, checksum and lease generation must match the
 held entry at launch. One publisher owns that BEGIN and binds its terminal
 result and validated artifacts to the lease, workflow and dispatch. An ordinary
 pause with a registered publisher requires verified terminal publication. A
 possible writer requires the measured partial or failure path. The controller
-reads the current publication before committing. A resumed slice completion and any partial worker lineage retain the
-live stopped-writer and root reconciliation proofs. Committed completion replay
+reads the current publication before committing. Resumed slice completion also
+rebuilds the canonical slice delivery and child evidence inside the completion
+transaction. A slice BEGIN already open without publication enrollment and any
+partial worker lineage retain the live stopped-writer and root reconciliation
+proofs. Committed completion replay
 retains its historical evidence. Responses apply to durable question pauses,
 and partial attempts still require resolution of outstanding questions.
 

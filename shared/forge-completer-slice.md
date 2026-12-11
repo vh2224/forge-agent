@@ -431,8 +431,9 @@ for the actual step-3 gate result and retain the exact step-1.8 verifier result 
 Create `{S##}-DELIVERY-INPUT.json` beside the SUMMARY with:
 
 - the slice plan and its exact SHA-256;
-- `schema_version: 1` with captured v1 envelopes for a legacy prose S-PLAN; structured execution plans retain schema2 validation;
-- explicit bindings for slice-owned criteria only;
+- the slice identity `{ "type": "slice", "id": "{S##}", "milestone": "{M###}" }` (the `slice` field belongs to child task identities);
+- `schema_version: 1` for legacy prose S-PLAN aggregation; structured execution plans retain schema2 validation;
+- explicit bindings for genuine slice-owned criteria, backed by contemporaneous captures with the required physical workspace proof. A legacy prose slice with no independent formal criteria takes its proof from the expected child deliveries. Keep advisory or documentary checks in SUMMARY/UAT and leave genuine unproved criteria pending;
 - `expected_children` listing every task in the slice and its complete `T##-DELIVERY.json`,
   including expected children whose delivery is missing;
 - independent implementation, CI, review, merge, installation and human-acceptance facts.
