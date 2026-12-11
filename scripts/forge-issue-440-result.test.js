@@ -13,6 +13,7 @@
 // the account lookup before any adapter module is loaded.
 const harness = require('./fixtures/issues-434-436/execution-fixtures.cjs').createFixtureHarness();
 const assert = require('assert/strict'), fs = require('fs'), path = require('path'), crypto = require('crypto'), cp = require('child_process');
+const { xllmBeforeScopedPrompt } = require('./fixtures/issue-440/xllm-scoped-prompt.cjs');
 
 const SCRIPTS = __dirname;
 const MAP_FILE = path.join(SCRIPTS, '..', 'docs', 'issue-440', 'canonical-result-consumers.md');
@@ -31,26 +32,6 @@ const PINS = Object.freeze({
     'scripts/forge-sidecar-verification-repair.js': 'e038eb7082f080b120df8a6e5578d45a8ffceae799cb0508f522da8c49c71425',
   }),
 });
-// #638 adds only two prompt-assembly hunks. Pin the live bytes and reverse
-// those exact hunks to check the original whole-file #440 pin.
-const SCOPED_EXECUTION_PROMPT_SHA256 = '92ca29eba28e167f2feadb7358e265cffeb135a5e4a701ae1a187f42c0474257';
-const SCOPED_EXECUTION_PROMPT_HUNKS = [
-  {
-    current: [
-      "  const text = prompt.join('\\n');",
-      '  return extras?.executionQuestions === undefined ? text',
-      "    : require('./forge-prompt').appendExecutionQuestionContext(text, extras.executionQuestions);",
-    ].join('\n'),
-    historical: "  return prompt.join('\\n');",
-  },
-  {
-    current: [
-      '      return buildExecutePrompt(planText, { ...extras, contextText, capability: cap.capability, procedure,',
-      '        executionQuestions: opts.executionQuestions });',
-    ].join('\n'),
-    historical: '      return buildExecutePrompt(planText, { ...extras, contextText, capability: cap.capability, procedure });',
-  },
-];
 // Top-level keys of the execute result per transport (receipt and published),
 // measured on this fixture through the real entry points and frozen here. The
 // Codex publication adds only transport_telemetry (calibration commit of the
@@ -141,18 +122,9 @@ function pinsCase(stage) {
   }
   for (const [relative, expected] of Object.entries(PINS.files)) {
     const file = path.join(SCRIPTS, '..', relative);
-    if (relative !== 'scripts/forge-xllm.js') {
-      assert.equal(fileSha(file), expected, `${stage}: ${relative} bytes changed`);
-      continue;
-    }
-    const bytes = fs.readFileSync(file);
-    assert.equal(sha(bytes), SCOPED_EXECUTION_PROMPT_SHA256, `${stage}: measured #638 XLLM bytes changed`);
-    let historical = bytes.toString('utf8');
-    for (const { current, historical: before } of SCOPED_EXECUTION_PROMPT_HUNKS) {
-      assert.equal(historical.split(current).length, 2, `${stage}: exact #638 XLLM hunk must occur once`);
-      historical = historical.replace(current, before);
-    }
-    assert.equal(sha(historical), expected, `${stage}: historical ${relative} bytes changed`);
+    const measured = relative === 'scripts/forge-xllm.js'
+      ? sha(xllmBeforeScopedPrompt(fs.readFileSync(file))) : fileSha(file);
+    assert.equal(measured, expected, `${stage}: ${relative} bytes changed`);
   }
   pass('pins-immutable', `${stage}: three function pins, two historical whole-file pins and the measured #638 XLLM bytes verified`);
 }
