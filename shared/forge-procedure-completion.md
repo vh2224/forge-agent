@@ -18,6 +18,12 @@ Lint changed files when available and fix violations before completion.
 
 Write the unit DELIVERY-INPUT.json with exact plan/roadmap fingerprint, explicit
 unit-owned bindings and every expected child delivery, including absent children.
+For slice delivery, use `type: slice`, the slice ID in `id`, and its `milestone`.
+Only child task identities carry the `slice` field. For a legacy prose S-PLAN,
+use schema version 1 and aggregate the planned child deliveries. Bind a genuine
+slice-owned criterion only when contemporaneous evidence supplies the required
+physical workspace proof. Keep advisory checks in SUMMARY or UAT. Structured
+execution plans still require schema version 2.
 Run forge-delivery.js with --input, --owner-root "{WORKING_DIR}", the actual
 --code-dir and --json to produce the unit DELIVERY.json; repeat with --markdown,
 the unit's table limit and --detail-reference to that JSON. Upsert generated
