@@ -31,6 +31,26 @@ const PINS = Object.freeze({
     'scripts/forge-sidecar-verification-repair.js': 'e038eb7082f080b120df8a6e5578d45a8ffceae799cb0508f522da8c49c71425',
   }),
 });
+// #638 adds only two prompt-assembly hunks. Pin the live bytes and reverse
+// those exact hunks to check the original whole-file #440 pin.
+const SCOPED_EXECUTION_PROMPT_SHA256 = '92ca29eba28e167f2feadb7358e265cffeb135a5e4a701ae1a187f42c0474257';
+const SCOPED_EXECUTION_PROMPT_HUNKS = [
+  {
+    current: [
+      "  const text = prompt.join('\\n');",
+      '  return extras?.executionQuestions === undefined ? text',
+      "    : require('./forge-prompt').appendExecutionQuestionContext(text, extras.executionQuestions);",
+    ].join('\n'),
+    historical: "  return prompt.join('\\n');",
+  },
+  {
+    current: [
+      '      return buildExecutePrompt(planText, { ...extras, contextText, capability: cap.capability, procedure,',
+      '        executionQuestions: opts.executionQuestions });',
+    ].join('\n'),
+    historical: '      return buildExecutePrompt(planText, { ...extras, contextText, capability: cap.capability, procedure });',
+  },
+];
 // Top-level keys of the execute result per transport (receipt and published),
 // measured on this fixture through the real entry points and frozen here. The
 // Codex publication adds only transport_telemetry (calibration commit of the
@@ -120,9 +140,21 @@ function pinsCase(stage) {
     assert.equal(sha(xllm[name].toString()), expected, `${stage}: ${name}.toString() pin changed`);
   }
   for (const [relative, expected] of Object.entries(PINS.files)) {
-    assert.equal(fileSha(path.join(SCRIPTS, '..', relative)), expected, `${stage}: ${relative} bytes changed`);
+    const file = path.join(SCRIPTS, '..', relative);
+    if (relative !== 'scripts/forge-xllm.js') {
+      assert.equal(fileSha(file), expected, `${stage}: ${relative} bytes changed`);
+      continue;
+    }
+    const bytes = fs.readFileSync(file);
+    assert.equal(sha(bytes), SCOPED_EXECUTION_PROMPT_SHA256, `${stage}: measured #638 XLLM bytes changed`);
+    let historical = bytes.toString('utf8');
+    for (const { current, historical: before } of SCOPED_EXECUTION_PROMPT_HUNKS) {
+      assert.equal(historical.split(current).length, 2, `${stage}: exact #638 XLLM hunk must occur once`);
+      historical = historical.replace(current, before);
+    }
+    assert.equal(sha(historical), expected, `${stage}: historical ${relative} bytes changed`);
   }
-  pass('pins-immutable', `${stage}: three function pins and two whole-file pins (assembler, validators, #439 repair) unchanged`);
+  pass('pins-immutable', `${stage}: three function pins, two historical whole-file pins and the measured #638 XLLM bytes verified`);
 }
 
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
