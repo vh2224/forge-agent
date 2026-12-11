@@ -66,8 +66,9 @@ const withoutMeasurements=[
   'forge-interrupted-sidecar-reconciliation.test.js',
   'forge-interrupted-sidecar-recovery.test.js',
   'forge-retained-executable.test.js',
+  'forge-successor-reservation-release.test.js',
 ];
-assert.equal(currentIds.length,703);
+assert.equal(currentIds.length,704);
 assert(withoutMeasurements.every(id=>currentIds.includes(id)));
 const fullIds=currentIds.filter(id=>!withoutMeasurements.includes(id));
 assert.equal(fullIds.length,698);
