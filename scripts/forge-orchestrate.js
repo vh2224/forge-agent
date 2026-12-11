@@ -426,7 +426,25 @@ function complete(inputValue, options) {
         // Fresh restarted non-task dispatches verify their canonical owner
         // publication inside the transaction fence. Older and partial attempts
         // retain the live stopped-process and root proof below.
-        if (!begun.resumed_pause?.publication_required) forgeController.verifyCompletedAttempt(input.cwd, begun, options);
+        const liveInspectors = ['inspectAttempt', 'processProbe', 'reconcileRoots'].every(name => typeof options?.[name] === 'function');
+        if (selected.type === 'complete-slice' && !begun.resumed_pause?.publication_required && !liveInspectors) {
+          // A resumed complete-slice dispatched by the host itself (native worker) has
+          // no sidecar request/receipt to inspect. It completes only on its canonical
+          // slice delivery, re-read here and bound to THIS resumed begin.
+          const proof = forgeController.resumedPauseOrigin(input.cwd, begun) && begun.after.state.active_slice === selected.id
+            ? require('./forge-milestone-time-clock').readResumedSliceDelivery({ cwd: input.cwd, milestone: input.milestone,
+              slice: selected.id, begunAt: begun.created_at, completedAt, now: completedAt })
+            : { status: 'unproven', reason: 'resumed-origin-invalid' };
+          if (proof.status !== 'proven') {
+            const refused = base('complete', 'blocked', 'execution-resume-delivery-required', input);
+            refused.unit = selected; refused.details = { delivery: { status: 'unproven', reason: proof.reason || 'delivery-unproven',
+              next_action: 'Publish the canonical slice delivery (S##-DELIVERY-INPUT.json and S##-DELIVERY.json via forge-delivery) after the resumed begin; retain the current begin and lease.' } };
+            return refused;
+          }
+          deliveryValidation = { begin_key: key, begin_sha256: checksum(begun), proof_kind: proof.proof_kind,
+            current_source_conformity: proof.current_source_conformity, delivery_fingerprint: proof.fingerprint,
+            written: proof.written, captures: proof.captures.map(capture => ({ reference: capture.reference, sha256: capture.sha256, captured_at: capture.captured_at })) };
+        } else if (!begun.resumed_pause?.publication_required) forgeController.verifyCompletedAttempt(input.cwd, begun, options);
       } else {
       const proof = require('./forge-milestone-time-clock').readHistoricalTaskDelivery({ cwd: input.cwd, milestone: input.milestone,
         slice: begun.after.state.active_slice, task: selected.id, completedAt });

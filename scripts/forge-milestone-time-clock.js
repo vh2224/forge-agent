@@ -819,6 +819,54 @@ function readTaskDelivery(options, proofMode) {
       captures: captures.map(c => ({ reference: c.reference, sha256: c.sha256, captured_at: c.captured_at, revision: c.revision })) };
   } catch (e) { return { status: 'unproven', ...purpose, reason: sourceReason(e) }; }
 }
+// Narrow read-only proof that a RESUMED complete-slice published its canonical slice delivery
+// after the resumed begin, for a dispatch that has no sidecar request/receipt to inspect (a native
+// host worker). The same canonical historical rebuild as the slice closure (exact slice plan, every
+// expected child delivery and its captures, verified criteria) is bound to the begin by owner-
+// measured evidence only: the canonical DELIVERY and DELIVERY-INPUT files were last written at or
+// after the begin, and every slice-owned capture was captured at or after it. The caller's status,
+// SUMMARY, checkbox or JSON flags are never read. Children keep their historical captures.
+function readResumedSliceDelivery(options = {}) {
+  const purpose = { proof_kind: 'resumed-slice-delivery', current_source_conformity: 'not-evaluated', current_integrated_acceptance: 'not-evaluated' };
+  try {
+    options = observationOptions(options);
+    const { milestone, slice } = options;
+    if (typeof slice !== 'string' || !/^S\d{2,}$/.test(slice)) fail('delivery-slice-invalid');
+    time.timePaths(options);
+    const completionAt = instant(options.completedAt), beginAt = instant(options.begunAt);
+    if (!Number.isFinite(completionAt)) fail('delivery-completion-time-invalid');
+    if (!Number.isFinite(beginAt) || beginAt > completionAt) fail('delivery-begin-time-invalid');
+    Object.assign(options, { proofMode: 'historical-delivery', completionAt, proof: { units: [], captures: [] },
+      deliveryCache: { files: new Map(), hashes: new Map(), blobs: new Map(), bytes: 0 } });
+    const delivery = require('./forge-delivery');
+    const expected = { type: 'slice', id: slice, milestone }, key = delivery.unitKey(expected);
+    const base = `.gsd/milestones/${milestone}/slices/${slice}`;
+    const reference = `${base}/${slice}-DELIVERY.json`, inputReference = `${base}/${slice}-DELIVERY-INPUT.json`;
+    const input = deliverySource(options, options.cwd, inputReference, MAX_JSON, true).value;
+    if (!input) fail('delivery-missing');
+    if (input.plan !== `${base}/${slice}-PLAN.md`) fail('delivery-plan-foreign');
+    const projection = validateDelivery(options, reference, expected);
+    const stored = deliverySource(options, options.cwd, reference, MAX_JSON, true).value;
+    if (!Array.isArray(stored?.lineage) || !stored.lineage.includes(key)
+        || String(stored.plan?.reference || '').replace(/\\/g, '/') !== input.plan) fail('delivery-criteria-unproven');
+    // Begin binding: a delivery left by an earlier attempt is not this attempt's publication.
+    const written = [];
+    for (const relative of [inputReference, reference]) {
+      const stat = fs.lstatSync(safeFile(options.cwd, relative));
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail('delivery-source-invalid');
+      if (!Number.isFinite(stat.mtimeMs) || stat.mtimeMs < beginAt) fail('delivery-written-before-begin');
+      if (stat.mtimeMs > options.now) fail('delivery-capture-time-invalid');
+      written.push({ reference: relative, written_at: new Date(stat.mtimeMs).toISOString() });
+    }
+    const own = options.proof.captures.filter(c => c.unit === key);
+    if (own.some(c => instant(c.captured_at) < beginAt)) fail('delivery-capture-before-begin');
+    revalidateGlobScopes(options);
+    revalidateDeliveryCache(options);
+    return { status: 'proven', ...purpose, unit: key, reference, fingerprint: projection.delivery_fingerprint, completed_at: options.completedAt,
+      coverage: { criteria: projection.criteria.length, children: options.proof.units.length - 1, captures: options.proof.captures.length, own_captures: own.length },
+      written, captures: own.map(c => ({ reference: c.reference, sha256: c.sha256, captured_at: c.captured_at, revision: c.revision })) };
+  } catch (e) { return { status: 'unproven', ...purpose, reason: sourceReason(e) }; }
+}
 
 // Positive, read-only proof of the verified-integrated-delivery endpoint of one contracted
 // milestone. Children are aggregated historically (never compared with today's sources, so a
@@ -1076,6 +1124,6 @@ function main(argv = process.argv.slice(2), io = process, options = {}) {
   const result = { clock: readClock(input), forecast: readForecast(input) };
   io.stdout.write(JSON.stringify(result) + '\n'); return 0;
 }
-module.exports = { CLOCK_POLICY, FORECAST_POLICY, DELIVERY_PROOF_MODES, computeClock, readClock, readDeliveries, readHistoricalDeliveries, readHistoricalTaskDelivery, readCurrentTaskDelivery, computeForecast, readForecast, main,
+module.exports = { CLOCK_POLICY, FORECAST_POLICY, DELIVERY_PROOF_MODES, computeClock, readClock, readDeliveries, readHistoricalDeliveries, readHistoricalTaskDelivery, readCurrentTaskDelivery, readResumedSliceDelivery, computeForecast, readForecast, main,
   ENDPOINT_PROOF_POLICY, readEndpointProof };
 if (require.main === module) process.exitCode = main();
