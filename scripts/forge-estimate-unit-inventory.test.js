@@ -93,11 +93,14 @@ try {
     assert.strictEqual(nativeMeasurement.issue, 463);
     const currentRecovery = nativeMeasurement.files['shared/forge-procedure-recovery.md'];
     const currentExecution = nativeMeasurement.files['shared/forge-procedure-execution.md'];
+    const currentCompletion = nativeMeasurement.files['shared/forge-procedure-completion.md'];
     assert.strictEqual(currentRecovery.before, recoveryDelta.after);
     assert.strictEqual(currentExecution.before, pinned.execution);
+    assert.strictEqual(currentCompletion.before, pinned.completion);
     assert.strictEqual(currentRecovery.after, sha256(canonicalProcedureBytes(fs.readFileSync(path.join(ROOT, 'shared/forge-procedure-recovery.md')))));
     assert.strictEqual(currentExecution.after, sha256(canonicalProcedureBytes(fs.readFileSync(path.join(ROOT, 'shared/forge-procedure-execution.md')))));
-    assert.deepStrictEqual(Object.fromEntries(manifest.modules.map(item => [item.id, item.sha256])), { ...pinned, review: reviewDelta.after, recovery: currentRecovery.after, execution: currentExecution.after });
+    assert.deepStrictEqual(Object.fromEntries(manifest.modules.map(item => [item.id, item.sha256])), { ...pinned,
+      review: reviewDelta.after, recovery: currentRecovery.after, execution: currentExecution.after, completion: currentCompletion.after });
     for (const module of manifest.modules) assert.strictEqual(sha256(canonicalProcedureBytes(fs.readFileSync(path.join(ROOT, module.path)))), module.sha256, module.id);
     assert.deepStrictEqual(loadProcedureContext({ cwd: ROOT, phase: UNIT }).modules.map(item => item.id), ['core', 'planning']);
     const row = fs.readFileSync(path.join(ROOT, 'shared/forge-procedures.md'), 'utf8').split('\n').find(line => line.startsWith(`| ${UNIT} |`));

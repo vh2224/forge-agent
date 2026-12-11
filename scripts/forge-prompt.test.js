@@ -1196,7 +1196,7 @@ test('completion content demands paired owner guard and preserves earlier inconc
     'consumed exactly once', 'snapshot-missing/inconclusive', 'exit zero alone does not prove clean',
     'Preserve any earlier inconclusive/snapshot-missing guard result',
     'retroactively declare it valid', 'current slice', 'its own fresh pre-dispatch snapshot',
-    'Only child task identities carry the `slice` field', 'aggregate the planned child deliveries',
+    'Slice identity uses `type: slice`, `id` and `milestone`', 'planned child deliveries',
     'physical workspace proof']) {
     assert(content.includes(clause), clause); assert(result.prompt.includes(clause), clause);
   }

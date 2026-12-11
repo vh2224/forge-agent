@@ -99,6 +99,9 @@ function normalizedQuestions(questions) {
   if (rows.some(row => !validCode(row.id))) fail('pending-question-identity-invalid');
   return rows;
 }
+function publicQuestions(rows) {
+  return rows.map(({ answer_evidence, ...question }) => question);
+}
 function persist(owner, identity, questions) {
   const hash = digest(identity), files = statePaths(owner, hash);
   return withOwnerLock(owner, () => {
@@ -114,7 +117,9 @@ function persist(owner, identity, questions) {
     if (existing && !existing.origin_bytes.equals(Buffer.from(originBytes))) fail('pending-question-origin-mismatch');
     const rows = mergePendingQuestions(existing?.state.questions || [], questions);
     if (Buffer.byteLength(JSON.stringify({ ...(existing?.state || { schema_version: 1, identity_sha256: hash }), questions: rows })) > MAX_STATE - 32768) fail('pending-question-state-too-large');
-    if (existing && JSON.stringify(rows) === JSON.stringify(existing.state.questions)) return { identity_sha256: hash, identity, questions: rows, status: rows.some(q => q.status === 'pending') ? 'pending' : 'resolved' };
+    const result = { identity_sha256: hash, identity, questions: publicQuestions(rows),
+      status: rows.some(q => q.status === 'pending') ? 'pending' : 'resolved' };
+    if (existing && JSON.stringify(rows) === JSON.stringify(existing.state.questions)) return result;
     if (!fs.existsSync(files.directory)) fs.mkdirSync(files.directory, { recursive: false });
     if (!fs.lstatSync(files.directory).isDirectory()) fail('pending-question-path-invalid');
     if (!existing && !originOnly) {
@@ -122,7 +127,7 @@ function persist(owner, identity, questions) {
       fs.writeFileSync(files.origin, originBytes, { flag: 'wx', mode: 0o600 });
     }
     persistQuestionState(files.file, identity, questions);
-    return { identity_sha256: hash, identity, questions: rows, status: rows.some(q => q.status === 'pending') ? 'pending' : 'resolved' };
+    return result;
   });
 }
 function openQuestions(options) {
@@ -208,7 +213,7 @@ function continuation(options) {
   const owner = ownerRoot(options, true), loaded = loadState(owner, options.identity);
   const pending_ids = loaded.state.questions.filter(q => q.status === 'pending').map(q => q.id);
   return pending_ids.length ? { ok: false, reason: 'pending-questions', pending_ids }
-    : { ok: true, identity: loaded.identity, questions: loaded.state.questions };
+    : { ok: true, identity: loaded.identity, questions: publicQuestions(loaded.state.questions) };
 }
 function listPendingQuestions(options = {}) {
   const filter = options.filter;

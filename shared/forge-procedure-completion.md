@@ -2,35 +2,32 @@
 
 ## Verification and aggregation
 
-Read complete child DELIVERY.json files, including missing expected children;
-never derive criterion status from SUMMARY excerpts. Preserve open review findings.
-Run applicable verification in the actual CODE_DIR, not the owner artifact root.
-Record commands, exit codes, discovery source and total duration under Verification
-Gate. Nonzero unskipped verification blocks completion with tooling_failure.
-no-stack and disabled-by-pref mean zero commands, not tests passed.
-Capture actual gate and declared-artifact results contemporaneously with unit,
-exact plan fingerprint, code root, workspace/revision, environment and timestamp.
-Read {FORGE_SCRIPTS_DIR}/../shared/forge-delivery.md; bind each criterion/aspect to
-concrete checks/artifact rows. A global pass or empty check list proves no criterion.
-Lint changed files when available and fix violations before completion.
+Read full child DELIVERY.json files. Record missing children and open review
+findings. SUMMARY proves no criterion. Verify in actual CODE_DIR.
+Verification Gate lists commands, exits, discovery source and duration.
+Nonzero unskipped checks block with tooling_failure. no-stack and
+disabled-by-pref run no checks. Lint and fix changed files when available.
+Capture gate and artifact evidence at execution with unit, plan hash, physical
+workspace/revision, environment and timestamp. Read
+{FORGE_SCRIPTS_DIR}/../shared/forge-delivery.md. Bind criteria/aspects to concrete
+checks or artifact rows. Global passes and empty check lists prove nothing.
 
 ## Delivery and publication
 
-Write the unit DELIVERY-INPUT.json with exact plan/roadmap fingerprint, explicit
-unit-owned bindings and every expected child delivery, including absent children.
-For slice delivery, use `type: slice`, the slice ID in `id`, and its `milestone`.
-Only child task identities carry the `slice` field. For a legacy prose S-PLAN,
-use schema version 1 and aggregate the planned child deliveries. Bind a genuine
-slice-owned criterion only when contemporaneous evidence supplies the required
-physical workspace proof. Keep advisory checks in SUMMARY or UAT. Structured
-execution plans still require schema version 2.
-Run forge-delivery.js with --input, --owner-root "{WORKING_DIR}", the actual
---code-dir and --json to produce the unit DELIVERY.json; repeat with --markdown,
-the unit's table limit and --detail-reference to that JSON. Upsert generated
-## Entrega por critério; retain gap counts and detail pointer within SUMMARY limits.
-Keep implementation, CI, review, merge, installation and human acceptance as
-independent facts. Synthetic checks do not establish UAT or efficacy.
-Workers return scoped artifacts; the owner validates/publishes and checkpoints.
+In DELIVERY-INPUT.json, record the exact plan/roadmap fingerprint, unit-owned
+bindings and every expected child delivery, including absent children.
+Slice identity uses `type: slice`, `id` and `milestone`. Child task identities
+carry the `slice` field. For a legacy prose S-PLAN use schema 1 and aggregate
+planned child deliveries. Bind formal slice criteria only with contemporaneous
+physical workspace proof. Keep advisory checks in SUMMARY/UAT. Structured plans
+require schema 2.
+Use forge-delivery.js with --input, --owner-root "{WORKING_DIR}", actual --code-dir
+and --json for DELIVERY.json. Repeat with --markdown, the unit's table limit and
+--detail-reference to that JSON. Upsert ## Entrega por critério, keeping gap
+counts and the detail pointer within SUMMARY limits.
+Track implementation, CI, review, merge, installation and human acceptance
+separately. Synthetic checks prove no UAT or efficacy.
+Workers return scoped artifacts for owner validation, publication and checkpoint.
 
 ## Slice guard — owner responsibility
 
