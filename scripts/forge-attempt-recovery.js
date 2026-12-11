@@ -555,11 +555,12 @@ function createRecovery(options) {
         if ((effective ? digest(effective.chain) : digest(original)) !== provenance.chain_sha256
             || scope?.chain_sha256 && scope.chain_sha256 !== provenance.chain_sha256) fail('recovery-candidate-list-changed');
         // Keep candidate order, including a recorded admission without a reservation, in multi-member chains.
+        // A released (provably uninvoked) successor reservation never consumed its destination.
         const interruptedReceipt = original.length === 1 ? provedInterruptedReceipts.get(input) : undefined;
         const attempted = state.attempts.filter(attempt => !hostInterruptedAttempt(attempt, interruptedReceipt));
         routes = observed.routes.filter(candidate => (effective?.chain || original).some(member => member.id === (candidate.model_resolved || candidate.model)
           && member.engine === candidate.engine)
-          && ![...attempted, ...(state.reservations || [])].some(a => a.route_key === routeKey(candidate)
+          && ![...attempted, ...(state.reservations || []).filter(row => !row.released)].some(a => a.route_key === routeKey(candidate)
             || (transition || provedStopped) && (a.destination_key || a.route && transitions.destinationKey(a.route)) === transitions.destinationKey(candidate)));
         if (provedPrelaunch) routes = observed.routes.filter(candidate => routeKey(candidate) === previous.route_key);
         // Stable partition: the first compatible native candidate wins; adapter
@@ -711,6 +712,17 @@ function createRecovery(options) {
           || !/^[a-f0-9]{64}$/.test(receipt?.sha256 || '')
           || receipt.file !== row.delivery.receipt_file + '.' + receipt.sha256 + '.json') fail('recovery-delivery-receipt-invalid');
       row.delivery.receipt = JSON.parse(JSON.stringify(receipt)); save();
+    },
+    // Only an unconsumed successor reservation that provably never started is
+    // released; it stays in history, marked, and is never consumed afterwards.
+    releaseUninvokedSuccessorReservation(reservationSha, reason) {
+      const index = (state.reservations || []).findIndex(row => !row.released && digest(row) === reservationSha);
+      const saved = index >= 0 ? state.reservations[index] : null;
+      if (!saved || index !== state.reservations.length - 1 || state.phase !== 'reserved' || !saved.abandonment?.successor_dispatch_id
+          || state.attempts.some(row => row.reservation && digest(row.reservation) === reservationSha)
+          || state.continuation || typeof reason !== 'string') fail('recovery-reservation-invalid');
+      state.reservations = [...state.reservations.slice(0, index), { ...saved, released: { reason, released_at: clock() } }];
+      state.phase = 'ready'; return save();
     },
     reserve(decision, requestHash, handoffPending = false) {
       if (decision.action !== 'invoke' || state.phase !== 'ready' || state.selection?.selected !== routeKey(decision.route)) fail('recovery-reservation-invalid');
@@ -1061,6 +1073,17 @@ function createAbandonmentFlow({ options, request, inspection, session, clock })
     summary,
     // Inspection → replay of retained output (current path) → classification → abandonment.
     async prepare() {
+      // The successor's result file is derived exactly as the unit sidecar derives it;
+      // a started receipt is always written before any provider call.
+      const successorUninvoked = dispatch => {
+        const marker = typeof dispatch === 'string' ? dispatch.lastIndexOf('-recovery-') : -1;
+        if (marker <= 0 || typeof raw.resultFile !== 'string') return false;
+        const resultFile = `${raw.resultFile}.recovery-${dispatch.slice(marker + 10)}.json`;
+        const fs = require('fs'), path = require('path'), base = path.basename(resultFile);
+        let names;
+        try { names = fs.readdirSync(path.dirname(resultFile)); } catch { return false; }
+        return !names.some(name => name === base || name.startsWith(base + '.'));
+      };
       const probe = await abandon.abandonAttempt({ adapter: options.abandonment });
       if (probe.reason_code === 'abandon-adapter-required') return { action: 'stop', reason_code: probe.reason_code, provider_called: false };
       if (options.answers?.length) session.answer(options.answers);
@@ -1068,13 +1091,24 @@ function createAbandonmentFlow({ options, request, inspection, session, clock })
       const status = abandon.readAbandonment({ request: raw });
       if (status.ok && status.status === 'successor-admitted') {
         const current = session.inspect();
-        const reservation = (current.reservations || []).find(row => row.abandonment?.record_sha256 === status.abandoned?.record_sha256);
+        let reservation = (current.reservations || []).find(row => !row.released && row.abandonment?.record_sha256 === status.abandoned?.record_sha256);
         const summarized = { status: 'successor-admitted', record_sha256: status.abandoned?.record_sha256 ?? null, successor_admitted: true };
         if (reservation) {
           // A real reservation exists: never a second one. It must carry the admitted identity.
           if (reservation.abandonment?.successor_dispatch_id !== status.successor?.dispatch_id) {
             return { action: 'stop', reason_code: 'abandon-record-conflict', abandonment: summarized, provider_called: false };
           }
+          const consumed = current.attempts.some(row => row.reservation && digest(row.reservation) === digest(reservation));
+          // A reservation whose admitted successor never created its own receipt was
+          // refused before the provider (e.g. an expired lease window): nothing ran.
+          // It is released, never reused, and the same deterministic successor is
+          // admitted and reserved again below under fresh proofs.
+          if (!consumed && successorUninvoked(reservation.abandonment.successor_dispatch_id)) {
+            session.releaseUninvokedSuccessorReservation(digest(reservation), 'successor-receipt-absent');
+            reservation = null;
+          }
+        }
+        if (reservation) {
           const consumed = current.attempts.some(row => row.reservation && digest(row.reservation) === digest(reservation));
           return { action: 'stop', reason_code: consumed ? 'recovery-reservation-consumed' : 'recovery-reservation-pending',
             abandonment: summarized, reservation_sha256: digest(reservation), provider_called: false };
