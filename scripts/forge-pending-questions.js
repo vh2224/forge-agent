@@ -9,7 +9,8 @@ const ids = require('./forge-ids');
 const { plainText } = require('./forge-sidecar-identity');
 const { readBoundedStableFile } = require('./forge-autonomy-sources');
 const { withOwnerLock } = require('./forge-artifact-reconciliation');
-const { mergePendingQuestions, resolvePendingQuestions, persistQuestionState, recordQuestionRound, boundedRoundState } = require('./forge-interaction');
+const { mergePendingQuestions, resolvePendingQuestions, persistQuestionState, recordQuestionRound, boundedRoundState,
+  QUESTION_ANSWER_SOURCES, validQuestionAnswerEvidence, answeredQuestionRounds } = require('./forge-interaction');
 const { CHANNELS } = require('./forge-question-channel');
 const MAX_STATE = 256 * 1024;
 function fail(reason) { throw Object.assign(new Error(reason), { code: reason }); }
@@ -72,13 +73,6 @@ function statePaths(owner, hash) {
   if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) fail('pending-question-identity-invalid');
   const directory = path.join(owner, '.gsd/forge/questions');
   return { directory, file: path.join(directory, `${hash}.json`), origin: path.join(directory, `${hash}.origin.json`) };
-}
-function validAnswerEvidence(value) {
-  return value && Object.keys(value).length === 2 && (
-    value.source === 'user-text' && value.channel === 'text-fallback'
-    || value.source === 'tool-answer' && CHANNELS.includes(value.channel)
-      && !['text-fallback', 'worker-partial'].includes(value.channel)
-  );
 }
 function loadState(owner, hash) {
   const files = statePaths(owner, hash), originRead = readJson(files.origin, MAX_STATE, true), origin = originRead.value, state = readJson(files.file);
@@ -186,7 +180,7 @@ function answer(options) {
     const answers = options.answers;
     if (!Array.isArray(answers) || !answers.length) fail('pending-explicit-answers-required');
     for (const row of answers) {
-      if (!row || !['user-text', 'tool-answer'].includes(row.source)) fail('pending-answer-source-invalid');
+      if (!row || !QUESTION_ANSWER_SOURCES.includes(row.source)) fail('pending-answer-source-invalid');
       if (Object.keys(row).some(key => !['id', 'answer', 'source'].includes(key))) fail('pending-answer-fields-invalid');
     }
     const channel = options.channel || 'text-fallback';
@@ -196,9 +190,9 @@ function answer(options) {
     const resolved = resolvePendingQuestions(loaded.state.questions, answers);
     for (const row of answers) {
       const evidence = { source: row.source, channel };
-      if (!validAnswerEvidence(evidence)) continue;
+      if (!validQuestionAnswerEvidence(evidence)) continue;
       const question = resolved.find(q => q.id === row.id);
-      if (!validAnswerEvidence(question.answer_evidence)) question.answer_evidence = evidence;
+      if (!validQuestionAnswerEvidence(question.answer_evidence)) question.answer_evidence = evidence;
     }
     if (Buffer.byteLength(JSON.stringify({ ...loaded.state, rounds: undefined, questions: resolved })) > MAX_STATE - 32768) fail('pending-question-state-too-large');
     if (loaded.state.rounds_dropped !== undefined && (!Number.isSafeInteger(loaded.state.rounds_dropped) || loaded.state.rounds_dropped < 0)) fail('pending-question-round-invalid');
@@ -331,10 +325,9 @@ function readScopedQuestions(options, execution) {
     if (++selected > 64) fail('planning-question-source-limit');
     const current = stable(files.file), loaded = loadState(owner, hash);
     if (!loaded.origin_bytes.equals(original.buffer) || digest(loaded.state) !== digest(JSON.parse(current.buffer.toString('utf8')))) fail('planning-question-source-unstable');
-    const answered = execution ? new Set((loaded.state.rounds || [])
-      .filter(round => round.outcome === 'answered').flatMap(round => round.ids)) : null;
+    const answered = execution ? answeredQuestionRounds(loaded.state.rounds) : null;
     const rows = execution ? loaded.state.questions.filter(row => row.status === 'resolved'
-      && (validAnswerEvidence(row.answer_evidence) || answered.has(row.id)))
+      && (validQuestionAnswerEvidence(row.answer_evidence) || answered.has(row.id)))
       : loaded.state.questions;
     if (rows.length || !execution) result.sources.push(original.source, current.source);
     for (const row of rows) result.records.push({ identity_sha256: hash,
