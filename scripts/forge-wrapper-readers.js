@@ -15,6 +15,13 @@ const VERDICTS = Object.freeze({
 // .verdict = 'learned' silently shrinks unlearnedReaders().  Freeze each one.
 const WRAPPER_DIR_READERS = Object.freeze([
   {
+    file: 'forge-attempt-recovery.js',
+    dirs: Object.freeze(['.gsd/milestones']),
+    evidence: 'forge-attempt-recovery.js:1084 — successorUninvoked runs fs.readdirSync(path.dirname(resultFile)) on the directory of the caller-supplied unit result file, only to test whether the successor receipt exists; line 277 joins .gsd/milestones/<milestoneId> to one selected ROADMAP path.',
+    verdict: 'safe-by-construction',
+    why: 'The enumeration targets the specific result-file directory chosen by the unit sidecar, never the .gsd/milestones or .gsd/tasks root, and only compares names against one derived receipt basename.',
+  },
+  {
     file: 'forge-dashboard.js',
     dirs: Object.freeze(['.gsd/milestones']),
     evidence: 'forge-dashboard.js:54 — fs.readdirSync(forgeDir), where forgeDir is .gsd/forge; line 255 only prints the milestone path.',
