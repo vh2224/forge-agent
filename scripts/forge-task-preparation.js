@@ -878,6 +878,7 @@ async function recoverStandaloneTask(rawRequest, recovery, deps = {}) {
   const delivery = deliveryRequest(request, receipt.route, prompt);
   return require('./forge-attempt-recovery').recoverAttempt({ ...recovery, request: delivery,
     recoveryAuthorization: deps.recoveryAuthorization, processProbe: deps.processProbe,
+    checkNativePreparationGuard: request.hostRuntime === 'codex',
     transitionAdapter: deps.transitionAdapter,
     externalNativeHandoff: !deps.invokeNative,
     unit: `${request.contract.unitType}/${request.taskId}`, executionContract: request.execution_contract,

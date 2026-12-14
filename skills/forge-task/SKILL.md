@@ -983,7 +983,7 @@ must_haves:
 ---
 <!-- forge:standalone-plan-example:end -->
 
-Use a `tier` from light|standard|heavy|max and an `effort` from
+Use `tier` (task complexity: light|standard|heavy|max) and `effort` from
 low|medium|high|xhigh|max. Declare actual product paths or globs in `writes`,
 and nonempty `expected_output` paths covered by those writes. Keep at least
 one observable `must_haves.truths` entry. Each declared artifact requires a

@@ -9,6 +9,7 @@ const { validateSessionRef, sessionDigest, removeSession } = require('./forge-cl
 // A preserved Claude session (S05) is resumed at most once per unit; these stops
 // are terminal for the session, so recoverAttempt removes its artifacts.
 const RESUME_RESERVATION = 'same-session-resume';
+const unavailableNativePreparation = new WeakSet();
 function activeOutputEvidence(code, evidence) {
   return code === 'claude-output-limit'
     && require('./forge-sidecar-liveness').classifyTermination({ cause: 'ceiling', state: evidence?.state })
@@ -537,7 +538,8 @@ function createRecovery(options) {
       if (environmentRepair && (state.reservations || []).some(a => a.correction?.kind === 'environment'
           && a.correction.failure_id === input.correction.failure_id)) fail('recovery-corrected-retry-exhausted');
       if (silenceRetry) routes = [previous.route];
-      else if (!preflight && !environmentRepair && !transition && (previous.failure_class === 'caller' || previous.failure_class === 'timeout' && input.correction)) {
+      else if (!preflight && !environmentRepair && !transition && !unavailableNativePreparation.has(input)
+          && (previous.failure_class === 'caller' || previous.failure_class === 'timeout' && input.correction)) {
         const correction = input.correction;
         if (!correction || correction.offline_validated !== true || !correction.evidence_reference
             || correction.request_sha256 === previous.request_sha256 || !correction.request_sha256) fail('recovery-correction-required');
@@ -572,6 +574,10 @@ function createRecovery(options) {
       for (const candidate of routes) {
         if (!candidate.effort || !(candidate.model_resolved || candidate.model)) fail('recovery-explicit-route-required');
         if (scope && !scope.routes.includes(routeKey(candidate))) continue;
+        if (unavailableNativePreparation.has(input) && candidate.worker_mode === 'native') {
+          rejected.push({ route_key: routeKey(candidate), reason_code: 'native-readonly-guard-unavailable' });
+          continue;
+        }
         if (provedStopped && candidate.worker_mode !== 'native') {
           rejected.push({ route_key: routeKey(candidate), reason_code: 'review-fix-recovery-successor-custody-required' }); continue;
         }
@@ -598,6 +604,7 @@ function createRecovery(options) {
       state.phase = 'ready'; save();
       const decision = { action: 'invoke', route, invocation, provenance, rejected, corrected: !!input.correction,
         ...(preflight ? { adapter_preflight: previous.adapter_preflight } : {}),
+        ...(unavailableNativePreparation.has(input) ? { native_preparation_guard: 'native-readonly-guard-unavailable' } : {}),
         ...(transition ? { transition_reference: transition.reference } : {}),
         correction: input.correction ? { offline_validated: true, request_sha256: input.correction.request_sha256,
           ...(environmentRepair ? { kind: 'environment', failure_id: input.correction.failure_id } : {}),
@@ -726,6 +733,7 @@ function createRecovery(options) {
         ...(handoffPending ? { handoff_pending: true } : {}),
         ...(decision.resume ? { session_sha256: decision.resume.session_sha256 } : {}),
         ...(decision.adapter_preflight ? { adapter_preflight: decision.adapter_preflight } : {}),
+        ...(decision.native_preparation_guard ? { native_preparation_guard: decision.native_preparation_guard } : {}),
         // Issue 440 (S02/T06): only the opt-in abandonment branch sets this binding.
         ...(decision.abandonment ? { abandonment: { record_sha256: decision.abandonment.record_sha256,
           successor_record_sha256: decision.abandonment.successor_admission?.record_sha256 ?? null,
@@ -1397,6 +1405,22 @@ async function recoverAttempt(options) {
   preSpawn?.assertUnchanged();
   const nextInput = { inspection, candidateSet, correction, exception, transition: transition?.handle,
     validateInvocation: options.validateInvocation };
+  // A stopped native preparation may be impossible in this checkout even with
+  // a valid caller payload. Prove the current gate refusal directly before
+  // walking the original list under its live exception. This does not relabel
+  // the original failure or grant permission to invoke a writer.
+  if (options.checkNativePreparationGuard && exception && candidateSet && !correction
+      && request.scope === 'standalone-task' && inspection.phase === 'failed' && !inspection.valid_saved_response
+      && inspection.writer_possible === false && inspection.receipt.route?.worker_mode === 'native'
+      && inspection.receipt.failure?.reason_code === 'native-readonly-guard-unavailable'
+      && inspection.receipt.failure.provider_called === false && options.executionContract
+      && session.snapshot().attempts.at(-1)?.receipt
+      && require('./forge-code-roots').key(fs.realpathSync.native(session.snapshot().attempts.at(-1).receipt))
+        === require('./forge-code-roots').key(fs.realpathSync.native(options.receiptFile))) {
+    const guard = require('./forge-native-readonly-guard').captureBaseline({mode:'code-only',
+      owner:request.contextRoot,codeRoots:options.executionContract.code_roots.map(root=>root.path)});
+    if (!guard.ok && guard.reason === 'native-readonly-guard-unavailable') unavailableNativePreparation.add(nextInput);
+  }
   if (closed) provedReviewFixPrelaunch.add(nextInput);
   if (stopped) provedReviewFixStopped.add(nextInput);
   // Abandonment → read-only controller admission of a successor in the same begin.
