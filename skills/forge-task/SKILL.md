@@ -962,13 +962,34 @@ WORKSPACE_REPOS: {workspace_repos}
 
 ## Instructions
 Return one `done` artifact at `.gsd/tasks/{TASK_ID}/{TASK_ID}-PLAN.md`.
-Open its content with a `---`-fenced YAML
-frontmatter block carrying `tier:` (task complexity: light|standard|heavy|max), `effort:`
-(ordered scale low|medium|high|xhigh|max), `writes:` (an array of the file paths or globs
-this task will create, modify or delete, including documentation files for a docs task),
-and `expected_output:` (a nonempty list of produced paths covered by `writes`). Declare at
-least one actual product path in `writes`. The write list
-lets a multi-repo workspace attribute this task to one repo. When this task's work maps to a
+Open its content with `---`-fenced YAML frontmatter. Use this example as the
+structure, replacing its example paths and evidence with the task's real declarations:
+
+<!-- forge:standalone-plan-example:start -->
+---
+tier: standard
+effort: medium
+depends: []
+writes: [src/widget.css]
+expected_output: [src/widget.css]
+must_haves:
+  truths:
+    - The widget renders with its stylesheet applied.
+  artifacts:
+    - path: src/widget.css
+      provides: Widget stylesheet
+      min_lines: 1
+  key_links: []
+---
+<!-- forge:standalone-plan-example:end -->
+
+Use a `tier` from light|standard|heavy|max and an `effort` from
+low|medium|high|xhigh|max. Declare actual product paths or globs in `writes`,
+and nonempty `expected_output` paths covered by those writes. Keep at least
+one observable `must_haves.truths` entry. Each declared artifact requires a
+`path`, `provides`, and a numeric `min_lines`. Each declared key link requires
+`from`, `to`, and `via`. Use `[]` for empty dependency, artifact, or link lists.
+When this task's work maps to a
 domain that is an existing key in the resolved `routing:` block of prefs, emit `domain:`.
 When the injected repo list has multiple names, add `repo:` using only one listed name; omit it
 when the list is single or absent. Omit `domain:` entirely when no such key applies (resolves to `default`, never an error);

@@ -98,6 +98,18 @@ function codexCapabilities() {
 }
 
 async function main() {
+  await test('the standalone skill plan example satisfies the real artifact validator', () => {
+    const skill = fs.readFileSync(path.join(__dirname, '..', 'skills', 'forge-task', 'SKILL.md'), 'utf8');
+    const frontmatter = skill.match(/<!-- forge:standalone-plan-example:start -->\r?\n([\s\S]+?)\r?\n<!-- forge:standalone-plan-example:end -->/)?.[1];
+    assert.ok(frontmatter, 'the example must be present in the phase prompt');
+    const taskId = 'TASK-001';
+    const body = content('plan', taskId).replace(/^---\n[\s\S]*?\n---\n/, '');
+    const plan = `${frontmatter}\n${body}`;
+    assert.deepEqual(prep.inspectPhaseContent('plan', taskId, plan), { ok: true });
+    const withoutMinLines = plan.replace(/^ +min_lines: \d+\r?\n/m, '');
+    assert.notEqual(withoutMinLines, plan);
+    assert.deepEqual(prep.inspectPhaseContent('plan', taskId, withoutMinLines), { ok: false, reason: 'structured-fields' });
+  });
   await test('invalid plan diagnostics survive actual native acceptance, receipt and replay for object and framed results', async () => {
     for (const asText of [false, true]) {
       const request = fixture({ phase: 'plan', model: 'gpt-5.6-sol' });

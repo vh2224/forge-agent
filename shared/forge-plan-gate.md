@@ -10,7 +10,7 @@ Authoritative spec for the **plan gate**: an interactive handshake that presents
 
 The shared steps below include consumer-specific branches. Substitute the task
 bindings for slice paths (`{S##}-PLAN.md`, `{S##}-PLAN-GATE.md`) when invoked from
-`forge-task`, and apply its legacy-plan rules rather than checker-count rules.
+`forge-task`, which follows this gate without a plan-checker result.
 
 The gate is **not** a second plan-checker pass — it is a human-arbitration moment: the operator previews the plan, addresses checker findings interactively, optionally edits the plan in their editor, and approves before any code is written. The `forge-planner` remains a **stateless batch decomposer** — it does not conduct the gate.
 
@@ -27,7 +27,7 @@ The gate is **not** a second plan-checker pass — it is a human-arbitration mom
 - `PLAN_FILE` — the single plan file to re-validate in Step 4. Defined per consumer:
   - **`forge-task`**: `PLAN_FILE="{WORKING_DIR}/.gsd/tasks/{TASK_ID}/{TASK_ID}-PLAN.md"` (one file)
   - **`forge-next`**: no scalar `PLAN_FILE`; Step 4 loops over every file matched by `PLAN_GLOB` (`{S##}-PLAN.md` + `tasks/*/T##-PLAN.md`)
-- `plan_check_counts` — `{pass, warn, fail}` (parsed from the plan-checker `---GSD-WORKER-RESULT---` block; already in scope after the existing plan-check dispatch in forge-next; not applicable in forge-task legacy plans)
+- `plan_check_counts` — `{pass, warn, fail}` (parsed from the plan-checker `---GSD-WORKER-RESULT---` block; already in scope after the existing plan-check dispatch in forge-next; not applicable to forge-task)
 
 Before resolving prefs, check the approval marker in Step 0a. If already approved,
 record the skipped event and return to execution without asking again. Otherwise
@@ -68,7 +68,7 @@ and this instruction both forbid proceeding on fallback defaults.
 
 - `interactive == off` → **skip the gate.** Proceed straight to execution (same as current behavior before this feature).
 - `MODE == auto` (forge-auto) → **skip the gate regardless of `interactive`.** See `## Degradation by mode`.
-- `interactive == auto` AND `plan_check_counts.warn == 0` AND `plan_check_counts.fail == 0` → **auto-approve.** Skip conduct, write approval marker, proceed. (Not applicable to forge-task legacy plans — see `## Step 4`.)
+- `interactive == auto` AND `plan_check_counts.warn == 0` AND `plan_check_counts.fail == 0` → **auto-approve.** Skip conduct, write approval marker, proceed. (Not applicable to forge-task.)
 
 **Resolution note:** prefs parsing (block capture, `[ \t]` class, EOF-safe boundaries, `\Z` avoidance) now lives entirely in `scripts/forge-prefs.js` (S01) — the gate only extracts resolved knobs off `.prefs`. The whitelist fallbacks above (`always`/`defer` on absent or invalid) are the gate's own concern; the CLI resolves values without defaulting them.
 
@@ -129,13 +129,13 @@ For `forge-next`:
 
 For `forge-task`:
 - The flow does not dispatch the plan-checker and has no `plan_check_counts`.
-  Plans are **legacy free-text**; present the `legacy_schema_detect` warning
-  as a format notice, not a checker result that was observed.
 - Both `interactive == always` and `interactive == auto` conduct preview,
   optional editing and explicit approval. Missing counts never authorize
   auto-approval. `off` and an already approved marker remain valid skips.
-- Ask one direct question with `Manter` / `Corrigir no ato` / `Deferir`;
-  there is only one format notice, so no batching applies to this consumer.
+- New standalone plans have structured `must_haves` frontmatter. Continue to
+  Step 3 without a checker finding. For a historical plan lacking structured
+  frontmatter, present `legacy_schema_detect` as a format notice and offer
+  `Manter` / `Corrigir no ato` / `Deferir`.
 
 **Resolution per option:**
 - `Manter` — accept the finding as-is, no change. Record in the marker.
@@ -223,11 +223,13 @@ rm -f "$REVALIDATION_STDERR"
 
 **IO error note:** exit 2 covers both schema errors and IO errors (file not found, permission denied). In either case the human-readable message is written to stderr. Consumers MUST capture stderr and, if stdout is empty or non-JSON, treat the result as a blocking finding and surface the stderr content — not as a silent abort.
 
-**Critical asymmetry — Pitfall 1 (must be understood by both consumers):**
+**Validation coverage for both consumers:**
 
-`forge-task` plans are **legacy free-text** (`## Steps` / `## Must-Haves` / `## Standards` / `## Files to Change`, no structured `must_haves:` YAML frontmatter). The CLI's `hasStructuredMustHaves()` detects no `^must_haves:` at column 0 and short-circuits to `{legacy:true, valid:true, errors:[]}` — **validating nothing.** Re-validation is a **no-op for the forge-task consumer**. The safety net for legacy plans is the free-text edit + reload in Step 3, not schema enforcement.
-
-Re-validation is **meaningful only for the forge-next consumer** (structured `must_haves:` plans produced by `plan-slice`).
+Structured plans from `forge-task` and `forge-next` both receive schema validation.
+For a historical plan without `must_haves:` at column 0, the CLI returns
+`{legacy:true, valid:true, errors:[]}`. This result carries no schema validation.
+If a newly prepared structured plan loses its `must_haves` block during editing,
+restore the block and re-validate before approval.
 
 **Blocking finding:** if `legacy == false && valid == false` → surface the schema errors as a blocking finding:
 
@@ -322,7 +324,7 @@ Append one line to `{WORKING_DIR}/.gsd/forge/events.jsonl` when the gate complet
 
 Field semantics:
 - `outcome`: `approved` (operator approved), `aborted` (operator chose to replan), `skipped` (mode=auto, interactive=off, or idempotency hit).
-- `warn` / `fail`: counts from `plan_check_counts` (0 when not applicable — forge-task legacy plans). These telemetry zeroes are not checker results and never authorize task auto-approval.
+- `warn` / `fail`: counts from `plan_check_counts` (0 when not applicable to forge-task). These telemetry zeroes are not checker results and never authorize task auto-approval.
 - `edits`: number of times Step 3 was visited (0 = no free-file edit).
 
 These are **additive fields** (readers that ignore unknown keys stay compatible — same convention as `tier`/`reason` from CONTEXT M001).

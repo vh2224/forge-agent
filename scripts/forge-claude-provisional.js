@@ -204,19 +204,41 @@ async function resume(error, live) {
   return result;
   } finally { s.inFlight = false; }
 }
-function inspectPrivate(file, { includePrivatePayload = false } = {}) {
+function readPrivateEnvelope(file) {
   noLinks(file); privateMode(file);
   const read = readBoundedStableFile(file, MAX_FILE, { expectedReal: fs.realpathSync.native(file) });
   if (read.error) fail('provisional-evidence-changed');
   const envelope = JSON.parse(read.buffer.toString('utf8'));
   const { public_key: publicKey, signature, ...body } = envelope;
   if (body.version !== 1 || !crypto.verify(null, Buffer.from(JSON.stringify(body)), publicKey, Buffer.from(signature, 'base64'))) fail('provisional-evidence-changed');
+  return { body, publicKey, sha256: digest(read.buffer) };
+}
+
+function privatePayload({ body }) {
+  if (body.protection !== (process.platform === 'win32' ? 'dpapi-current-user' : 'private-file-mode')) fail('provisional-private-storage-unavailable');
+  return JSON.parse(crypt(Buffer.from(body.data, 'base64'), true));
+}
+
+function inspectPrivate(file, { includePrivatePayload = false } = {}) {
+  const envelope = readPrivateEnvelope(file);
   const result = { version: 1, kind: 'provisional-terminal', provenance: 'inspection-only', promotion: 'unavailable-after-owner-restart', signature_valid: true };
-  if (includePrivatePayload) {
-    if (body.protection !== (process.platform === 'win32' ? 'dpapi-current-user' : 'private-file-mode')) fail('provisional-private-storage-unavailable');
-    result.private_payload = JSON.parse(crypt(Buffer.from(body.data, 'base64'), true));
-  }
+  if (includePrivatePayload) result.private_payload = privatePayload(envelope);
   return result;
+}
+
+// Historical evidence of the observed child close, never a live join or replay capability.
+function inspectClosedTerminal(reference) {
+  const file = reference?.private_ref;
+  if (!path.isAbsolute(file || '') || path.basename(file) !== 'terminal.json') fail('provisional-evidence-unavailable');
+  const terminal = readPrivateEnvelope(file);
+  const close = readPrivateEnvelope(path.join(path.dirname(file), 'close-audit.json'));
+  if (terminal.sha256 !== reference.sha256 || terminal.publicKey !== close.publicKey) fail('provisional-evidence-changed');
+  const audit = privatePayload(close);
+  const payload = privatePayload(terminal);
+  if (audit.kind !== 'provisional-close-audit' || audit.candidate_sha256 !== terminal.sha256
+      || audit.audit?.code !== 0 || audit.audit?.signal !== null || audit.audit?.protocol_valid !== true
+      || payload.kind !== 'provisional-terminal') fail('provisional-transport-ineligible');
+  return { payload, close_sha256: close.sha256 };
 }
 
 // Continuation authority exists only in this live owner. Private persisted
@@ -224,4 +246,4 @@ function inspectPrivate(file, { includePrivatePayload = false } = {}) {
 function revoke(error) { const state = failures.get(error); if (state) state.invalid = true; }
 function markUnavailable(error) { if (error && typeof error === 'object') unavailable.add(error); }
 
-module.exports = { MAX_BYTES, prepare, describe, addFinalizer, setPreparation, transferFailure, resume, inspectPrivate, revoke, markUnavailable };
+module.exports = { MAX_BYTES, prepare, describe, addFinalizer, setPreparation, transferFailure, resume, inspectPrivate, inspectClosedTerminal, revoke, markUnavailable };
