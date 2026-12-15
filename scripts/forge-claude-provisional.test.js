@@ -217,6 +217,11 @@ async function canonicalContinuation() {
     }
     assert(failure && api.describe(failure), 'real watchdog must retain the terminal; code=' + (failure?.code || 'none'));
     assert(child && terminalSeen);
+    if (mode === 'artifacts') {
+      const retained = api.inspectPrivate(api.describe(failure).private_ref, { includePrivatePayload: true });
+      const activity = retained.private_payload.metadata.observation.tool_activity;
+      assert.deepEqual(activity, { read: 0, write: 0, shell: 0, other: 0, last_class: null, last_ms: null });
+    }
     const receiptFile = request.resultFile + '.receipt.json';
     let receiptBefore = fs.readFileSync(receiptFile), resultBefore = fs.readFileSync(request.resultFile);
     assert.equal(JSON.parse(receiptBefore).phase, mode === 'handoff' ? 'started' : 'failed');

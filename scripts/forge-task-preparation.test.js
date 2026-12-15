@@ -98,6 +98,18 @@ function codexCapabilities() {
 }
 
 async function main() {
+  await test('the standalone skill plan example satisfies the real artifact validator', () => {
+    const skill = fs.readFileSync(path.join(__dirname, '..', 'skills', 'forge-task', 'SKILL.md'), 'utf8');
+    const frontmatter = skill.match(/<!-- forge:standalone-plan-example:start -->\r?\n([\s\S]+?)\r?\n<!-- forge:standalone-plan-example:end -->/)?.[1];
+    assert.ok(frontmatter, 'the example must be present in the phase prompt');
+    const taskId = 'TASK-001';
+    const body = content('plan', taskId).replace(/^---\n[\s\S]*?\n---\n/, '');
+    const plan = `${frontmatter}\n${body}`;
+    assert.deepEqual(prep.inspectPhaseContent('plan', taskId, plan), { ok: true });
+    const withoutMinLines = plan.replace(/^ +min_lines: \d+\r?\n/m, '');
+    assert.notEqual(withoutMinLines, plan);
+    assert.deepEqual(prep.inspectPhaseContent('plan', taskId, withoutMinLines), { ok: false, reason: 'structured-fields' });
+  });
   await test('invalid plan diagnostics survive actual native acceptance, receipt and replay for object and framed results', async () => {
     for (const asText of [false, true]) {
       const request = fixture({ phase: 'plan', model: 'gpt-5.6-sol' });
@@ -202,6 +214,52 @@ async function main() {
     const state = JSON.parse(fs.readFileSync(recovery.stateFile));
     assert.equal(state.reservations.length, 1);
     assert.equal(state.reservations[0].correction.evidence_reference, 'preparation-preflight:native-arguments');
+  });
+  await test('a measured native preparation guard refusal can advance the authorized route without relaxing the guard', async () => {
+    for (const explicit of [true, false]) {
+      const request = fixture({ phase: 'plan', model: 'gpt-5.6-sol' });
+      request.activeCapabilities = codexCapabilities();
+      request.activeCapabilities.models.push('gpt-6.1-terra');
+      if (explicit) request.execution_contract = require('./forge-code-roots').singleContract(request.contextRoot, request.cwd);
+      const prefs = path.join(request.contextRoot, '.gsd', 'forge-prefs.jsonc');
+      fs.writeFileSync(prefs, JSON.stringify({ tier_models: Object.fromEntries(['light','standard','heavy','max']
+        .map(tier => [tier, ['gpt-5.6-sol', 'gpt-6.1-terra', 'claude-sonnet-5']])), effort: { 'plan-milestone': 'medium' } }));
+      const git = require('./forge-code-roots.test').command;
+      fs.writeFileSync(path.join(request.cwd, 'tracked.txt'), 'fixture\n');
+      git('git', ['add', 'tracked.txt'], request.cwd);
+      git('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'tracked'], request.cwd);
+      git('git', ['update-index', '--assume-unchanged', 'tracked.txt'], request.cwd);
+      const guard = require('./forge-native-readonly-guard');
+      const capture = () => guard.captureBaseline({ owner: request.contextRoot, codeRoots:[request.cwd], mode:'code-only' });
+      assert.equal(capture().reason, 'native-readonly-guard-unavailable');
+      const failed = await prep.prepareStandaloneTask(request, { invokeNative: async () => {
+        const proof = capture(); assert.equal(proof.ok, false);
+        throw Object.assign(Error('guard refused before tool invocation'), { code: proof.reason, provider_called: false });
+      }});
+      assert.equal(failed.reason_code, 'native-readonly-guard-unavailable');
+      assert.equal(failed.provider_called, false);
+      const profile = path.join(path.dirname(request.cwd), 'profile');
+      fs.mkdirSync(path.join(profile, '.codex'), { recursive:true });
+      fs.writeFileSync(path.join(profile, '.codex/AGENTS.md'), '<!-- user:forge-routing-continuity:start -->\nFixture authority.\n<!-- user:forge-routing-continuity:end -->');
+      const authority = require('./forge-interaction').createRecoveryAuthorizationAdapter(observed => ({ ...observed,
+        received:true,answer:'authorize',resolved_at:Date.now() }), {resolveProfile:()=>profile});
+      const receiptFile = request.resultFile + '.receipt.json', stateFile = request.resultFile + '.recovery.json';
+      const original = fs.readFileSync(receiptFile);
+      const recoveryAuthorization={adapter:authority,reference:'conversation:fixture-native-guard',registration:{host:'codex',section:'user:forge-routing-continuity'}};
+      const deps={processProbe:()=> 'stopped',recoveryAuthorization,
+        invokeNative:()=>{throw Error('an unavailable guard must prevent native launch');},
+        invokeSidecar:async delivery=>{assert.equal(delivery.route.model,'claude-sonnet-5');return envelope(request);}};
+      const generic={...request,dispatchId:'generic-refusal',resultFile:path.join(path.dirname(request.resultFile),'generic.json')};
+      await prep.prepareStandaloneTask(generic,{invokeNative(){throw Object.assign(Error('different caller error'),{provider_called:false});}});
+      await assert.rejects(prep.recoverStandaloneTask(generic,{receiptFile:generic.resultFile+'.receipt.json',stateFile:generic.resultFile+'.recovery.json'},deps),/recovery-correction-required/);
+      const result = await prep.recoverStandaloneTask(request, {receiptFile,stateFile}, deps);
+      assert.equal(result.result.status,'done');
+      assert(result.rejected.some(row=>row.reason_code==='native-readonly-guard-unavailable'));
+      const state=JSON.parse(fs.readFileSync(stateFile));
+      assert.equal(state.reservations.at(-1).native_preparation_guard,'native-readonly-guard-unavailable');
+      assert.equal(state.reservations.at(-1).corrected,false);
+      assert(fs.readFileSync(receiptFile).equals(original));
+    }
   });
   await test('S03/T02 recovery wrapper passes the host identity observer to the native callback; two-argument callbacks unchanged', async () => {
     for (const arity of ['observer', 'legacy']) {

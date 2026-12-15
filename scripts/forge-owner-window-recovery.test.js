@@ -84,7 +84,63 @@ const actor=(host,name)=>{process.env.CODEX_THREAD_ID=name;process.env.FORGE_CLA
    assert.equal(partialAudit.recovered,true);assert.equal(partialAudit.audit_saved,false);assert.equal(windows.observed(owner),null,'post-release audit failure must not claim the old window is held');
   }
  }
- console.log('PASS real orphan custody across both hosts; alive/forged/stale negatives; joined recovery, immutable owner/run and external audit');
+ const host='codex',owner=path.join(lab,'rejected','owner'),code=path.join(lab,'rejected','code');
+ fs.mkdirSync(path.join(owner,'.gsd'),{recursive:true});fs.mkdirSync(code,{recursive:true});owners.push(owner);
+ command('git',['init','-q'],code);
+ command('git',['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','base'],code);
+ actor(host,'rejected-plan-owner');
+ const session=runs.observeHostSession(host).sessionId,taskId='T-20261214220000-rejected';
+ runs.add(owner,{id:taskId,kind:'task',session_id:session,host_runtime:host});windows.ensureTask(owner,taskId);
+ const request={schema_version:1,scope:'standalone-task',phase:'plan',taskId,cwd:code,contextRoot:owner,hostRuntime:host,
+  workflowId:'rejection-fixture',dispatchId:'plan-rejected',resultFile:path.join(lab,'rejected','result.json'),inputs:{brief:'fixture'}};
+ const prep=require('./forge-task-preparation'),validated=prep.validateRequest(request),fingerprint=prep.preparationRequestFingerprint(validated),artifact=prep.requiredArtifact(validated);
+ const binding={kind:'artifact-preparation',coordination:'observed-host-session-v1',task_id:taskId,dispatch_id:request.dispatchId,
+  request_sha256:fingerprint,host_runtime:host,host_session_sha256:roots.digest(session)};
+ const bindingPath=path.join(lab,'rejected','binding.json');put(bindingPath,JSON.stringify(binding));
+ const coordinator=Number(command(process.execPath,['-e',`require(process.argv[1]).open(process.argv[2],JSON.parse(require('fs').readFileSync(process.argv[3])));console.log(process.pid)`,
+  path.join(__dirname,'forge-owner-transport-window.js'),owner,bindingPath],owner));
+ const child=cp.spawn(process.execPath,['-e','process.stdin.resume()'],{stdio:['pipe','ignore','ignore'],windowsHide:true});
+ const childJoined=new Promise(resolve=>child.once('close',resolve));children.push({writer:child,joined:childJoined});
+ const requestHash='a'.repeat(64),contextHash='b'.repeat(64),model='claude-fixture',effort='medium',
+  provisional=require('./forge-claude-provisional');
+ const capture=provisional.prepare({binding:{request_sha256:requestHash,context_sha256:contextHash,dispatch_id:request.dispatchId,phase:'plan',model,effort},
+  roots:[owner,code],storeRoot:path.join(lab,'rejected','private'),validate(){throw Error('historical result must not be replayed');}});
+ const failure=Object.assign(new Error('fixture'),{code:'claude-invalid-result'});
+ const malformed='---\ntier: light\neffort: low\nwrites: [widget.css]\nexpected_output: [widget.css]\n---\n\n## Steps\nFix CSS.\n';
+ capture.start(child);
+ capture.capture({subtype:'success',is_error:false,subagent_stats:{spawned:0,started_in_background:0},
+  structured_output:{status:'done',questions:[],artifacts:[{path:artifact,content:malformed}]}},failure,{observation:{tool_activity:{write:0,shell:0}}});
+ child.stdin.end();assert.equal(await childJoined,0);capture.closeAudit({code:0,signal:null,protocolValid:true});
+ const reference=provisional.describe(failure),closed=provisional.inspectClosedTerminal(reference);
+ assert.equal(closed.payload.pid,child.pid);
+ const surface=require('./forge-task-execution').protectedSnapshot(owner);
+ const rejectedReceipt={phase:'failed',dispatch_id:request.dispatchId,request_fingerprint:fingerprint,
+  route:{worker_mode:'sidecar',resolved_worker_engine:'claude'},before_state:{[artifact]:null},preparation_surface:surface,provisional_terminal:reference,
+  final_evidence:{model_sent:model,effort,transport:'claude-cli',request:{sha256:requestHash},context:{sha256:contextHash}},
+  failure:{reason_code:failure.code,diagnostic:{reason:'typed-standalone-preparation-structured-fields',observation:{process_exit_observed:true}}}};
+ const rejectedFile=request.resultFile+'.receipt.json';put(rejectedFile,JSON.stringify(rejectedReceipt));
+ const evidence={owner,request,expected:api.inspect({owner,request}).observation_sha256};
+ const adapter=(withSidecar,reconcile=()=>({reconciled:true,reference:'fixture owner and code scope reviewed'}))=>doctor.createOwnerRecoveryAdapter({hostRuntime:host,
+  observeWriters:challenge=>({coverage_complete:true,previous_session_sha256:challenge.scope.previous_host_session_sha256,joined:true,possible_writers:0,
+   writers:[{state:'joined',reference:'observed coordinator exit and child close'}],reference:'closed fixture process family',
+   previous_coordinator:{...challenge.previous_coordinator,pid:coordinator,state:'joined',reference:'actual coordinator process exit'},
+   ...(withSidecar?{closed_sidecar:{pid:child.pid,close_sha256:closed.close_sha256,state:'joined',reference:'actual child close observed'}}:{})}),reconcile});
+ const auditPath=path.join(path.dirname(reference.private_ref),'close-audit.json'),auditBytes=fs.readFileSync(auditPath);
+ assert.equal(api.inspect({owner,request}).measurement_profile,'rejected-readonly-preparation-coordination-v1');
+ await assert.rejects(api.recover({...evidence,adapter:adapter(false)}),/owner-window-writer-unproven/);
+ fs.writeFileSync(auditPath,Buffer.concat([Buffer.from('{'),auditBytes]));
+ await assert.rejects(api.recover({...evidence,adapter:adapter(true)}),/owner-window-recovery-conflict/);
+ fs.writeFileSync(auditPath,auditBytes);
+ const race=path.join(code,'raced.txt');
+ await assert.rejects(api.recover({...evidence,adapter:adapter(true,()=>{put(race,'fixture concurrent write');return {reconciled:true,reference:'fixture race'};})}),/owner-window-recovery-conflict/);
+ assert(windows.observed(owner));fs.unlinkSync(race);
+ const done=await api.recover({...evidence,adapter:adapter(true)});assert.equal(done.recovered,true);assert.equal(windows.observed(owner),null);
+ const recoveryAudit=JSON.parse(fs.readFileSync(done.audit_file));
+ assert.equal(recoveryAudit.closed_sidecar_reference,'actual child close observed');
+ assert.equal(recoveryAudit.scope.rejected_terminal.close_sha256,closed.close_sha256);
+ assert.deepEqual(JSON.parse(fs.readFileSync(rejectedFile)),rejectedReceipt);assert(!fs.existsSync(path.join(owner,artifact)));
+ assert.deepEqual(require('./forge-task-execution').protectedSnapshot(owner),surface);
+ console.log('PASS real orphan custody across both hosts and same-session rejected read-only plan custody');
 })().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{
  for(const child of children)child.writer.stdin.end();await Promise.all(children.map(child=>child.joined));
  for(const owner of owners){const held=windows.observed(owner);if(held)windows.recover(owner,held,challenge=>({challenge_sha256:roots.digest(challenge),joined:true,possible_writers:0,reference:'fixture cleanup after all actual child close events'}));

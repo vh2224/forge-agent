@@ -792,7 +792,10 @@ function runOwnedChild({ cmd, args, cwd, env, timeoutMs, terminateChild, onHeart
       try {
         const terminal = reducer.provisionalTerminal();
         if (terminal && provisionalControl) {
-          provisionalControl.capture(terminal, error, { observedSessionId: reducer.sessionId(), observation: observed,
+          // The compact progress projection drops all-zero counters. Keep the
+          // measured zeros in private custody evidence, where absence is unknown.
+          const observation = { ...observed, tool_activity: reducer.snapshot().tool_activity };
+          provisionalControl.capture(terminal, error, { observedSessionId: reducer.sessionId(), observation,
             command: path.basename(cmd), argv_count: args.length });
           retained = true;
           if (closed && closeOutcome) provisionalControl.closeAudit({ ...closeOutcome, protocolValid: true });

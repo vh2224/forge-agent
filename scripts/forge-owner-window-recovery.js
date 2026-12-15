@@ -4,6 +4,7 @@
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const roots=require('./forge-code-roots'),windows=require('./forge-owner-transport-window'),runs=require('./forge-runs');
 const adapters=new WeakMap(),digest=roots.digest;
+const REJECTED_PREPARATION = 'rejected-readonly-preparation-coordination-v1';
 function fail(code){throw Object.assign(new Error(code),{code});}
 function read(file,limit=65536,optional=false){
  try{
@@ -58,6 +59,32 @@ function measurePreparationCodeState({owner,request}){
   code_states:census.roots.map(root=>stableSnapshot(root)).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
 }
 
+function rejectedReadOnlyPlan(q, receipt, ownerSurface) {
+ const failure=receipt?.failure, reference=receipt?.provisional_terminal, final=receipt?.final_evidence;
+ if(q.phase!=='plan'||receipt?.phase!=='failed'||receipt.route?.worker_mode!=='sidecar'
+  ||receipt.route?.resolved_worker_engine!=='claude'||failure?.reason_code!=='claude-invalid-result'
+  ||failure.diagnostic?.reason!=='typed-standalone-preparation-structured-fields'
+  ||failure.diagnostic.observation?.process_exit_observed!==true||reference?.state!=='unvalidated'
+  ||reference.audit!=='closed-success-unjoined'||final?.transport!=='claude-cli'
+  ||!receipt.preparation_surface||ownerSurface!==digest(receipt.preparation_surface)
+  ||['result','returned','saved_result','saved_candidate','candidate'].some(key=>receipt[key]!=null))return null;
+ const task=require('./forge-task-preparation'),artifact=task.requiredArtifact(q);
+ if(receipt.before_state?.[artifact]!==null||fs.existsSync(path.resolve(q.contextRoot||q.cwd,artifact)))return null;
+ try{
+  const {payload,close_sha256}=require('./forge-claude-provisional').inspectClosedTerminal(reference);
+  const {binding,terminal,metadata,pid}=payload,value=terminal.structured_output,tools=metadata.observation?.tool_activity;
+  const subagents=terminal.subagent_stats;
+  if(!Number.isSafeInteger(pid)||pid<=0||binding.dispatch_id!==q.dispatchId||binding.phase!==q.phase
+   ||binding.request_sha256!==final.request?.sha256||binding.context_sha256!==final.context?.sha256
+   ||binding.model!==final.model_sent||binding.effort!==final.effort||payload.original_reason!==failure.reason_code
+   ||terminal.subtype!=='success'||terminal.is_error!==false||tools?.write!==0||tools?.shell!==0
+   ||subagents?.spawned!==0||subagents.started_in_background!==0
+   ||value?.status!=='done'||value.questions?.length!==0||value.artifacts?.length!==1||value.artifacts[0].path!==artifact
+   ||task.inspectPhaseContent('plan',q.taskId,value.artifacts[0].content).reason!=='structured-fields')return null;
+  return{worker_pid:pid,terminal_sha256:reference.sha256,close_sha256};
+ }catch{return null;}
+}
+
 function measureTask({owner,request,receiptCopy}){
  owner=roots.realDirectory(owner);const prep=require('./forge-task-preparation'),q=prep.validateRequest(request),fingerprint=prep.preparationRequestFingerprint(q);
  if(roots.key(roots.realDirectory(q.contextRoot||q.cwd))!==roots.key(owner))fail('owner-window-request-mismatch');
@@ -70,9 +97,11 @@ function measureTask({owner,request,receiptCopy}){
  const channels=custody.eligible(receipt)?custody.inspectChannels({request:q,read}):null,limited=channels!==null&&!channels.candidate;
  const surface=limited?custody.measure({owner,request:q,receipt,census,read}):{
   owner_surface_sha256:digest(require('./forge-task-execution').protectedSnapshot(owner)),code_states:census.roots.map(root=>stableSnapshot(root)).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
+ const rejected=limited?null:rejectedReadOnlyPlan(q,receipt,surface.owner_surface_sha256);
  const scope={schema_version:limited?2:1,owner,task_id:q.taskId,dispatch_id:q.dispatchId,previous_host_runtime:run.host_runtime,previous_host_session_sha256:digest(run.session_id),owner_identity_sha256:identity(owner),run_sha256:digest(runBytes),request_sha256:fingerprint,
   receipt:evidence.reference,worktree_bindings:census.bindings,
-  ...surface,...(channels?.candidate?{retained_candidate_channels:channels}:{})};
+  ...surface,...(channels?.candidate?{retained_candidate_channels:channels}:{}),
+  ...(rejected?{measurement_profile:REJECTED_PREPARATION,rejected_terminal:rejected}:{})};
  return{owner,run,request:q,receipt,scope};
 }
 // Execution recovery is a separate measurement, not a preparation waiver. It
@@ -261,7 +290,7 @@ function captureObserved({owner,request,receiptCopy,bootWitness,svnSnapshotLimit
  if((binding.kind==='unit-execution'?q.runId:q.taskId)!==binding.task_id||q.dispatchId!==binding.dispatch_id||(binding.kind==='unit-execution'?q.route?.host_runtime:q.hostRuntime)!==binding.host_runtime
    ||measured.scope.request_sha256!==binding.request_sha256||measured.scope.run_sha256!==digest(runBytes))fail('owner-window-request-mismatch');
  const scope={...measured.scope,binding_sha256:seen.sha256,binding,custody:{owner_token:metadata.owner_token,generation:metadata.generation,
-  ...(sidecar?{holder_pid:metadata.holder_pid}:{})}};
+  ...(sidecar||measured.scope.measurement_profile===REJECTED_PREPARATION?{holder_pid:metadata.holder_pid}:{})}};
  return{...measured,seen,metadata,scope,observation_sha256:digest(scope)};
 }
 function inspect(options){
@@ -315,6 +344,13 @@ async function observeStopped(adapter,challenge,{requirePreviousOwnerStopped=tru
  const previous=challenge.previous_coordinator,coordinator=proof.previous_coordinator;
  if(previous&&(coordinator?.state!=='joined'||coordinator.pid!==previous.pid||coordinator.lock_generation!==previous.lock_generation
    ||typeof coordinator.reference!=='string'||!coordinator.reference.trim()||coordinator.reference.length>2048))fail('owner-window-previous-coordinator-unproven');
+ let closedSidecarReference;
+ if(challenge.scope.measurement_profile===REJECTED_PREPARATION){
+  const terminal=challenge.scope.rejected_terminal,worker=proof.closed_sidecar;
+  if(worker?.state!=='joined'||worker.pid!==terminal.worker_pid||worker.close_sha256!==terminal.close_sha256
+   ||typeof worker.reference!=='string'||!worker.reference.trim()||worker.reference.length>2048)fail('owner-window-writer-unproven');
+  closedSidecarReference=worker.reference;
+ }
  if(challenge.scope.measurement_profile==='native-execution-orphan-coordination-v1'){
   const scope=challenge.scope.native_relay,host=proof.native_host_process,relay=proof.native_relay_process,joined=value=>value&&value.state==='joined'&&typeof value.reference==='string'&&value.reference.trim()&&value.reference.length<=2048;
   if(!joined(host)||host.pid!==scope.host_pid||host.started!==scope.host_started||!joined(relay)||relay.pid!==scope.relay_owner_pid
@@ -326,7 +362,8 @@ async function observeStopped(adapter,challenge,{requirePreviousOwnerStopped=tru
  if(reconciliation?.scope_sha256!==challenge.scope_sha256||reconciliation.reconciled!==true||typeof reconciliation.reference!=='string'
    ||!reconciliation.reference.trim()||reconciliation.reference.length>2048)fail('owner-window-reconciliation-required');
  return{writer_reference:proof.reference,reconciliation_reference:reconciliation.reference,
-  ...(previous?{previous_coordinator_reference:coordinator.reference}:{})};
+  ...(previous?{previous_coordinator_reference:coordinator.reference}:{}),
+  ...(closedSidecarReference?{closed_sidecar_reference:closedSidecarReference}:{})};
 }
 function auditFile(owner,scopeSha,nonce){
  const base=windows.controlRoot(owner),directory=path.join(base,'owner-window-recovery');
@@ -341,14 +378,14 @@ async function recover({owner,request,receiptCopy,expected,adapter,svnSnapshotLi
  if(!current.scope||typeof expected!=='string'||current.observation_sha256!==expected)fail('owner-window-recovery-conflict');
  if(entry.actor.hostRuntime!==current.seen.binding.host_runtime)fail('owner-window-cross-host-unsupported');
  const sameSession=digest(entry.actor.sessionId)===current.seen.binding.host_session_sha256;
- if(sameSession&&current.scope.measurement_profile!=='milestone-execution-coordination-v1')fail('owner-window-current-session-use-settle');
+ if(sameSession&&!['milestone-execution-coordination-v1',REJECTED_PREPARATION].includes(current.scope.measurement_profile))fail('owner-window-current-session-use-settle');
  const nonce=crypto.randomBytes(16).toString('hex'),challenge={operation:'recover-orphan-owner-window',nonce,actor:actorWire(entry.actor),scope_sha256:expected,scope:current.scope};
  if(sameSession){
   const {holder_pid:pid,generation:lock_generation}=current.scope.custody;
   if(!Number.isSafeInteger(pid)||pid<=0||pid===process.pid)fail('owner-window-previous-coordinator-unproven');
   challenge.previous_coordinator={pid,lock_generation};
  }
- const proof=await observeStopped(adapter,challenge);
+ const proof=await observeStopped(adapter,challenge,{requirePreviousOwnerStopped: !sameSession||current.scope.measurement_profile!==REJECTED_PREPARATION});
  if(capture(options).observation_sha256!==expected)fail('owner-window-recovery-conflict');
  const file=auditFile(current.owner,expected,nonce),audit={schema_version:1,outcome:'authorized',actor:actorWire(entry.actor),scope:current.scope,...proof,at:new Date().toISOString()};
  try{fs.writeFileSync(file,JSON.stringify(audit,null,2)+'\n',{flag:'wx',mode:0o600});}

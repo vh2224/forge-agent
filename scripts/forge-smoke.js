@@ -8895,9 +8895,16 @@ function smokeRequireWorktree() {
   process.stdout.write('\n▸ Section 53: require_worktree per-engine elevation\n');
   const iso = require('./forge-isolation.js');
 
+  const fixtures = [];
+  const makeFixture = (label) => {
+    const dir = mkTmp(label);
+    fixtures.push(dir);
+    return dir;
+  };
+
   // Fixture: writes equivalent forge_isolation:/workers:/routing: JSONC.
   const mk = (body) => {
-    const dir = mkTmp('require-worktree');
+    const dir = makeFixture('require-worktree');
     const root = {};
     const stack = [{ indent: -1, object: root }];
     const value = (raw) => {
@@ -8922,119 +8929,123 @@ function smokeRequireWorktree() {
   };
   const iso_ = (mode) => 'forge_isolation:\n  mode: ' + mode + '\n';
 
-  withHermeticHome(() => {
-    // (a) shared + workers.execute-task: codex + auto → elevated worktree.
-    const a = iso.resolveEffectiveMode(mk(iso_('shared') + 'workers:\n  execute-task: codex\n  require_worktree: auto\n'));
-    assert(a.elevated === true && a.mode === 'worktree' && a.user_mode === 'shared',
-      '(a) shared + codex worker + auto → elevated worktree', JSON.stringify(a));
-    assert(a.elevation_reason === 'require_worktree:auto workers.execute-task:codex' && a.write_engine === 'workers.execute-task:codex',
-      '(a) elevation_reason + write_engine name the codex signal', JSON.stringify(a));
+  try {
+    withHermeticHome(() => {
+      // (a) shared + workers.execute-task: codex + auto → elevated worktree.
+      const a = iso.resolveEffectiveMode(mk(iso_('shared') + 'workers:\n  execute-task: codex\n  require_worktree: auto\n'));
+      assert(a.elevated === true && a.mode === 'worktree' && a.user_mode === 'shared',
+        '(a) shared + codex worker + auto → elevated worktree', JSON.stringify(a));
+      assert(a.elevation_reason === 'require_worktree:auto workers.execute-task:codex' && a.write_engine === 'workers.execute-task:codex',
+        '(a) elevation_reason + write_engine name the codex signal', JSON.stringify(a));
 
-    // (b) shared + gpt id in routing executor + auto → elevated.
-    const b = iso.resolveEffectiveMode(mk(iso_('shared') + 'routing:\n  backend:\n    executor:\n      standard: [claude-sonnet-5, gpt-5.6]\nworkers:\n  require_worktree: auto\n'));
-    assert(b.elevated === true && b.mode === 'worktree',
-      '(b) shared + gpt routing executor + auto → elevated', JSON.stringify(b));
-    assert(/routing\.backend\.executor\.standard:gpt/.test(b.elevation_reason),
-      '(b) elevation_reason names the routing gpt cell', JSON.stringify(b));
+      // (b) shared + gpt id in routing executor + auto → elevated.
+      const b = iso.resolveEffectiveMode(mk(iso_('shared') + 'routing:\n  backend:\n    executor:\n      standard: [claude-sonnet-5, gpt-5.6]\nworkers:\n  require_worktree: auto\n'));
+      assert(b.elevated === true && b.mode === 'worktree',
+        '(b) shared + gpt routing executor + auto → elevated', JSON.stringify(b));
+      assert(/routing\.backend\.executor\.standard:gpt/.test(b.elevation_reason),
+        '(b) elevation_reason names the routing gpt cell', JSON.stringify(b));
 
-    // (b2) gemini routing (false-positive tolerated — bias toward detection).
-    const b2 = iso.resolveEffectiveMode(mk(iso_('shared') + 'routing:\n  frontend:\n    executor:\n      standard: [agy/gemini-3.1-pro]\nworkers:\n  require_worktree: auto\n'));
-    assert(b2.elevated === true && /:gemini/.test(b2.elevation_reason),
-      '(b2) shared + gemini routing executor + auto → elevated (generous detection)', JSON.stringify(b2));
+      // (b2) gemini routing (false-positive tolerated — bias toward detection).
+      const b2 = iso.resolveEffectiveMode(mk(iso_('shared') + 'routing:\n  frontend:\n    executor:\n      standard: [agy/gemini-3.1-pro]\nworkers:\n  require_worktree: auto\n'));
+      assert(b2.elevated === true && /:gemini/.test(b2.elevation_reason),
+        '(b2) shared + gemini routing executor + auto → elevated (generous detection)', JSON.stringify(b2));
 
-    // (c) shared + claude-only routing/workers + auto → NOT elevated.
-    const c = iso.resolveEffectiveMode(mk(iso_('shared') + 'routing:\n  backend:\n    executor:\n      standard: [claude-opus-4-8]\nworkers:\n  execute-task: claude\n  require_worktree: auto\n'));
-    assert(c.elevated === false && c.mode === 'shared',
-      '(c) shared + claude-only + auto → stays shared (no false-negative concern here)', JSON.stringify(c));
+      // (c) shared + claude-only routing/workers + auto → NOT elevated.
+      const c = iso.resolveEffectiveMode(mk(iso_('shared') + 'routing:\n  backend:\n    executor:\n      standard: [claude-opus-4-8]\nworkers:\n  execute-task: claude\n  require_worktree: auto\n'));
+      assert(c.elevated === false && c.mode === 'shared',
+        '(c) shared + claude-only + auto → stays shared (no false-negative concern here)', JSON.stringify(c));
 
-    // (d) worktree user mode + any write-engine → no-op (already isolated).
-    const d = iso.resolveEffectiveMode(mk(iso_('worktree') + 'workers:\n  execute-task: codex\n  require_worktree: auto\n'));
-    assert(d.elevated === false && d.mode === 'worktree' && d.user_mode === 'worktree',
-      '(d) worktree user mode + codex → elevated:false (no-op)', JSON.stringify(d));
+      // (d) worktree user mode + any write-engine → no-op (already isolated).
+      const d = iso.resolveEffectiveMode(mk(iso_('worktree') + 'workers:\n  execute-task: codex\n  require_worktree: auto\n'));
+      assert(d.elevated === false && d.mode === 'worktree' && d.user_mode === 'worktree',
+        '(d) worktree user mode + codex → elevated:false (no-op)', JSON.stringify(d));
 
-    // (e) require_worktree: false + codex → NEVER elevate (byte-identical invariant).
-    const e = iso.resolveEffectiveMode(mk(iso_('shared') + 'workers:\n  execute-task: codex\n  require_worktree: false\n'));
-    assert(e.elevated === false && e.mode === 'shared',
-      '(e) false + codex write-engine → never elevate (invariant)', JSON.stringify(e));
+      // (e) require_worktree: false + codex → NEVER elevate (byte-identical invariant).
+      const e = iso.resolveEffectiveMode(mk(iso_('shared') + 'workers:\n  execute-task: codex\n  require_worktree: false\n'));
+      assert(e.elevated === false && e.mode === 'shared',
+        '(e) false + codex write-engine → never elevate (invariant)', JSON.stringify(e));
 
-    // (f) require_worktree: true → always worktree, from shared AND from branch.
-    const f1 = iso.resolveEffectiveMode(mk(iso_('shared') + 'workers:\n  require_worktree: true\n'));
-    assert(f1.elevated === true && f1.mode === 'worktree' && f1.user_mode === 'shared',
-      '(f) true + shared (claude-only) → elevated worktree', JSON.stringify(f1));
-    const f2 = iso.resolveEffectiveMode(mk(iso_('branch') + 'workers:\n  require_worktree: true\n'));
-    assert(f2.elevated === true && f2.mode === 'worktree' && f2.user_mode === 'branch',
-      '(f) true + branch → elevated worktree', JSON.stringify(f2));
+      // (f) require_worktree: true → always worktree, from shared AND from branch.
+      const f1 = iso.resolveEffectiveMode(mk(iso_('shared') + 'workers:\n  require_worktree: true\n'));
+      assert(f1.elevated === true && f1.mode === 'worktree' && f1.user_mode === 'shared',
+        '(f) true + shared (claude-only) → elevated worktree', JSON.stringify(f1));
+      const f2 = iso.resolveEffectiveMode(mk(iso_('branch') + 'workers:\n  require_worktree: true\n'));
+      assert(f2.elevated === true && f2.mode === 'worktree' && f2.user_mode === 'branch',
+        '(f) true + branch → elevated worktree', JSON.stringify(f2));
 
-    // (g) branch + codex + auto → NOT elevated (auto elevation scoped to shared).
-    const g = iso.resolveEffectiveMode(mk(iso_('branch') + 'workers:\n  execute-task: codex\n  require_worktree: auto\n'));
-    assert(g.elevated === false && g.mode === 'branch',
-      '(g) branch + codex + auto → not elevated (auto scoped to shared)', JSON.stringify(g));
+      // (g) branch + codex + auto → NOT elevated (auto elevation scoped to shared).
+      const g = iso.resolveEffectiveMode(mk(iso_('branch') + 'workers:\n  execute-task: codex\n  require_worktree: auto\n'));
+      assert(g.elevated === false && g.mode === 'branch',
+        '(g) branch + codex + auto → not elevated (auto scoped to shared)', JSON.stringify(g));
 
-    // (h) detectExternalWriteEngine unit: codex/gpt/gemini detected, claude not.
-    const hCodex = iso.detectExternalWriteEngine(mk('workers:\n  execute-task: codex\n'));
-    assert(hCodex.detected === true && hCodex.reason === 'workers.execute-task:codex',
-      '(h) detect: workers.execute-task:codex → detected', JSON.stringify(hCodex));
-    const hGpt = iso.detectExternalWriteEngine(mk('routing:\n  backend:\n    executor:\n      standard: [gpt-5.6]\n'));
-    assert(hGpt.detected === true && /:gpt/.test(hGpt.reason),
-      '(h) detect: routing gpt executor → detected', JSON.stringify(hGpt));
-    const hGem = iso.detectExternalWriteEngine(mk('routing:\n  backend:\n    executor:\n      standard: [agy/gemini-3.1-pro]\n'));
-    assert(hGem.detected === true && /:gemini/.test(hGem.reason),
-      '(h) detect: routing gemini executor → detected', JSON.stringify(hGem));
-    const hClaude = iso.detectExternalWriteEngine(mk('workers:\n  execute-task: claude\nrouting:\n  backend:\n    executor:\n      standard: [claude-opus-4-8]\n'));
-    assert(hClaude.detected === false && hClaude.reason === null,
-      '(h) detect: claude-only workers+routing → not detected', JSON.stringify(hClaude));
+      // (h) detectExternalWriteEngine unit: codex/gpt/gemini detected, claude not.
+      const hCodex = iso.detectExternalWriteEngine(mk('workers:\n  execute-task: codex\n'));
+      assert(hCodex.detected === true && hCodex.reason === 'workers.execute-task:codex',
+        '(h) detect: workers.execute-task:codex → detected', JSON.stringify(hCodex));
+      const hGpt = iso.detectExternalWriteEngine(mk('routing:\n  backend:\n    executor:\n      standard: [gpt-5.6]\n'));
+      assert(hGpt.detected === true && /:gpt/.test(hGpt.reason),
+        '(h) detect: routing gpt executor → detected', JSON.stringify(hGpt));
+      const hGem = iso.detectExternalWriteEngine(mk('routing:\n  backend:\n    executor:\n      standard: [agy/gemini-3.1-pro]\n'));
+      assert(hGem.detected === true && /:gemini/.test(hGem.reason),
+        '(h) detect: routing gemini executor → detected', JSON.stringify(hGem));
+      const hClaude = iso.detectExternalWriteEngine(mk('workers:\n  execute-task: claude\nrouting:\n  backend:\n    executor:\n      standard: [claude-opus-4-8]\n'));
+      assert(hClaude.detected === false && hClaude.reason === null,
+        '(h) detect: claude-only workers+routing → not detected', JSON.stringify(hClaude));
 
-    // (h2) detect-error path fails SAFE (elevates), not open — text-anchor on
-    // the catch block since forcing an internal throw (module-load failure)
-    // isn't feasible without mocking require() internals.
-    const isoSrcForH2 = fs.readFileSync(path.join(SCRIPTS, 'forge-isolation.js'), 'utf8');
-    assert(/catch \{ return \{ detected: true, reason: 'detect-error \(fail-safe: elevating\)' \}; \}/.test(isoSrcForH2),
-      '(h2) detectExternalWriteEngine catch fails safe (detected:true) on internal error');
+      // (h2) detect-error path fails SAFE (elevates), not open — text-anchor on
+      // the catch block since forcing an internal throw (module-load failure)
+      // isn't feasible without mocking require() internals.
+      const isoSrcForH2 = fs.readFileSync(path.join(SCRIPTS, 'forge-isolation.js'), 'utf8');
+      assert(/catch \{ return \{ detected: true, reason: 'detect-error \(fail-safe: elevating\)' \}; \}/.test(isoSrcForH2),
+        '(h2) detectExternalWriteEngine catch fails safe (detected:true) on internal error');
 
-    // (i) require_worktree fallback: invalid/absent → auto (default).
-    assert(iso.resolveRequireWorktree(mk('workers:\n  require_worktree: bogus\n')) === 'auto',
-      '(i) invalid require_worktree → auto', 'bogus');
-    assert(iso.resolveRequireWorktree(mk(iso_('shared'))) === 'auto',
-      '(i) absent require_worktree → auto (default)', 'absent');
-  });
+      // (i) require_worktree fallback: invalid/absent → auto (default).
+      assert(iso.resolveRequireWorktree(mk('workers:\n  require_worktree: bogus\n')) === 'auto',
+        '(i) invalid require_worktree → auto', 'bogus');
+      assert(iso.resolveRequireWorktree(mk(iso_('shared'))) === 'auto',
+        '(i) absent require_worktree → auto (default)', 'absent');
+    });
 
-  // (j) CLI --effective-mode prints the JSON git-free (spot-check).
-  withHermeticHome(({ env }) => {
-    const dir = mk(iso_('shared') + 'workers:\n  execute-task: codex\n  require_worktree: auto\n');
-    const out = runScript('forge-isolation.js', ['--effective-mode', '--cwd', dir], { env });
-    let parsed = null;
-    try { parsed = JSON.parse(out.stdout); } catch {}
-    assert(parsed && parsed.elevated === true && parsed.mode === 'worktree',
-      '(j) --effective-mode CLI prints elevated worktree JSON', out.stdout.slice(0, 200));
-  });
+    // (j) CLI --effective-mode prints the JSON git-free (spot-check).
+    withHermeticHome(({ env }) => {
+      const dir = mk(iso_('shared') + 'workers:\n  execute-task: codex\n  require_worktree: auto\n');
+      const out = runScript('forge-isolation.js', ['--effective-mode', '--cwd', dir], { env });
+      let parsed = null;
+      try { parsed = JSON.parse(out.stdout); } catch {}
+      assert(parsed && parsed.elevated === true && parsed.mode === 'worktree',
+        '(j) --effective-mode CLI prints elevated worktree JSON', out.stdout.slice(0, 200));
+    });
 
-  // (k) setup/cleanup JSON contract gains elevated/elevation_reason/user_mode.
-  const isoSource = fs.readFileSync(path.join(SCRIPTS, 'forge-isolation.js'), 'utf8');
-  assert(/resolveEffectiveMode/.test(isoSource) && /elevation_reason:[ \t]*eff\.elevation_reason/.test(isoSource),
-    '(k) setupForRun/cleanupForRun consume resolveEffectiveMode + carry elevation_reason');
-  assert(/resolveEffectiveMode,[ \t]*detectExternalWriteEngine,[ \t]*resolveRequireWorktree/.test(isoSource),
-    '(k) three resolvers exported from module.exports');
+    // (k) setup/cleanup JSON contract gains elevated/elevation_reason/user_mode.
+    const isoSource = fs.readFileSync(path.join(SCRIPTS, 'forge-isolation.js'), 'utf8');
+    assert(/resolveEffectiveMode/.test(isoSource) && /elevation_reason:[ \t]*eff\.elevation_reason/.test(isoSource),
+      '(k) setupForRun/cleanupForRun consume resolveEffectiveMode + carry elevation_reason');
+    assert(/resolveEffectiveMode,[ \t]*detectExternalWriteEngine,[ \t]*resolveRequireWorktree/.test(isoSource),
+      '(k) three resolvers exported from module.exports');
 
-  // (l) knob-count: require_worktree lands under existing workers section.
-  const engine = require('./forge-prefs.js');
-  const view = require('./forge-prefs-view.js');
-  withHermeticHome(() => {
-    const project = mkTmp('require-worktree-catalog');
-    const schema = engine.loadSchema();
-    const expectedLeaves = independentSchemaLeafKeys(schema);
-    const catalog = view.buildCatalog(project);
-    const catalogPaths = new Set(catalog.knobs.map((k) => k.path));
-    assert(setEqual(catalogPaths, expectedLeaves.leafPaths),
-      '(l) viewer lists exactly the knob set the schema declares',
-      describeSetDiff(catalogPaths, expectedLeaves.leafPaths));
-    assert(setEqual(new Set(catalog.knobs.map((k) => k.section)), expectedLeaves.sections),
-      '(l) section set includes adaptive memory policy', '');
-    const rw = catalog.knobs.find((k) => k.path === 'workers.require_worktree');
-    assert(!!rw && rw.section === 'workers', '(l) require_worktree catalogued under workers', JSON.stringify(rw));
-    assert(schema.properties.workers.properties.require_worktree
-        && schema.properties.workers.properties.require_worktree.default === 'auto',
-      '(l) schema workers.require_worktree default auto');
-  });
+    // (l) knob-count: require_worktree lands under existing workers section.
+    const engine = require('./forge-prefs.js');
+    const view = require('./forge-prefs-view.js');
+    withHermeticHome(() => {
+      const project = makeFixture('require-worktree-catalog');
+      const schema = engine.loadSchema();
+      const expectedLeaves = independentSchemaLeafKeys(schema);
+      const catalog = view.buildCatalog(project);
+      const catalogPaths = new Set(catalog.knobs.map((k) => k.path));
+      assert(setEqual(catalogPaths, expectedLeaves.leafPaths),
+        '(l) viewer lists exactly the knob set the schema declares',
+        describeSetDiff(catalogPaths, expectedLeaves.leafPaths));
+      assert(setEqual(new Set(catalog.knobs.map((k) => k.section)), expectedLeaves.sections),
+        '(l) section set includes adaptive memory policy', '');
+      const rw = catalog.knobs.find((k) => k.path === 'workers.require_worktree');
+      assert(!!rw && rw.section === 'workers', '(l) require_worktree catalogued under workers', JSON.stringify(rw));
+      assert(schema.properties.workers.properties.require_worktree
+          && schema.properties.workers.properties.require_worktree.default === 'auto',
+        '(l) schema workers.require_worktree default auto');
+    });
+  } finally {
+    for (const dir of fixtures) cleanup(dir);
+  }
 
   // (m) scaffold present in forge-agent-prefs.md § Workers Settings.
   const prefsDoc = SCAFFOLD;

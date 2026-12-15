@@ -359,6 +359,20 @@ fabricate a receipt or promote a result/request JSON to one.
 
 ## Observe writers in the real host
 
+For a rejected read-only standalone Claude plan, the current owner session can
+recover a stopped coordinator when the original receipt identifies a structured
+field rejection and the signed terminal and close audit match that attempt. The
+current validator must still reject the retained plan. The owner surface and
+planned artifact must match the attempt, and the recovery census measures every
+code root. The private transcript must record zero write/shell activity and
+zero spawned/background subagents. Missing counters leave this path unavailable.
+Use the same `recoverOwnerWindow` API with the current observation
+hash. In addition to the complete live writer census and root reconciliation,
+the host binds `previous_coordinator` to its actual CLI join and `closed_sidecar`
+to the joined worker PID and verified close digest in `scope.rejected_terminal`.
+This releases coordination only. The invalid output and failed receipt remain
+in place, with no promotion, transfer, or new inference.
+
 The assistant performs this step; the operator need not implement a lock wrapper.
 Use only tools actually exposed by the current host, with their real schemas.
 Identify the previous owner session and the complete set of its possible native
