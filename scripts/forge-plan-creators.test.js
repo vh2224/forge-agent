@@ -164,7 +164,7 @@ function beginExecute(dir, task, key) {
 }
 // Synthetic ready receipt and joined local process, as in the original R9 fixture.
 // The real pause API still validates request/plan, owner, workflow and root bindings.
-function genuineDecompositionPause(dir, task, key) {
+function genuineDecompositionPause(dir, task, key, status = 'done') {
   const begun = beginExecute(dir, task, key);
   assert.strictEqual(begun.ok, true, JSON.stringify(begun));
   const record = controller.lookupRecord(dir, 'transaction', key), planFile = taskFile(dir, task);
@@ -173,7 +173,7 @@ function genuineDecompositionPause(dir, task, key) {
   const receipt = path.join(dir, '.gsd', `${key}.receipt.json`);
   fs.writeFileSync(receipt, JSON.stringify({ phase: 'ready', fingerprint: require('./forge-unit-sidecar').artifactFingerprint(request),
     recovery_identity_sha256: require('./forge-code-roots').digest(require('./forge-attempt-recovery').requestIdentity(request)),
-    execution: { inputs: { [planFile]: sha(fs.readFileSync(planFile)) } }, result: { status: 'done', questions: [] } }));
+    execution: { inputs: { [planFile]: sha(fs.readFileSync(planFile)) } }, result: { status, questions: [] } }));
   const stopped = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true });assert.strictEqual(stopped.status, 0);
   const context = { request, receipt_path: receipt, begin_key: key, begin_checksum: controller.recordChecksum(record),
     roots: [{ root_id: 'primary', path: dir }], pending_questions: [] };
@@ -619,6 +619,20 @@ test('issue343 U0e the mutation chain is exact, bound to its owner and fails clo
   assert.deepStrictEqual([chainNames(dir), fs.readdirSync(staging)], [['0001.json', '0002.json', '0003.json', '0004.json'], []]);
   const current = pv.assertCurrentGeneration(dir, { milestone: M, slice: S, validation_key: f.validationKey });
   assert.deepStrictEqual([current.task_ids, current.amendment.sequence], [['T01', 'T02', 'T03', 'T04'], 4], 'the last admitted amendment is the anchor');
+});
+
+test('decompose-pause accepts a settled partial or blocked parent and refuses an unsettled status', () => {
+  for (const status of ['partial', 'blocked']) {
+    const dir = planned('dp-' + status, VALID()).dir;
+    const { begin: parent, pause } = genuineDecompositionPause(dir, 'T01', 'dp-' + status + '-parent', status);
+    assert.strictEqual(pause.action, 'pause');assert.strictEqual(pause.result.status, 'cancelled', 'the stopped attempt is never accepted as delivery');
+    assert.strictEqual(pause.result.output.decomposition_attempt.begin_key, parent.idempotency_key);
+    ok(begin(dir, 'decompose', ['T01.1', 'T01.2'], { parent: 'T01' }), status + ' parent opens the decomposition intent');
+  }
+  for (const status of ['failed', 'cancelled']) {
+    const dir = planned('dp-' + status, VALID()).dir;
+    assert.throws(() => genuineDecompositionPause(dir, 'T01', 'dp-' + status + '-parent', status), error => error.code === 'settled-result-required', status + ' is not a settled attempt');
+  }
 });
 
 test('issue343 R9 single repair decomposes through real auto and next adapter without accepting parent', () => {

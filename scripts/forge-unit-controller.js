@@ -4020,6 +4020,12 @@ function decompositionPlanBinding(cwd, begin, options, proof, plan) {
   if (prior === undefined) throw new ControllerError('attempt-evidence-changed', 'only the exact original plan or canonical repair counter increment is accepted');
   return { original_plan_sha256: original, plan_transition: prior === plan.content ? 'unchanged' : 'repair-counter-only' };
 }
+// A parent is decomposed from any settled attempt: a finished one (done) and one
+// that stopped with work left (partial/blocked) alike. The attempt is never
+// accepted as delivery here: the pause records it as cancelled evidence, the
+// children carry the admitted work, and every request/receipt/stopped-writer/root
+// proof below stays exact for each status.
+const DECOMPOSABLE_ATTEMPT_STATUSES = Object.freeze(['done', 'partial', 'blocked']);
 function pauseDecomposition(cwd, input, options = {}) {
   resolvePrefs(cwd, options);
   return withMutex(cwd, 'unit-controller-transactions', () => {
@@ -4031,7 +4037,7 @@ function pauseDecomposition(cwd, input, options = {}) {
     // may have incremented repair_count, but its executable contract must still
     // be the admitted generation; receipt/request and stopped/root proof stay exact.
     require('./forge-plan-validation').assertSliceGeneration(cwd, { milestone: begin.milestone, slice: begin.after.state.active_slice });
-    const live = inspectSettledAttempt(cwd, begin, options, ['done'], false);
+    const live = inspectSettledAttempt(cwd, begin, options, DECOMPOSABLE_ATTEMPT_STATUSES, false);
     if (live.pending_questions.some(row => row.status === 'pending')) throw new ControllerError('pending-questions', 'decompose retains unanswered decisions');
     const plan = require('./forge-plan-validation').readOwnerTaskPlan(cwd, { milestone: begin.milestone, slice: begin.after.state.active_slice, task: begin.unit.id });
     if (plan.status !== 'ok') throw new ControllerError('attempt-evidence-missing', 'the current canonical parent plan is unavailable');
@@ -4460,7 +4466,7 @@ function decompositionEntry(cwd, input, unit, ownerToken, hostRuntime, options) 
   {
     const begin = lookupRecord(cwd, 'transaction', stored.begin_key);
     if (!begin || sha(begin) !== stored.begin_checksum) throw new ControllerError('attempt-evidence-changed', 'parent begin changed');
-    const { plan_sha256, original_plan_sha256, plan_transition, workflow_id, parent_step, max_steps, ...original } = stored, live = inspectSettledAttempt(cwd, begin, options, ['done'], false);
+    const { plan_sha256, original_plan_sha256, plan_transition, workflow_id, parent_step, max_steps, ...original } = stored, live = inspectSettledAttempt(cwd, begin, options, DECOMPOSABLE_ATTEMPT_STATUSES, false);
     if (sha(original) !== sha(live) || live.pending_questions.some(row => row.status === 'pending')) throw new ControllerError('attempt-evidence-changed', 'paused evidence or questions changed');
     const oldLease = forgeLease.readLease(forgeLease.leaseFile(cwd, paused.unit.key));
     if (oldLease.record || oldLease.corrupt) throw new ControllerError('lease-active', 'the parent is not released');
