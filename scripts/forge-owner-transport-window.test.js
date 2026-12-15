@@ -178,6 +178,39 @@ async function run(name,action){if(selector&&!name.startsWith(selectors[selector
    const again=await prep.startStandaloneTaskPreparation({...a,dispatchId:crypto.randomUUID()});assert.notEqual(again.reason_code,'owner-window-coordination-mismatch');assert.equal(windows.observed(a.contextRoot),null);
    const b=refusing(),nested=await prep.prepareStandaloneTask(b);
    assert.equal(nested.ok,false);assert.equal(nested.provider_called,false);assert.equal(nested.owner_window,undefined,'nested start must not report a stale held window');assert.equal(windows.observed(b.contextRoot),null);
+   for(const rootName of ['cwd','contextRoot']){
+    const invalid=fixture();
+    process.env.CODEX_THREAD_ID='fixture376-invalid-result-'+seq;
+    runs.add(invalid.contextRoot,{id:invalid.taskId,kind:'task',session_id:process.env.CODEX_THREAD_ID,host_runtime:'codex'});
+    const channels=path.dirname(invalid.resultFile),requestFile=path.join(channels,'request.json'),packet=path.join(channels,'packet.json');
+    const resultDir=path.join(invalid[rootName],'Temp');
+    fs.mkdirSync(resultDir);
+    invalid.resultFile=path.join(resultDir,'result.json');
+    fs.writeFileSync(requestFile,JSON.stringify(invalid));
+    fs.writeFileSync(packet,JSON.stringify({}));
+    for(const [args,provider] of [[['--start',requestFile],false],[['--accept-native',requestFile,packet],'unknown']]){
+     const rejected=cli(args);
+     assert.equal(rejected.status,1);
+     assert.equal(rejected.value.reason_code,'invalid-preparation-result-file');
+     assert.equal(rejected.value.diagnostic.stage,'input');
+     assert.equal(rejected.value.provider_called,provider);
+     assert(!JSON.stringify(rejected.value).includes('result.json'));
+     assert.equal(windows.observed(invalid.contextRoot),null);
+     assert.deepEqual(fs.readdirSync(resultDir),[]);
+    }
+   }
+   const unavailable=fixture();
+   process.env.CODEX_THREAD_ID='fixture376-unavailable-root-'+seq;
+   runs.add(unavailable.contextRoot,{id:unavailable.taskId,kind:'task',session_id:process.env.CODEX_THREAD_ID,host_runtime:'codex'});
+   const file=path.join(path.dirname(unavailable.resultFile),'request.json');
+   fs.writeFileSync(file,JSON.stringify({...unavailable,cwd:path.join(unavailable.cwd,'missing-checkout')}));
+   const missing=cli(['--start',file]);
+   assert.equal(missing.status,1);
+   assert.equal(missing.value.reason_code,'root-identity-unresolved');
+   assert.equal(missing.value.diagnostic.stage,'input');
+   assert.equal(missing.value.provider_called,false);
+   assert.equal(windows.observed(unavailable.contextRoot),null);
+   assert(!fs.existsSync(unavailable.resultFile+'.receipt.json'));
    // Pre-fix state: an observed window for a dispatch that never got a receipt.
    const c=refusing();windows.coordinatePreparation(prep.validateRequest(c),prep.preparationRequestFingerprint(prep.validateRequest(c)),{create:true,operation:'start'});assert(windows.observed(c.contextRoot));
    const ops=[],closed=await windows.settlePreparation(c,windows.createTransportAdapter(ch=>{ops.push(ch.operation);return{challenge_sha256:digest(ch),joined:true,possible_writers:0,reference:'fixture: no child launched'};}));
