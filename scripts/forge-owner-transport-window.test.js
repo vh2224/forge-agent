@@ -85,6 +85,40 @@ async function run(name,action){if(selector&&!name.startsWith(selectors[selector
   assert.equal(nextResult.ok,true,JSON.stringify(nextResult));assert.equal(nextResult.owner_window.status,'closed');assert.equal(windows.observed(q.contextRoot),null);
   const settlement=joins.find(c=>c.operation==='settle-cli-preparation');assert(settlement);assert.deepEqual(settlement.cli_joins.map(c=>c.mode),['--start','--accept-native']);assert(settlement.cli_joins.every(c=>c.closed&&c.status===0));
   assert.equal(controller.withOwnerBoundary(q.contextRoot,b=>b.noLeases()),true);
+  for(const allowSettlement of [false,true]){
+   const guarded=fixture();
+   runs.add(guarded.contextRoot,{id:guarded.taskId,kind:'task',session_id:process.env.CODEX_THREAD_ID,host_runtime:'codex'});
+   const file=path.join(path.dirname(guarded.resultFile),'request.json'),packet=path.join(path.dirname(guarded.resultFile),'packet.json');
+   fs.writeFileSync(file,JSON.stringify(guarded));
+   const guard=require('./forge-native-readonly-guard'),capture=guard.captureBaseline,observedJoins=[];
+   let nativeCalls=0;
+   guard.captureBaseline=options=>{assert.equal(options.mode,'code-only');return{ok:false,reason:guard.REASONS.UNAVAILABLE};};
+   try{
+    const guardedResult=await windows.runCliPreparation(file,{acceptanceFile:packet,
+     invokeNative:async()=>{nativeCalls++;assert.fail('guard refused before the native call');},
+     ownerTransportAdapter:require('./forge-doctor').createPreparationSettlementAdapter({hostRuntime:'codex',
+      observeWriters(challenge){
+       observedJoins.push(challenge);
+       return{...attest(challenge),coverage_complete:true,no_invocation_observed:allowSettlement,
+        unmeasured_code_contents_acknowledged:true,writers:[]};
+      },
+      reconcile:()=>({reconciled:true,reference:'fixture control and code roots'}),
+     }),
+    });
+    assert.equal(nativeCalls,0);
+    assert.equal(guardedResult.ok,false);assert.equal(guardedResult.provider_called,false);
+    assert.equal(guardedResult.reason_code,guard.REASONS.UNAVAILABLE);
+    assert.equal(guardedResult.owner_window.status,allowSettlement?'closed':'held');
+    assert.equal(Boolean(windows.observed(guarded.contextRoot)),!allowSettlement);
+    const receipt=JSON.parse(fs.readFileSync(guarded.resultFile+'.receipt.json'));
+    assert.equal(receipt.phase,'failed');assert.equal(receipt.failure.reason_code,guard.REASONS.UNAVAILABLE);
+    assert.equal(receipt.failure.provider_called,false);
+    assert(!fs.existsSync(path.join(guarded.contextRoot,prep.requiredArtifact(guarded))));
+    const failedJoin=observedJoins.find(challenge=>challenge.cli_joins?.length===2);
+    assert(failedJoin);assert.deepEqual(failedJoin.cli_joins.map(row=>row.mode),['--start','--accept-native']);
+    assert(failedJoin.cli_joins.every(row=>row.closed));
+   }finally{guard.captureBaseline=capture;}
+  }
   for(const mode of ['unknown','drift']){
    const negative=fixture();runs.add(negative.contextRoot,{id:negative.taskId,kind:'task',session_id:process.env.CODEX_THREAD_ID,host_runtime:'codex'});
    const file=path.join(path.dirname(negative.resultFile),'request.json'),packet=path.join(path.dirname(negative.resultFile),'packet.json');fs.writeFileSync(file,JSON.stringify(negative));

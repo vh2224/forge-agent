@@ -344,10 +344,12 @@ async function observeStopped(adapter,challenge,{requirePreviousOwnerStopped=tru
  const previous=challenge.previous_coordinator,coordinator=proof.previous_coordinator;
  if(previous&&(coordinator?.state!=='joined'||coordinator.pid!==previous.pid||coordinator.lock_generation!==previous.lock_generation
    ||typeof coordinator.reference!=='string'||!coordinator.reference.trim()||coordinator.reference.length>2048))fail('owner-window-previous-coordinator-unproven');
+ let closedSidecarReference;
  if(challenge.scope.measurement_profile===REJECTED_PREPARATION){
   const terminal=challenge.scope.rejected_terminal,worker=proof.closed_sidecar;
   if(worker?.state!=='joined'||worker.pid!==terminal.worker_pid||worker.close_sha256!==terminal.close_sha256
    ||typeof worker.reference!=='string'||!worker.reference.trim()||worker.reference.length>2048)fail('owner-window-writer-unproven');
+  closedSidecarReference=worker.reference;
  }
  if(challenge.scope.measurement_profile==='native-execution-orphan-coordination-v1'){
   const scope=challenge.scope.native_relay,host=proof.native_host_process,relay=proof.native_relay_process,joined=value=>value&&value.state==='joined'&&typeof value.reference==='string'&&value.reference.trim()&&value.reference.length<=2048;
@@ -360,7 +362,8 @@ async function observeStopped(adapter,challenge,{requirePreviousOwnerStopped=tru
  if(reconciliation?.scope_sha256!==challenge.scope_sha256||reconciliation.reconciled!==true||typeof reconciliation.reference!=='string'
    ||!reconciliation.reference.trim()||reconciliation.reference.length>2048)fail('owner-window-reconciliation-required');
  return{writer_reference:proof.reference,reconciliation_reference:reconciliation.reference,
-  ...(previous?{previous_coordinator_reference:coordinator.reference}:{})};
+  ...(previous?{previous_coordinator_reference:coordinator.reference}:{}),
+  ...(closedSidecarReference?{closed_sidecar_reference:closedSidecarReference}:{})};
 }
 function auditFile(owner,scopeSha,nonce){
  const base=windows.controlRoot(owner),directory=path.join(base,'owner-window-recovery');

@@ -705,15 +705,16 @@ async function runCliPreparation(requestFile,{acceptanceFile,invokeNative,ownerT
  if(started.action!=='invoke-native')throw error('owner-window-use-canonical-sidecar-continuation');
  const invocation=freezeTree(started.invocation),guard=require('./forge-native-readonly-guard');
  const baseline=request.hostRuntime==='codex'?guard.captureBaseline({owner,codeRoots,mode:'code-only'}):null;
- if(baseline&&baseline.ok!==true)throw error(baseline.reason_code||'owner-window-code-baseline-failed');
  let packet;
- try{const outcome=await invokeNative(invocation);if(outcome?.providerCalled!==true||!Object.prototype.hasOwnProperty.call(outcome,'rawResult'))throw error('native-host-provider-start-unproven');packet={route:started.route,rawResult:outcome.rawResult,invocationTelemetry:invocation.telemetry,providerCalled:true};}
+ if(baseline&&baseline.ok!==true){
+  packet={route:started.route,nativeFailure:{reason_code:baseline.reason,provider_called:false}};
+ }else try{const outcome=await invokeNative(invocation);if(outcome?.providerCalled!==true||!Object.prototype.hasOwnProperty.call(outcome,'rawResult'))throw error('native-host-provider-start-unproven');packet={route:started.route,rawResult:outcome.rawResult,invocationTelemetry:invocation.telemetry,providerCalled:true};}
  catch(e){const called=[true,false,'unknown'].includes(e.provider_called)?e.provider_called:'unknown';packet={route:started.route,nativeFailure:{reason_code:/^[a-z0-9-]{1,80}$/.test(e.code||'')?e.code:'native-host-invocation-failed',provider_called:called,...(called===true?{telemetry:invocation.telemetry}:{})}};}
  unchanged();
  // Callback completion and receipt state are insufficient. The opaque adapter
  // must attest all possible writers, including the actual native descendants.
  attestJoined({operation:'join-cli-native-preparation',owner,task_id:request.taskId,dispatch_id:request.dispatchId,request_sha256:prep.preparationRequestFingerprint(request),invocation_sha256:digest(invocation),cli_joins:cliJoins},attest);
- if(baseline){const check=guard.verifyBaseline(baseline.baseline,{writerStopped:true});if(check.ok!==true)packet={route:started.route,nativeFailure:{reason_code:check.reason_code||'native-readonly-surface-changed',provider_called:true,telemetry:invocation.telemetry}};}
+ if(baseline?.ok===true){const check=guard.verifyBaseline(baseline.baseline,{writerStopped:true});if(check.ok!==true)packet={route:started.route,nativeFailure:{reason_code:check.reason||'native-readonly-surface-changed',provider_called:true,telemetry:invocation.telemetry}};}
  for(const root of [owner,...codeRoots.map(row=>row.path)])xllm.validateResultFileTarget(acceptanceFile,root);
  fs.writeFileSync(acceptanceFile,JSON.stringify(packet)+'\n',{flag:'wx',mode:0o600});
  const second=await cli(['--accept-native',requestFile,acceptanceFile]);

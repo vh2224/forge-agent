@@ -135,6 +135,9 @@ const actor=(host,name)=>{process.env.CODEX_THREAD_ID=name;process.env.FORGE_CLA
  await assert.rejects(api.recover({...evidence,adapter:adapter(true,()=>{put(race,'fixture concurrent write');return {reconciled:true,reference:'fixture race'};})}),/owner-window-recovery-conflict/);
  assert(windows.observed(owner));fs.unlinkSync(race);
  const done=await api.recover({...evidence,adapter:adapter(true)});assert.equal(done.recovered,true);assert.equal(windows.observed(owner),null);
+ const recoveryAudit=JSON.parse(fs.readFileSync(done.audit_file));
+ assert.equal(recoveryAudit.closed_sidecar_reference,'actual child close observed');
+ assert.equal(recoveryAudit.scope.rejected_terminal.close_sha256,closed.close_sha256);
  assert.deepEqual(JSON.parse(fs.readFileSync(rejectedFile)),rejectedReceipt);assert(!fs.existsSync(path.join(owner,artifact)));
  assert.deepEqual(require('./forge-task-execution').protectedSnapshot(owner),surface);
  console.log('PASS real orphan custody across both hosts and same-session rejected read-only plan custody');

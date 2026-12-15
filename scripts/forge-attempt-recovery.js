@@ -1413,12 +1413,14 @@ async function recoverAttempt(options) {
       && request.scope === 'standalone-task' && inspection.phase === 'failed' && !inspection.valid_saved_response
       && inspection.writer_possible === false && inspection.receipt.route?.worker_mode === 'native'
       && inspection.receipt.failure?.reason_code === 'native-readonly-guard-unavailable'
-      && inspection.receipt.failure.provider_called === false && options.executionContract
+      && inspection.receipt.failure.provider_called === false
       && session.snapshot().attempts.at(-1)?.receipt
       && require('./forge-code-roots').key(fs.realpathSync.native(session.snapshot().attempts.at(-1).receipt))
         === require('./forge-code-roots').key(fs.realpathSync.native(options.receiptFile))) {
-    const guard = require('./forge-native-readonly-guard').captureBaseline({mode:'code-only',
-      owner:request.contextRoot,codeRoots:options.executionContract.code_roots.map(root=>root.path)});
+    const codeRoots = options.executionContract?.code_roots || [{ id: 'primary', path: request.cwd }];
+    const guard = require('./forge-native-readonly-guard').captureBaseline({
+      mode: 'code-only', owner: request.contextRoot, codeRoots,
+    });
     if (!guard.ok && guard.reason === 'native-readonly-guard-unavailable') unavailableNativePreparation.add(nextInput);
   }
   if (closed) provedReviewFixPrelaunch.add(nextInput);
