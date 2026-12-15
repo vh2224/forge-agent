@@ -962,8 +962,9 @@ WORKSPACE_REPOS: {workspace_repos}
 
 ## Instructions
 Return one `done` artifact at `.gsd/tasks/{TASK_ID}/{TASK_ID}-PLAN.md`.
-Open its content with `---`-fenced YAML frontmatter. Use this example as the
-structure, replacing its example paths and evidence with the task's real declarations:
+Open its content with a `---`-fenced YAML
+frontmatter block. Use this example as the structure, replacing its example
+paths and evidence with the task's real declarations:
 
 <!-- forge:standalone-plan-example:start -->
 ---
@@ -983,9 +984,10 @@ must_haves:
 ---
 <!-- forge:standalone-plan-example:end -->
 
-Use `tier` (task complexity: light|standard|heavy|max) and `effort` from
-low|medium|high|xhigh|max. Declare actual product paths or globs in `writes`,
-and nonempty `expected_output` paths covered by those writes. Keep at least
+Use `tier:` (task complexity: light|standard|heavy|max) and `effort:` from
+low|medium|high|xhigh|max. Declare `writes:` (an array of the file paths or globs
+this task will create, modify or delete), and nonempty `expected_output:` paths
+covered by those writes. Keep at least
 one observable `must_haves.truths` entry. Each declared artifact requires a
 `path`, `provides`, and a numeric `min_lines`. Each declared key link requires
 `from`, `to`, and `via`. Use `[]` for empty dependency, artifact, or link lists.
