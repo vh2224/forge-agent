@@ -55,7 +55,49 @@ async function main(){
     assert.throws(()=>create({ownerVerificationEvents:undefined}),/events-proof-required/);
     assert.throws(()=>create({ownerVerificationEvents:{...eventProof,attestAppend:()=>({observed:false})}}),/events-attestation-required/);
     assert.throws(()=>create({ownerVerificationEvents:{...eventProof,appendedBytes:Buffer.from('{}\n')}}),/events-proof-required/);
+    {
+      const line=Buffer.from(JSON.stringify({event:'attempt-replay-refused',unit:'execute-task/T01',dispatch_id:r.dispatchId,
+        reason_code:'replay-refusal-retained-output',record_sha256:'a'.repeat(64)})+'\n');
+      fs.writeFileSync(eventsFile,Buffer.concat([beforeEvents,appendedEvents,line]));
+      assert.throws(()=>create({ownerVerificationEvents:{...eventProof,appendedBytes:Buffer.concat([appendedEvents,line])}}),/events-invalid/,
+        'replay refusal event without a replayed output');
+      fs.writeFileSync(eventsFile,Buffer.concat([beforeEvents,appendedEvents]));
+    }
     assert.throws(()=>create({request:{...r,linked_begin_key:'unsupported'}}),/scope-unsupported/);
+    // A canonical replay refused by owner metadata rewrote only the output file:
+    // the receipt and its capture still prove the verification failure.
+    {
+      const recoveryFile=r.resultFile+'.recovery.json',hadRecovery=fs.existsSync(recoveryFile),recoveryBytes=hadRecovery?fs.readFileSync(recoveryFile):null;
+      const replayed=JSON.stringify({...JSON.parse(outputBytes),reason_code:'execution-protected-metadata',recovery:'replay-publication'});
+      const history=rows=>fs.writeFileSync(recoveryFile,JSON.stringify({schema_version:2,attempts:rows.map(([reason_code,layer])=>({reason_code,layer}))}));
+      try{
+        fs.writeFileSync(r.resultFile,replayed);
+        history([['execution-verification-failed','publication'],['execution-protected-metadata','publication']]);
+        assert(successor.read(create(),r),'replayed output keeps the proven verification failure eligible');
+        const refusalLine=Buffer.from(JSON.stringify({event:'attempt-replay-refused',unit:'execute-task/T01',dispatch_id:r.dispatchId,
+          reason_code:'replay-refusal-retained-output',record_sha256:'a'.repeat(64)})+'\n');
+        const withRefusal=bytes=>({...eventProof,appendedBytes:bytes,attestAppend:()=>({observed:true,reference:'fixture:replay-refusal-event'})});
+        fs.writeFileSync(eventsFile,Buffer.concat([beforeEvents,appendedEvents,refusalLine]));
+        assert(successor.read(create({ownerVerificationEvents:withRefusal(Buffer.concat([appendedEvents,refusalLine]))}),r),'canonical replay refusal event');
+        const foreignLine=Buffer.from(refusalLine.toString().replace(r.dispatchId,'foreign-dispatch'));
+        fs.writeFileSync(eventsFile,Buffer.concat([beforeEvents,appendedEvents,foreignLine]));
+        assert.throws(()=>create({ownerVerificationEvents:withRefusal(Buffer.concat([appendedEvents,foreignLine]))}),/events-invalid/,'foreign dispatch refusal event');
+        fs.writeFileSync(eventsFile,Buffer.concat([beforeEvents,appendedEvents]));
+        history([['execution-protected-metadata','publication']]);
+        assert.throws(()=>create(),/parent-binding/,'history without the original verification failure');
+        history([['execution-verification-failed','publication'],['sidecar-unit-failed','publication']]);
+        assert.throws(()=>create(),/parent-binding/,'any other later refusal');
+        fs.writeFileSync(r.resultFile,JSON.stringify({...JSON.parse(replayed),recovery:undefined}));
+        history([['execution-verification-failed','publication'],['execution-protected-metadata','publication']]);
+        assert.throws(()=>create(),/parent-binding/,'metadata refusal outside a replay');
+        fs.unlinkSync(recoveryFile);fs.writeFileSync(r.resultFile,replayed);
+        assert.throws(()=>create(),/parent-binding/,'missing history');
+      }finally{
+        fs.writeFileSync(r.resultFile,outputBytes);
+        if(hadRecovery)fs.writeFileSync(recoveryFile,recoveryBytes);else if(fs.existsSync(recoveryFile))fs.unlinkSync(recoveryFile);
+      }
+      console.log('PASS successor accepts an output rewritten by a metadata-refused replay only with the proven original verification failure');
+    }
     await assert.rejects(side.runUnitSidecar(r,{verificationSuccessor:{}}),/capability-required/);
     const cap=create(),view=successor.read(cap,r);
     const stateFile=parent.recovery_baseline.state_file,stateBytes=fs.readFileSync(stateFile);
