@@ -164,7 +164,7 @@ function beginExecute(dir, task, key) {
 }
 // Synthetic ready receipt and joined local process, as in the original R9 fixture.
 // The real pause API still validates request/plan, owner, workflow and root bindings.
-function genuineDecompositionPause(dir, task, key, status = 'done') {
+function genuineDecompositionPause(dir, task, key, status = 'done', anchor = 'execution') {
   const begun = beginExecute(dir, task, key);
   assert.strictEqual(begun.ok, true, JSON.stringify(begun));
   const record = controller.lookupRecord(dir, 'transaction', key), planFile = taskFile(dir, task);
@@ -173,7 +173,8 @@ function genuineDecompositionPause(dir, task, key, status = 'done') {
   const receipt = path.join(dir, '.gsd', `${key}.receipt.json`);
   fs.writeFileSync(receipt, JSON.stringify({ phase: 'ready', fingerprint: require('./forge-unit-sidecar').artifactFingerprint(request),
     recovery_identity_sha256: require('./forge-code-roots').digest(require('./forge-attempt-recovery').requestIdentity(request)),
-    execution: { inputs: { [planFile]: sha(fs.readFileSync(planFile)) } }, result: { status, questions: [] } }));
+    ...(anchor === 'execution' ? { execution: { inputs: { [planFile]: sha(fs.readFileSync(planFile)) } } }
+      : { verification_seal: { plan_sha256: anchor === 'seal' ? sha(fs.readFileSync(planFile)) : '0'.repeat(64) } }), result: { status, questions: [] } }));
   const stopped = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true });assert.strictEqual(stopped.status, 0);
   const context = { request, receipt_path: receipt, begin_key: key, begin_checksum: controller.recordChecksum(record),
     roots: [{ root_id: 'primary', path: dir }], pending_questions: [] };
@@ -628,6 +629,13 @@ test('decompose-pause accepts a settled partial or blocked parent and refuses an
     assert.strictEqual(pause.action, 'pause');assert.strictEqual(pause.result.status, 'cancelled', 'the stopped attempt is never accepted as delivery');
     assert.strictEqual(pause.result.output.decomposition_attempt.begin_key, parent.idempotency_key);
     ok(begin(dir, 'decompose', ['T01.1', 'T01.2'], { parent: 'T01' }), status + ' parent opens the decomposition intent');
+  }
+  {
+    const dir = planned('dp-sealed', VALID()).dir;
+    const { pause } = genuineDecompositionPause(dir, 'T01', 'dp-sealed-parent', 'partial', 'seal');
+    assert.strictEqual(pause.result.output.decomposition_attempt.original_plan_sha256, sha(fs.readFileSync(taskFile(dir, 'T01'))), 'a sidecar receipt anchors the plan through its verification seal');
+    const foreign = planned('dp-foreign-seal', VALID()).dir;
+    assert.throws(() => genuineDecompositionPause(foreign, 'T01', 'dp-foreign-seal-parent', 'partial', 'foreign-seal'), error => error.code === 'attempt-evidence-changed', 'a seal of another plan is never an anchor');
   }
   for (const status of ['failed', 'cancelled']) {
     const dir = planned('dp-' + status, VALID()).dir;

@@ -4008,7 +4008,10 @@ function decompositionPlanBinding(cwd, begin, options, proof, plan) {
   if (!context?.request?.planFile || context.begin_key !== begin.idempotency_key || context.begin_checksum !== sha(begin)) throw new ControllerError('attempt-evidence-missing', 'original plan input binding required');
   const receipt = require('./forge-attempt-recovery').inspectReceipt(context.receipt_path);
   if (receipt.receipt_sha256 !== proof.receipt_sha256) throw new ControllerError('attempt-evidence-changed', 'original receipt changed');
-  const original = receipt.receipt.execution?.inputs?.[context.request.planFile];
+  // Native execution receipts retain their plan input; a milestone sidecar receipt
+  // without that block carries the hash its verification seal bound at dispatch.
+  const sealed = receipt.receipt.execution ? undefined : receipt.receipt.verification_seal?.plan_sha256;
+  const original = receipt.receipt.execution?.inputs?.[context.request.planFile] ?? sealed;
   if (typeof original !== 'string' || !/^[a-f0-9]{64}$/.test(original)) throw new ControllerError('attempt-evidence-missing', 'original plan hash is unknown; never infer an anchor');
   const digest = text => crypto.createHash('sha256').update(text).digest('hex'), candidates = new Set([plan.content]);
   const count = require('./forge-repair').readRepairCount(plan.content);
