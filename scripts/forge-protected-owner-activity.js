@@ -1554,7 +1554,9 @@ function createOwnerReconciliation(options = {}) {
       if (!Buffer.isBuffer(prior) || change.before !== null && sha(prior) !== change.before
           || change.before === null && prior.length) fail('owner-reconciliation-before-bytes-required');
       if (row.kind === 'hook-append' && prior.length > HOOK_FILE_MAX_BYTES) fail('owner-reconciliation-delta-limit');
-      const current = regular(path.join(view.owner, change.path), row.kind === 'hook-append' ? HOOK_FILE_MAX_BYTES : undefined);
+      // The canonical events log is appended up to 64 MiB (forge-attempt-abandon ownerAppend).
+      const current = regular(path.join(view.owner, change.path), row.kind === 'hook-append' ? HOOK_FILE_MAX_BYTES
+        : row.kind === 'replay-refusal-event' ? 64 * 1024 * 1024 : undefined);
       if (row.kind === 'same-unit-lease-clock') {
         if (change.path !== leasePath) fail('owner-reconciliation-lease-scope-invalid');
         const old = JSON.parse(prior), next = JSON.parse(current), immutable = value => Object.fromEntries(Object.entries(value).filter(([key]) => !['heartbeat_at', 'expires_at'].includes(key)));
@@ -1564,6 +1566,17 @@ function createOwnerReconciliation(options = {}) {
         if (!/^\.gsd\/forge\/evidence[-~][A-Za-z0-9_.~-]+\.jsonl$/.test(change.path)
             || current.length < prior.length || !current.subarray(0, prior.length).equals(prior) || current.at(-1) !== 10) fail('owner-reconciliation-append-invalid');
         hookAppendRows(prior, current);
+      } else if (row.kind === 'replay-refusal-event') {
+        // A metadata-refused canonical replay of this same attempt appends only its
+        // own refusal event; the operator reviewed it as part of this delta.
+        if (!operatorApproved || change.path !== '.gsd/forge/events.jsonl' || current.length <= prior.length
+            || !current.subarray(0, prior.length).equals(prior) || current.at(-1) !== 10) fail('owner-reconciliation-append-invalid');
+        let rows;
+        try { rows = new TextDecoder('utf-8', { fatal: true }).decode(current.subarray(prior.length)).trimEnd().split('\n').map(JSON.parse); }
+        catch { fail('owner-reconciliation-append-invalid'); }
+        if (!rows.length || rows.length > 16 || rows.some(event => Object.keys(event || {}).sort().join(',') !== 'dispatch_id,event,reason_code,record_sha256,unit'
+            || event.event !== 'attempt-replay-refused' || event.unit !== unit || event.dispatch_id !== r.dispatchId
+            || event.reason_code !== 'replay-refusal-retained-output' || !/^[a-f0-9]{64}$/.test(event.record_sha256 || ''))) fail('owner-reconciliation-append-invalid');
       } else if (row.kind === 'canonical-owner-transfer') {
         const proof = ownerTransfers.get(options.ownerTransfer);
         if (!proof || proof.requestHash !== roots.digest(r) || proof.recordPath !== change.path || !current.equals(proof.afterBytes)) fail('owner-reconciliation-transfer-proof-required');
