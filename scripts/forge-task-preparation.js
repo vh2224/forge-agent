@@ -574,19 +574,28 @@ function preparationIdentity(request, route = {}) {
     host: route.host_runtime || request?.hostRuntime, dispatch_id: request?.dispatchId };
 }
 
+function preflightPreparation(rawRequest) {
+  const request = validateRequest(rawRequest);
+  try {
+    return { request, receiptFile: unit.artifactAttemptFiles(request).receiptFile };
+  } catch {
+    throw preparationError('invalid-preparation-result-file', 'input');
+  }
+}
+
 async function startStandaloneTaskPreparation(rawRequest, deps = {}) {
   const windows = require('./forge-owner-transport-window');
   // Legacy --start/--accept remains strict and byte-compatible in its receipts.
   // A live host opts into the retained protected-window capability, never JSON.
-  let request;
-  try { request = validateRequest(rawRequest); }
+  let request, receiptFile;
+  try { ({ request, receiptFile } = preflightPreparation(rawRequest)); }
   catch (error) { return refused(error.stage || 'input', error.code || 'invalid-preparation-request'); }
   if (deps.ownerTransportAdapter) return windows.protectPreparation(request, deps.ownerTransportAdapter, () => startStandaloneTaskPreparationInsideOwnerWindow(rawRequest, deps));
   try {
     // Opened by this call (not reattached): a refusal before any attempt releases it below.
     const opened = !windows.observed(request.contextRoot || request.cwd);
     const cap = windows.coordinatePreparation(request, preparationRequestFingerprint(request),
-      { create: !fs.existsSync(unit.artifactAttemptFiles(request).receiptFile), operation: 'start' });
+      { create: !fs.existsSync(receiptFile), operation: 'start' });
     if (!cap) return startStandaloneTaskPreparationInsideOwnerWindow(rawRequest, deps);
     const result = await windows.withWindow(cap, () => startStandaloneTaskPreparationInsideOwnerWindow(rawRequest, deps));
     if (opened) {
@@ -695,7 +704,9 @@ function candidateFromPreparationResult(raw, delivery) {
 async function acceptStandaloneTaskPreparation(rawRequest, acceptance) {
   const windows = require('./forge-owner-transport-window');
   let request, cap;
-  try { request = validateRequest(rawRequest); cap = windows.coordinatePreparation(request, preparationRequestFingerprint(request), { create: false }); }
+  try { request = preflightPreparation(rawRequest).request; }
+  catch (error) { return refused(error.stage || 'input', error.code || 'invalid-preparation-request', undefined, 'unknown'); }
+  try { cap = windows.coordinatePreparation(request, preparationRequestFingerprint(request), { create: false }); }
   catch (error) { return refused('coordination', error.code || 'owner-window-unmeasured', undefined, 'unknown'); }
   return cap ? windows.withWindow(cap, async () => windows.coordinationResult(cap, await acceptStandaloneTaskPreparationInsideOwnerWindow(rawRequest, acceptance)))
     : acceptStandaloneTaskPreparationInsideOwnerWindow(rawRequest, acceptance);
@@ -761,15 +772,15 @@ async function prepareStandaloneTask(rawRequest, deps = {}) {
   const windows = require('./forge-owner-transport-window');
   // Legacy --start/--accept remains strict and byte-compatible in its receipts.
   // A live host opts into the retained protected-window capability, never JSON.
-  let request;
-  try { request = validateRequest(rawRequest); }
+  let request, receiptFile;
+  try { ({ request, receiptFile } = preflightPreparation(rawRequest)); }
   catch (error) { return refused(error.stage || 'input', error.code || 'invalid-preparation-request'); }
   if (deps.ownerTransportAdapter) return windows.protectPreparation(request, deps.ownerTransportAdapter, () => prepareStandaloneTaskInsideOwnerWindow(rawRequest, deps));
   try {
     // Opened by this call (not reattached): a refusal before any attempt releases it below.
     const opened = !windows.observed(request.contextRoot || request.cwd);
     const cap = windows.coordinatePreparation(request, preparationRequestFingerprint(request),
-      { create: !fs.existsSync(unit.artifactAttemptFiles(request).receiptFile), operation: 'start' });
+      { create: !fs.existsSync(receiptFile), operation: 'start' });
     if (!cap) return prepareStandaloneTaskInsideOwnerWindow(rawRequest, deps);
     const result = await windows.withWindow(cap, () => prepareStandaloneTaskInsideOwnerWindow(rawRequest, deps));
     if (opened) {
