@@ -576,6 +576,9 @@ function preparationIdentity(request, route = {}) {
 
 function preflightPreparation(rawRequest) {
   const request = validateRequest(rawRequest);
+  const { realDirectory } = require('./forge-code-roots');
+  realDirectory(path.resolve(request.cwd));
+  if (request.contextRoot) realDirectory(path.resolve(request.contextRoot));
   try {
     return { request, receiptFile: unit.artifactAttemptFiles(request).receiptFile };
   } catch {

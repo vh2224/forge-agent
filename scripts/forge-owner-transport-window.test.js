@@ -199,6 +199,18 @@ async function run(name,action){if(selector&&!name.startsWith(selectors[selector
      assert.deepEqual(fs.readdirSync(resultDir),[]);
     }
    }
+   const unavailable=fixture();
+   process.env.CODEX_THREAD_ID='fixture376-unavailable-root-'+seq;
+   runs.add(unavailable.contextRoot,{id:unavailable.taskId,kind:'task',session_id:process.env.CODEX_THREAD_ID,host_runtime:'codex'});
+   const file=path.join(path.dirname(unavailable.resultFile),'request.json');
+   fs.writeFileSync(file,JSON.stringify({...unavailable,cwd:path.join(unavailable.cwd,'missing-checkout')}));
+   const missing=cli(['--start',file]);
+   assert.equal(missing.status,1);
+   assert.equal(missing.value.reason_code,'root-identity-unresolved');
+   assert.equal(missing.value.diagnostic.stage,'input');
+   assert.equal(missing.value.provider_called,false);
+   assert.equal(windows.observed(unavailable.contextRoot),null);
+   assert(!fs.existsSync(unavailable.resultFile+'.receipt.json'));
    // Pre-fix state: an observed window for a dispatch that never got a receipt.
    const c=refusing();windows.coordinatePreparation(prep.validateRequest(c),prep.preparationRequestFingerprint(prep.validateRequest(c)),{create:true,operation:'start'});assert(windows.observed(c.contextRoot));
    const ops=[],closed=await windows.settlePreparation(c,windows.createTransportAdapter(ch=>{ops.push(ch.operation);return{challenge_sha256:digest(ch),joined:true,possible_writers:0,reference:'fixture: no child launched'};}));
