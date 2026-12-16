@@ -80,7 +80,7 @@ function fixture(opts = {}) {
   git(['init', '--quiet']);
   write(cwd, '.gitignore', '.gsd/\n'); write(cwd, 'scripts/result.js', 'module.exports = 1;\n'); write(cwd, 'scripts/check.js', CHECK);
   const removedPath = 'legacy/retired.js';
-  if (opts.removal) write(cwd, removedPath, 'module.exports = null;\n');
+  if (opts.removal && !opts.transientRemoval) write(cwd, removedPath, 'module.exports = null;\n');
   if (opts.restoreRemoval) write(cwd, 'legacy/standing.js', 'module.exports = false;\n');
   commit(git, 'r0 initial');
   const docs = opts.docs ? tempDir('forge-endpoint-docs2-') : null, docsGit = docs ? gitIn(docs) : null;
@@ -109,9 +109,12 @@ function fixture(opts = {}) {
   if (opts.restoreRemoval) tasks[1].writes.push(opts.globRemoval ? 'legacy/*.js' : removedPath);
   if (docs) tasks.push({ id: 'T03', root: 'docs', writes: ['check.js', 'notes.js'], verify: ['node check.js'], output: 'notes.js' });
   for (const task of tasks) {
-    if (opts.removal && task.id === 'T01') fs.unlinkSync(file(cwd, removedPath));
+    if (opts.removal && task.id === 'T01') {
+      if (opts.transientRemoval) write(cwd, removedPath, 'module.exports = null;\n');
+      fs.unlinkSync(file(cwd, removedPath));
+    }
     if (opts.stagedRemoval && task.id === 'T01') git(['add', '--', removedPath]);
-    if (opts.restoreRemoval && task.id === 'T02') write(cwd, removedPath, 'module.exports = true;\n');
+    if (opts.restoreRemoval && task.id === 'T02') write(cwd, opts.restoreAlias ? 'legacy/Retired.js' : removedPath, 'module.exports = true;\n');
     if (task.source) { write(cwd, 'scripts/result.js', task.source); commit(git, 'B legitimately changes the source verified by A'); }
     revisions.push(git(['rev-parse', 'HEAD']));
     const unit = { type: 'task', id: task.id, slice: 'S01', milestone: M }, base = `${sdir}/tasks/${task.id}/${task.id}`;
@@ -142,8 +145,13 @@ function fixture(opts = {}) {
     finish('execute-task/' + task.id);
     if (opts.removal && task.id === 'T01') {
       const taskProof = { cwd, milestone: M, slice: 'S01', task: task.id, begunAt: iso(t0), completedAt: completed['execute-task/T01'] };
-      assert(own.workspace.some(row => row.path === removedPath && row.hash === null), 'canonical capture records the tracked deletion');
-      assert.deepEqual(own.source_inventory.removed, [removedPath], 'deletion is observed independently of the null hash');
+      if (opts.transientRemoval) {
+        assert(!own.workspace.some(row => row.path === removedPath), 'a transient file leaves no workspace row');
+        assert(!own.source_inventory.ignored.includes(removedPath), 'the ignored inventory leaves the path absent');
+      } else {
+        assert(own.workspace.some(row => row.path === removedPath && row.hash === null), 'canonical capture records the tracked deletion');
+        assert.deepEqual(own.source_inventory.removed, [removedPath], 'deletion is observed independently of the null hash');
+      }
       const code = opts.requiredRemoval ? 'delivery-current-source-binding-missing' : undefined;
       for (const read of [clock.readCurrentTaskDelivery, clock.readHistoricalTaskDelivery]) {
         const measured = read(taskProof);
@@ -332,8 +340,8 @@ try {
   fs.unlinkSync(file(globFixture.cwd, 'scripts/new.js'));
   expectProof(globFixture, 'proven', null, 'endpoint glob recovers after exact source restoration');
   pass('endpoint-glob-current-universe');
-  for (const globRemoval of [false, true]) {
-    const removed = fixture({ removal: true, globRemoval, stagedRemoval: !globRemoval }), relative = 'legacy/retired.js', args = { cwd: removed.cwd, milestone: M };
+  for (const removal of [{ stagedRemoval: true }, { globRemoval: true }, { transientRemoval: true }]) {
+    const removed = fixture({ removal: true, ...removal }), relative = 'legacy/retired.js', args = { cwd: removed.cwd, milestone: M };
     assert.equal(endpoint.writeEndpointVerification(args).status, 'verified');
     assert(!json(removed.cwd, ENVELOPE).workspace.some(row => row.path === relative), 'endpoint captured a clean committed deletion');
     const binding = { path: relative, hash: null };
@@ -348,11 +356,14 @@ try {
   }
   const requiredRemoval = fixture({ removal: true, globRemoval: true, requiredRemoval: true });
   expectProof(requiredRemoval, 'unproven', 'endpoint-delivery-unproven', 'a deleted expected output cannot prove the historical delivery');
-  const restored = fixture({ removal: true, restoreRemoval: true, globRemoval: true });
-  fs.unlinkSync(file(restored.cwd, 'legacy/retired.js'));
-  commit(restored.git, 'remove the source again without a task delivery');
-  assert.equal(endpoint.writeEndpointVerification({ cwd: restored.cwd, milestone: M }).status, 'verified');
-  expectProof(restored, 'unproven', 'endpoint-scope-missing', 'a later positive task binding supersedes the earlier deletion');
+  for (const restoreAlias of [false, true]) {
+    const restored = fixture({ removal: true, restoreRemoval: true, globRemoval: true, restoreAlias, stagedRemoval: restoreAlias });
+    if (restoreAlias) assert(restored.git(['ls-tree', '-r', '--name-only', 'HEAD']).split('\n').includes('legacy/Retired.js'));
+    fs.unlinkSync(file(restored.cwd, restoreAlias ? 'legacy/Retired.js' : 'legacy/retired.js'));
+    commit(restored.git, 'remove the source again without a task delivery');
+    assert.equal(endpoint.writeEndpointVerification({ cwd: restored.cwd, milestone: M }).status, 'verified');
+    expectProof(restored, 'unproven', 'endpoint-scope-missing', 'a later positive task binding supersedes the earlier deletion');
+  }
   pass('endpoint-declared-removal-through-capture-task-proof-and-record');
   const written = endpoint.writeEndpointVerification({ cwd, milestone: M });
   assert.equal(written.status, 'verified', JSON.stringify(written));
