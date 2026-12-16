@@ -1368,11 +1368,18 @@ async function invokeClaudeSidecar(opts) {
         },
       });
     } catch { /* retention unavailable: the original transport still runs */ }
+    let calibration;
+    try { calibration = readCalibration({ model, effort: effort || 'medium', phase }, options.calibrationOptions); }
+    catch {
+      const refused = preSpawnRefusal(CLAUDE_SIDECAR_REASON_CODES.INVALID_OPTIONS);
+      refused.diagnostic = diagnostic('calibration-refused');
+      throw refused;
+    }
     const output = await runOwnedChild({
       cmd, args, cwd, env, timeoutMs: childTimeoutMs, terminateChild,
       onHeartbeat, heartbeatIntervalMs, validateCandidate: options.validateCandidate, signal: options.signal,
       requestedModel: model, resultContract, onProgress: options.onProgress, clock: options.monotonicClock,
-      calibration: readCalibration({ model, effort: effort || 'medium', phase }, options.calibrationOptions),
+      calibration,
       onLiveness, livenessIntervalMs, livenessPolicy: options.livenessPolicy,
       proofRoots, localProofIgnore, localProofFactory, localProofIntervalMs, progressIntervalMs,
       provisionalControl, onBeforeSpawn: options.onBeforeSpawn, promptFile,
