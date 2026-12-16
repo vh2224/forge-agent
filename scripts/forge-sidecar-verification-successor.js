@@ -43,12 +43,12 @@ function replayedVerificationFailure(r, parent, output) {
         || state.request_identity_sha256 !== parent.recovery_identity_sha256) return null;
     const matches = (value, known) => typeof value === 'string' && (roots.key(path.resolve(value)) === roots.key(path.resolve(known)));
     const current = row => matches(row?.receipt, receiptFile) && (matches(row.result, resultFile) || matches(row.result, r.resultFile));
-    const start = state.attempts.findIndex(current);
+    const start = state.attempts.findLastIndex(row => current(row)
+      && row.reason_code === 'execution-verification-failed' && row.layer === 'publication');
     if (start < 0) return null;
     const rows = state.attempts.slice(start);
-    if (rows.length < 2 || rows[0].reason_code !== 'execution-verification-failed'
-        || rows.some(row => !current(row) || row.layer !== 'publication')
-        || rows.slice(1).some(row => row.reason_code !== 'execution-protected-metadata')) return null;
+    if (rows.length < 2 || rows.slice(1).some(row => !current(row) || row.layer !== 'publication'
+        || row.reason_code !== 'execution-protected-metadata')) return null;
     return { file, sha256: hash(bytes), limit: recovery.RECOVERY_STATE_MAX_BYTES };
   } catch { return null; }
 }

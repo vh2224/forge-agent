@@ -22,6 +22,10 @@ async function main(){
     recovery.captureFailure({stateFile:r.recoveryStateFile,unit:'execute-task/T01',contract:f.contract,request:earlier,
       route:r.route,receiptFile:earlier.resultFile+'.receipt.json',layer:'transport-adapter',error:{code:'sidecar-timeout',provider_called:'unknown'}});
     await assert.rejects(side.runUnitSidecar(r,{onVerificationCheck:row=>observations.push(row)}),{code:'execution-verification-failed'});
+    // Model another verified failure in the same receipt's existing history.
+    // The actual replay below still uses the production metadata refusal path.
+    recovery.captureFailure({stateFile:r.recoveryStateFile,unit:'execute-task/T01',contract:f.contract,request:r,
+      route:r.route,receiptFile:f.receiptFile,layer:'publication',error:{code:'execution-verification-failed',provider_called:false}});
     const parentBytes=fs.readFileSync(f.receiptFile),outputBytes=fs.readFileSync(r.resultFile),parent=JSON.parse(parentBytes);
     assert.equal(calls,1);assert.equal(parent.phase,'executed');assert.equal(parent.result.status,'done');
     const capturedLeaseFile=require('./forge-unit-lease').leaseFile(f.owner,'execute-task/T01');
@@ -82,7 +86,7 @@ async function main(){
         assert(fs.readFileSync(eventsFile).equals(beforeRefusal));
         const replayed=fs.readFileSync(r.resultFile),historyBytes=fs.readFileSync(recoveryFile);
         const originalHistory=JSON.parse(historyBytes);
-        assert.deepEqual(originalHistory.attempts.map(row=>row.reason_code),['sidecar-timeout','execution-verification-failed','execution-protected-metadata']);
+        assert.deepEqual(originalHistory.attempts.map(row=>row.reason_code),['sidecar-timeout','execution-verification-failed','execution-verification-failed','execution-protected-metadata']);
         assert(successor.read(create(),r));
         const refusal=require('./forge-replay-refusal');
         const classification=refusal.classifyReplayRefusal({version:refusal.REFUSAL_SET_VERSION,receipt:parent,
@@ -105,7 +109,7 @@ async function main(){
         fs.writeFileSync(recordFile,journalBytes);
         fs.writeFileSync(eventsFile,beforeRefusal);
         for (const mutate of [
-          state => { state.attempts.splice(1,1); },
+          state => { state.attempts.splice(1,2); },
           state => { state.attempts.at(-1).result += '.foreign'; },
           state => { state.attempts.at(-1).reason_code = 'sidecar-unit-failed'; },
         ]) {
