@@ -51,13 +51,15 @@ function ownerRoot(options, writing = false) {
   }
 }
 function validCode(value) { return typeof value === 'string' && code(value) === value && !value.startsWith('/') && !value.split('/').some(part => !part || part === '.' || part === '..'); }
+// The plan creators admit one decimal suffix on a local task, such as T02.1.
+function subTaskId(value) { return typeof value === 'string' && /^T\d{2,}\.\d+$/.test(value) && shortId(value.split('.')[0], 'T'); }
 function shortId(value, prefix) { return typeof value === 'string' && new RegExp(`^${prefix}\\d{2,}$`).test(value) && ids.isValid(`M${value.slice(1)}`); }
 function bindingIdentity(options, origin, receipt = {}) {
   const unit = options.unit;
   if (!validCode(unit) || !/^[a-z][a-z0-9-]*\//.test(unit)) fail('pending-question-unit-invalid');
   const milestone = options.milestone ?? null, slice = options.slice ?? null, task = options.task ?? null, workflow = options.workflow_id ?? options.workflow ?? null;
   if (milestone !== null && (!ids.isValid(milestone) || ids.entityKind(milestone) !== 'milestone')
-      || slice !== null && !shortId(slice, 'S') || task !== null && !(shortId(task, 'T') || ids.isValid(task) && ids.entityKind(task) === 'task')
+      || slice !== null && !shortId(slice, 'S') || task !== null && !(shortId(task, 'T') || subTaskId(task) || ids.isValid(task) && ids.entityKind(task) === 'task')
       || workflow !== null && !ids.isValid(workflow)) fail('pending-question-scope-invalid');
   if (task && unit.startsWith('execute-task/') && unit.split('/')[1] !== task) fail('pending-question-origin-mismatch');
   if (origin !== 'owner' && (!['ready', 'failed'].includes(receipt.phase) || !dispatchCode(receipt.dispatch_id) || !/^[a-f0-9]{64}$/.test(receipt.fingerprint || ''))) fail('pending-question-origin-invalid');
