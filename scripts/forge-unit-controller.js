@@ -1221,10 +1221,15 @@ function resumedPauseOrigin(cwd, begin) {
 
 function originalEstimateKey(cwd, begin) {
   const seen = new Set();
-  while (begin?.resumed_pause) {
+  while (begin?.resumed_pause || begin?.linked_entry) {
     if (seen.has(begin.idempotency_key)) return null;
     seen.add(begin.idempotency_key);
-    begin = resumedPauseOrigin(cwd, begin)?.begin;
+    if (begin.linked_entry) {
+      const linked = inspectHistoricalLinkedEntry(cwd, begin.idempotency_key);
+      begin = verifiedFailure(cwd, lookupRecord(cwd, 'transaction', linked.failure_key))?.begin;
+    } else {
+      begin = resumedPauseOrigin(cwd, begin)?.begin;
+    }
   }
   return begin?.idempotency_key;
 }
@@ -4551,11 +4556,28 @@ function inspectPausedAttempt(cwd, record, options) {
   require('./forge-code-roots').claimGroups(record.write_claim);
   return { unit: paused.unit.key, receipt_sha256: live.receipt_sha256, request_sha256: live.request_sha256 };
 }
+function consumedFailureKey(begin) {
+  return `consume-failure:${sha({ begin: begin.idempotency_key, checksum: sha(begin) })}`;
+}
+
+// Only a committed, checksummed failure and its bound reentry may extend
+// the original estimate's producer lineage.
+function linkedEstimateSuccessor(cwd, begin) {
+  const key = consumedFailureKey(begin);
+  const failure = lookupRecord(cwd, 'transaction', key);
+  if (!failure || failure.phase !== 'committed') return null;
+  const entry = failureProjection(cwd, begin.milestone).find(row => row.transaction.idempotency_key === key)?.entry;
+  if (!entry || entry.milestone !== begin.milestone || entry.unit.key !== begin.unit.key
+      || entry.linked_entry.begin_checksum !== sha(begin)) return null;
+  inspectHistoricalLinkedEntry(cwd, entry.idempotency_key);
+  return entry;
+}
+
 function consumeFailure(cwd, request, options = {}) {
   resolvePrefs(cwd, options);
   return withMutex(cwd, 'unit-controller-transactions', () => {
     const input = object(request, 'request'), begin = terminalIdentity(cwd, input);
-    const key = `consume-failure:${sha({ begin: begin.idempotency_key, checksum: sha(begin) })}`;
+    const key = consumedFailureKey(begin);
     let transaction = lookupRecord(cwd, 'transaction', key);
     if (transaction && transaction.phase === 'committed') return terminalReplay(cwd, transaction);
     const output = forgeLease.withTerminalGuard(cwd, begin.unit.key, guard => {
@@ -4688,8 +4710,10 @@ function reenter(cwd, request, options = {}) {
         { milestone: input.milestone, unit: failure.unit, key, now: options.now, kind: 'reenter' });
       if (!admission.allowed) throw new ControllerError(admission.reason_code, 'Reentrada recusada pelo contrato de tempo da milestone', admission.details);
       // Only a new entry is readmitted against the real owner state; a committed one replays above.
+      const estimateBegin = failure.unit.type === 'estimate-milestone'
+        ? lookupRecord(cwd, 'transaction', failure.terminal_failure.begin_key) : null;
       assertTimeOptionAdmission(cwd, input.milestone, failure.unit, key, failure.terminal_failure.slice, options,
-        { beginKey: failure.terminal_failure.begin_key });
+        estimateBegin ? { beginKey: originalEstimateKey(cwd, estimateBegin) } : undefined);
       if (failureProjection(cwd, input.milestone).some(item => item.transaction.idempotency_key === failure.idempotency_key && item.entry)) throw new ControllerError('entry-conflict', 'falha já possui entrada');
       const concurrent = discoverRecords(cwd, 'transaction').some(item => item.milestone === input.milestone && item.action === 'begin'
         && item.idempotency_key !== failure.terminal_failure.begin_key && forgeLease.observe(cwd, item.unit.key).lease);
@@ -4872,7 +4896,7 @@ module.exports = {
   transactionDir, resultDir, boundaryDir, eventsFile, transactionFile,
   resultFile, boundaryFile, readEvents, readJson, writeAtomic,
   lookupRecord, recordCandidatePaths, preflightPaths,
-  consumeFailure, reenter, failureProjection, validateLinkedEntry, validateTerminalLinkedEntry, inspectHistoricalLinkedEntry, recordChecksum, sliceClosure,
+  consumeFailure, reenter, failureProjection, linkedEstimateSuccessor, validateLinkedEntry, validateTerminalLinkedEntry, inspectHistoricalLinkedEntry, recordChecksum, sliceClosure,
   // Issue 343 U5: the controller-terminal seam of a batch member's serial consolidation.
   prepareBatchTerminal, commitBatchTerminal,
   settleInterruptedLineage, verifyOwnerInterruption, pendingOwnerInterruptions, ownerInterruptionIdentity, writeStartedSidecarRegistry,

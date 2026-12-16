@@ -178,6 +178,8 @@ function producerProof(owner, milestone, suffix) {
       .map(pause => c.lookupRecord(owner, 'transaction', c.resumedBeginKey(pause)))
       .filter(resumed => committed(resumed, 'begin')
         && c.resumedPauseOrigin(owner, resumed)?.begin.idempotency_key === attempt.idempotency_key);
+    const linked = c.linkedEstimateSuccessor(owner, attempt);
+    if (linked) successors.push(linked);
     if (successors.length !== 1) break;
     [attempt] = successors;
   }

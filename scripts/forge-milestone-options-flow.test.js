@@ -163,6 +163,82 @@ async function toDecision(f, proposal = PROPOSALS.base) {
   return { first, estimate, done, blocked };
 }
 
+
+async function estimateAfterLinkedReentry() {
+  const f = fixture('codex', 'linked-estimate');
+  const estimate = invoke(f, 'next');
+  assert.equal(estimate.outcome, 'dispatch_required');
+  assert.equal(estimate.unit.key, 'estimate-milestone/' + M);
+  const basis = estimate.controller_result.details.time_options.producer_basis;
+  const roots = [{ root_id: 'primary', path: f.cwd }];
+  const recovery = require('./forge-attempt-recovery');
+  const live = { ...f.options,
+    captureEntryBaseline: () => ({ sha256: digest(basis), roots }),
+    entryAuthority: recovery.createAuthority(reference => ({ reference, status: 'resolved',
+      answer: 'authorize', resolved_at: iso(NOW + f.at) })),
+    processProbe: () => 'stopped',
+  };
+  let active = estimate;
+  for (let index = 0; index < 2; index++) {
+    const raw = { ...artifactRequest(f, estimate.unit.type), scope: 'milestone', phase: 'estimate' };
+    const failed = index === 0 ? raw : recovery.bindLinkedRequest({
+      ...raw, linked_begin_key: active.controller_result.details.transaction.idempotency_key,
+    }, { ...live, ownerToken: f.input.owner_token });
+    assert.equal(sidecar.beginArtifactAttempt(failed).state, 'started');
+    sidecar.failArtifactAttempt(failed, 'claude-prompt-io', 'adapter-failed', false);
+    const consumed = invoke(f, 'consume-failure', active.snapshot, {}, {
+      ...live, inspectAttempt: () => ({ request: failed, receipt_path: failed.resultFile + '.receipt.json', roots }),
+      reconcileRoots: ({ root, inspection }) => ({
+        root_id: root.root_id, process_stopped: inspection.process_stopped,
+        reconciled: root.path === fs.realpathSync.native(f.cwd) && !fs.existsSync(path.join(f.cwd, OPTIONS)),
+      }),
+    });
+    assert.equal(consumed.reason_code, 'failure-consumed', JSON.stringify(consumed.controller_result));
+
+    const entry = { entry_id: 'estimate-reentry-' + index, authorization_ref: 'fixture:retry-estimate',
+      failure_key: consumed.controller_result.details.failure_key,
+      failure_checksum: consumed.controller_result.details.failure_checksum };
+    const refused = invoke(f, 'reenter', consumed.snapshot, { unit: estimate.unit, entry });
+    assert.equal(refused.reason_code, 'entry-authority-required');
+    assert.equal(lease.observe(f.cwd, estimate.unit.key).lease, null);
+    if (index === 0) {
+      const scope = path.join(f.cwd, '.gsd/milestones', M, M + '-SCOPE.md');
+      const originalScope = fs.readFileSync(scope);
+      fs.appendFileSync(scope, 'Changed estimate inputs.\n');
+      const stale = invoke(f, 'reenter', consumed.snapshot, { unit: estimate.unit, entry }, live);
+      assert.equal(stale.reason_code, 'time-option-pending');
+      assert.equal(lease.observe(f.cwd, estimate.unit.key).lease, null);
+      fs.writeFileSync(scope, originalScope);
+    }
+    active = invoke(f, 'reenter', consumed.snapshot, { unit: estimate.unit, entry }, live);
+    assert.equal(active.reason_code, 'entry-ready', JSON.stringify(active.controller_result));
+    assert.deepEqual(active.controller_result.details.time_options.producer_basis, basis);
+  }
+  const request = recovery.bindLinkedRequest({
+    ...artifactRequest(f, estimate.unit.type), scope: 'milestone', phase: 'estimate', producerBasis: basis,
+    linked_begin_key: active.controller_result.details.transaction.idempotency_key,
+  }, { ...live, ownerToken: f.input.owner_token });
+  assert.equal(sidecar.beginArtifactAttempt(request).state, 'started');
+  const { result: delivered } = await sidecar.acceptArtifactResult(request, candidate(OPTIONS, JSON.stringify(PROPOSALS.base)), { providerCalled: true });
+  assert.equal(delivered.status, 'done');
+  const completed = invoke(f, 'complete', active.snapshot, { result: delivered });
+  assert.equal(completed.outcome, 'completed', JSON.stringify(completed.controller_result));
+
+  const decision = invoke(f, 'next', completed.snapshot);
+  assert.equal(decision.reason_code, 'time-option-pending', JSON.stringify(decision.controller_result));
+  assert.equal(selection.readSelectionState(f.cwd, M).status, 'decision-pending');
+  assert.equal(time.listOptions({ cwd: f.cwd, milestone: M }).records.length, 1);
+  assert.equal(controller.failureProjection(f.cwd, M).length, 2);
+  assert.equal(begins(f.cwd, estimate.unit.type).length, 3);
+  assert.equal(fs.existsSync(path.join(f.cwd, ROADMAP)), false);
+  assert.equal(invoke(f, 'resume-time-option', decision.snapshot).reason_code, 'time-option-pending');
+  answer(f, 'Sem contrato');
+  assert.equal(decide(f).choice, 'no-contract');
+  const plan = invoke(f, 'resume-time-option', decision.snapshot);
+  assert.equal(plan.unit.key, `plan-milestone/${M}`);
+  assert.equal(plan.snapshot.workflow_id, estimate.snapshot.workflow_id);
+}
+
 const ALLOCATION = [{ id: 'prep', kind: 'preparation', ms: 600000, nodes: ['PREP'] }, { id: 's1', kind: 'slice', slice: 'S01', ms: 1800000, nodes: ['N1'] },
   { id: 's2', kind: 'slice', slice: 'S02', ms: 1200000, nodes: ['N2'] }, { id: 's3', kind: 'slice', slice: 'S03', ms: 1200000, nodes: ['N3'] },
   { id: 's4', kind: 'slice', slice: 'S04', ms: 1200000, nodes: ['N4'] }, { id: 'int', kind: 'integration', ms: 600000, nodes: ['INT'] },
@@ -539,6 +615,7 @@ function legacyDag(host) {
 }
 
 async function main() {
+  await test('a completed linked estimate reaches the time decision without discarding prior failures', estimateAfterLinkedReentry);
   for (const host of ['claude', 'codex']) {
     await test(`${host}: enrolled contract milestone admits tasks by the scoped DAG (inverted list, explicit begin, slice identity, unknown/cycle/ambiguous)`, () => dagFlow(host));
     await test(`${host}: a selected allocated edge needs its task edge (removed/inverted/unbound refuse next, begin and fresh workflow without writes)`, () => bindingFlow(host));
