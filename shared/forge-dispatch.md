@@ -2886,9 +2886,13 @@ The three recovery layers are **mutually exclusive**. Every failure enters exact
 
 0. If `Agent()` returns and the return carries no parseable status → **Layer 0 only**, and it runs **before** every other layer. Layers 1–3 all key off a signal the worker emitted; a truncated worker emitted none, so routing it into any of them means classifying a value that was never read. Layer 0 either produces a status (from salvage or resume) — after which the normal path resumes at whichever layer that status selects — or it declares `blocked`.
 1. If `Agent()` throws → Layer 1 only. Never reaches Layer 2 or 3.
-2. If worker returns `status: blocked` → Layer 2 only. Never reaches Layer 1 or 3.
+2. Automatic handling of `status: blocked` belongs to Layer 2. An explicit operator choice to decompose a settled single-task attempt uses the administrative path described below.
 3. If worker returns `status: done` or `status: partial` → verification gate runs. If signals show must_have drift → Layer 3 only. The Retry Handler never sees verification results (Anti-recursion rule above).
 4. **`context_overflow` belongs to Layer 2, never Layer 3.** It is not a verification-signal failure — it is a capacity failure. Routing it to PRUNE would silently discard requirements under resource pressure. If the S03 context-monitor bridge reports severity CRITICAL, Node Repair **suppresses DECOMPOSE and PRUNE** entirely (see § Context-monitor suppression below) and forces RETRY or `blocked`.
+
+### Operator-approved decomposition
+
+The operator can choose administrative decomposition after a single execute-task attempt settles with a canonical ready receipt and a result of done, partial or blocked. The host uses the begin-bound inspector and verifies that every possible writer has joined, every physical root is reconciled, the original plan is bound to the attempt, and all required decisions are resolved. Forge Auto and Forge Next then use decompose-pause and the owner mutation gate. The parent remains unchecked while the children carry the admitted work.
 
 ### Replay, operational refusal, abandonment and new begin
 

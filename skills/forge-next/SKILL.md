@@ -1827,6 +1827,8 @@ One publisher owns the
 selected BEGIN. Resume the exact attempt or reconcile it through the controller
 before opening another. Complete through the normal controller after publication.
 
+When the operator explicitly chooses decomposition for a settled single-task attempt, use the administrative decompose path below. For a blocked or partial result, first require its canonical ready receipt, stop and join all possible writers, reconcile the physical roots, and preserve pending decisions. Use the real decompose-pause and owner mutation gates to validate the original attempt before running the planner.
+
 Parse the `---GSD-WORKER-RESULT---` block:
 - `status: done` → proceed to post-unit housekeeping
 - `status: partial` → write `continue.md`, update STATE, emit compact signal, stop
@@ -1858,7 +1860,7 @@ Parse the `---GSD-WORKER-RESULT---` block:
   This is a plain Bash call — never behind `AskUserQuestion`, never pauses the loop (AUTONOMY RULE intact). A non-zero `--add` exit is a warning, not a blocker for this stop path.
   <!-- item-capture:blocked:end -->
 
-**Node Repair gate (Layer 3 — disjoint from Layers 1 and 2):** Applies ONLY when `unit_type == execute-task`. Trigger: `status: done` AND `S##-VERIFICATION.md` rows show must_have drift (artifacts `substantive:false` / `wired:false`, test-quality flags) OR `status: partial` with must_haves unmet. `Agent()` throws → Layer 1. `status: blocked` → Layer 2. Do NOT overlap. See full spec: `shared/forge-dispatch.md § Node Repair`.
+**Node Repair gate (Layer 3 — disjoint from Layers 1 and 2):** Applies ONLY when `unit_type == execute-task`. Trigger: `status: done` AND `S##-VERIFICATION.md` rows show must_have drift (artifacts `substantive:false` / `wired:false`, test-quality flags) OR `status: partial` with must_haves unmet. `Agent()` throws → Layer 1. Automatic handling of `status: blocked` → Layer 2. An explicit operator choice uses the administrative decompose path after the settled-attempt gates. Do NOT overlap. See full spec: `shared/forge-dispatch.md § Node Repair`.
 
 1. **Read prefs** via the canonical engine CLI (single-knob convenience form — reads the jsonc catalog per layer; legacy Markdown without jsonc hard-stops — see `shared/forge-prefs-cutover.md`; NEVER a 3-file cascade node -e merge, MEM001 M005; default `2` on absence/parse error):
    ```bash

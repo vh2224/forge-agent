@@ -2139,6 +2139,8 @@ One publisher owns the
 selected BEGIN. Resume the exact attempt or reconcile it through the controller
 before opening another. Complete through the normal controller after publication.
 
+When the operator explicitly chooses decomposition for a settled single-task attempt, use the administrative decompose path below. For a blocked or partial result, first require its canonical ready receipt, stop and join all possible writers, reconcile the physical roots, and preserve pending decisions. Use the real decompose-pause and owner mutation gates to validate the original attempt before running the planner.
+
 Parse the `---GSD-WORKER-RESULT---` block:
 - `status: done` → proceed to post-unit housekeeping, then **immediately continue loop** (do NOT pause or ask user)
 - `status: partial` → write `continue.md`, update STATE, emit compact signal, tell the user `Trabalho parcial salvo em continue.md: {o que ficou feito}. Continua executável: {o que segue}. Decisão pendente: {ID ou nenhuma}. Para retomar: /forge-auto {RUN_ID}.`, **fire push (call-site 1):** use Push helper with message `"Forge {RUN_ID} travou — partial: {resumo do blocker}. Run pausado, requer ação manual."`, then **deactivate run NOW** (`node "$FORGE_SCRIPTS_DIR/forge-runs.js" --update "$RUN_ID" --json '{"active":false}'` — see `## Deactivate auto-mode indicator`), **stop loop**
@@ -2199,7 +2201,7 @@ Auto-recovery attempts (context_overflow, model_refusal, 429, 400) count as unit
 
 **Before any auto-recovery retry:** If the failed unit spawned a background task (visible via `TaskList` with `status: in_progress` and no owner), call `TaskStop({ task_id: <id> })` to terminate it cleanly before dispatching the retry.
 
-**Node Repair gate (Layer 3 — disjoint from Layers 1 and 2):** Applies ONLY when `unit_type == execute-task`. Trigger: `status: done` AND `S##-VERIFICATION.md` rows show must_have drift (artifacts `substantive:false` / `wired:false`, test-quality flags) OR `status: partial` with must_haves unmet. `Agent()` throws → Layer 1. `status: blocked` → Layer 2. Do NOT overlap. See full spec: `shared/forge-dispatch.md § Node Repair`.
+**Node Repair gate (Layer 3 — disjoint from Layers 1 and 2):** Applies ONLY when `unit_type == execute-task`. Trigger: `status: done` AND `S##-VERIFICATION.md` rows show must_have drift (artifacts `substantive:false` / `wired:false`, test-quality flags) OR `status: partial` with must_haves unmet. `Agent()` throws → Layer 1. Automatic handling of `status: blocked` → Layer 2. An explicit operator choice uses the administrative decompose path after the settled-attempt gates. Do NOT overlap. See full spec: `shared/forge-dispatch.md § Node Repair`.
 
 1. **Read prefs via the canonical engine CLI** (single-knob convenience form — reads the jsonc catalog per layer; legacy Markdown without jsonc hard-stops — see `shared/forge-prefs-cutover.md`; NEVER a 3-file cascade node -e merge, MEM001 M005):
    ```bash

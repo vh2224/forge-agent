@@ -1571,6 +1571,7 @@ function createOwnerReconciliation(options = {}) {
         // A metadata-refused canonical replay of this same attempt appends only its
         // own refusal event; the operator reviewed it as part of this delta.
         if (!operatorApproved || change.path !== '.gsd/forge/events.jsonl' || current.length <= prior.length
+            || current.length - prior.length > 16 * 2048
             || !current.subarray(0, prior.length).equals(prior) || current.at(-1) !== 10) fail('owner-reconciliation-append-invalid');
         try {
           const suffix = new TextDecoder('utf-8', { fatal: true }).decode(current.subarray(prior.length));
