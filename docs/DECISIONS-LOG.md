@@ -1350,3 +1350,9 @@ An admitted Sidecar successor could hit the lease deadline before writing its st
 The Sidecar path now persists the reservation inside the admitted owner window before starting the successor. A lease refusal at window entry leaves the admitted dispatch available for a later attempt with fresh authorization, lease and recovery checks. Previously recorded reservations retain their history and still require proof of their own outcome.
 
 The regression uses the real protected window with a controlled clock. Two refused starts leave the original receipt, lease and reservation count intact. With a valid lease, the same admitted dispatch receives one reservation and one Sidecar invocation through the existing transport fixture.
+
+## 2026-12-15 ? Hand off application database migrations to the owner
+
+An approved execution plan can require before-and-after evidence around an application database migration. The text of the plan does not establish the database that the project script will reach.
+
+The execute prompt directs the worker to record available pre-migration evidence and return blocked with the migration pending for the owner. The operator controls the application database step and its destination. The template test checks this handoff for read-only, workspace and networked workers with deployment disabled.
