@@ -246,7 +246,15 @@ try {
     const child = api.openQuestions(scope('T06.1'));
     assert.strictEqual(child.status, 'pending', 'a decomposed or added child task can hold an owner decision');
     assert.strictEqual(child.identity.task, 'T06.1');
-    for (const bad of ['T06.', 'T06.x', 'T6.1', 'T06..1', 'S06.1']) assert.throws(() => api.openQuestions(scope(bad)), /pending-question-scope-invalid/, bad);
-    console.log('PASS dotted child task ids (decompose/add-task) hold owner decisions; malformed ids refused');
+    const childState = { cwd: childOwner, identity: child.identity_sha256 };
+    assert.deepStrictEqual(api.continuation(childState).pending_ids, ['root', 'scope']);
+    api.answer({ ...childState, answers: questions.map(({ id }) => ({ id, answer: 'confirmed', source: 'user-text' })) });
+    assert.strictEqual(api.continuation(childState).ok, true);
+    assert.strictEqual(api.openQuestions(scope('T06.1')).identity_sha256, child.identity_sha256);
+    assert.strictEqual(api.readExecutionQuestions(scope('T06.1')).records.length, 2);
+    assert.deepStrictEqual(api.readExecutionQuestions(scope('T06.2')).records, []);
+    assert.throws(() => api.openQuestions(scope('T06.2')), /pending-question-origin-mismatch/);
+    for (const bad of ['T06.', 'T06.x', 'T6.1', 'T06..1', 'T06.1.3', 'S06.1']) assert.throws(() => api.openQuestions(scope(bad)), /pending-question-scope-invalid/, bad);
+    console.log('PASS dotted child decisions persist and resume; mismatched and malformed ids refused');
   }
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

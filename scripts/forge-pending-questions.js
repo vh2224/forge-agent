@@ -51,8 +51,8 @@ function ownerRoot(options, writing = false) {
   }
 }
 function validCode(value) { return typeof value === 'string' && code(value) === value && !value.startsWith('/') && !value.split('/').some(part => !part || part === '.' || part === '..'); }
-// Decompose and add-task children (T02.1, T02.1.3) are executable units with owner decisions too.
-function subTaskId(value) { return typeof value === 'string' && /^T\d{2,}(?:\.\d+)+$/.test(value) && shortId(value.split('.')[0], 'T'); }
+// The plan creators admit one decimal suffix on a local task, such as T02.1.
+function subTaskId(value) { return typeof value === 'string' && /^T\d{2,}\.\d+$/.test(value) && shortId(value.split('.')[0], 'T'); }
 function shortId(value, prefix) { return typeof value === 'string' && new RegExp(`^${prefix}\\d{2,}$`).test(value) && ids.isValid(`M${value.slice(1)}`); }
 function bindingIdentity(options, origin, receipt = {}) {
   const unit = options.unit;
