@@ -1150,6 +1150,24 @@ expected_output:
       assert.throws(() => cacheApi.historicalCapture({ cwd, codeDir: cwd, completionAt: Date.now(), deliveryCache: fresh() }, 'envelope.json', { value: { ...legacy, workspace: [{ path: file, hash: 'not-a-hash' }], captured_at: new Date(Date.now() - 1000).toISOString() }, sha256: 'a'.repeat(64) }, [file], { type: 'task', id: 'T01', slice: 'S01', milestone: 'M001' }), error => error.code === 'delivery-current-source-binding-missing', 'a malformed captured hash still refuses');
     });
 
+    test('current-source-accepts-a-declared-transient-write-absent-at-revision-and-now', () => {
+      const cwd = fs.realpathSync.native(root()), git = args => require('./forge-git-process').git(cwd, args), probe = 'src/probe.ts';
+      git(['init', '--quiet']); write(cwd, 'src/kept.ts', 'export {};' + String.fromCharCode(10)); git(['add', '.']); git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'transient-fixture']);
+      const revision = git(['rev-parse', 'HEAD']).trim(), fresh = () => ({ files: new Map(), hashes: new Map(), blobs: new Map(), bytes: 0 });
+      const options = () => ({ cwd, codeDir: cwd, deliveryCache: fresh(), proofMode: 'current-source-strict' });
+      // The unit created the probe for its red phase and removed it before green: no workspace row.
+      const snap = require('./forge-surgical-reset').captureAttemptSnapshot(cwd);
+      const captured = { code_dir: cwd, revision, workspace: snap.pre_dirty, source_inventory: require('./forge-delivery-source-policy').capture(cwd, snap) };
+      assert.deepEqual(captured.workspace.filter(r => r.path === probe), []);
+      assert.deepEqual(cacheApi.validateCurrentSources(options(), captured, [probe, 'src/kept.ts']).find(b => b.path === probe), { path: probe, hash: null });
+      assert.throws(() => cacheApi.validateCurrentSources(options(), captured, [probe], [probe]),
+        error => /^delivery-(current-source-changed|current-source-binding-missing|revision-unreadable)$/.test(error.code), 'a required source must exist');
+      const history = cacheApi.historicalCapture({ cwd, codeDir: cwd, completionAt: Date.now(), deliveryCache: fresh() }, 'envelope.json', { value: { ...captured, captured_at: new Date(Date.now() - 1000).toISOString() }, sha256: 'a'.repeat(64) }, [probe, 'src/kept.ts'], { type: 'task', id: 'T01', slice: 'S01', milestone: 'M001' });
+      assert.deepEqual(history.source_bindings.find(b => b.path === probe), { path: probe, hash: null }, 'the transient write binds as absent');
+      write(cwd, probe, 'export const left = 1;' + String.fromCharCode(10));
+      assert.throws(() => cacheApi.validateCurrentSources(options(), captured, [probe]), error => error.code === 'delivery-current-source-changed', 'a transient write that reappears uncaptured is drift');
+    });
+
     test('historical-source-does-not-promote-a-failed-git-filter-to-removal', () => {
       const cwd = fs.realpathSync.native(root()), git = args => require('./forge-git-process').git(cwd, args), file = 'src/retired.txt';
       git(['init', '--quiet']);

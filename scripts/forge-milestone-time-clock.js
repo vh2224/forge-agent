@@ -233,6 +233,10 @@ function capturedSourceHash(options, envelope, relative, root, required) {
   }
   if (options[ENDPOINT_REMOVALS]?.has(relative) && !required(relative)
       && revisionSourceMode(options, codeRoot, envelope.revision, relative) === null) return null;
+  // A declared write absent from the revision with no captured workspace row was
+  // absent at capture too (a transient file the unit created and removed, such as
+  // a red-phase probe). It binds as null; a required source never does.
+  if (!isSvn && !required(relative) && revisionSourceMode(options, codeRoot, envelope.revision, relative) === null) return null;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(envelope.revision)) fail('delivery-current-source-binding-missing');
   const key = codeRoot + '\0' + envelope.revision + '\0' + relative;
   if (!cache.blobs.has(key)) {
@@ -260,7 +264,11 @@ function validateCurrentSources(options, envelope, fullScope, required = []) {
   return scope.map(relative => {
     const source = deliverySource(options, codeRoot, relative, sourceLimit, false, true);
     const removal = envelope.workspace.some(r => r.path === relative && r.hash === null) || options[ENDPOINT_REMOVALS]?.has(relative);
-    if (source.status !== 'valid' && !removal) fail(options[ENDPOINT_REMOVALS] ? 'delivery-current-source-binding-missing' : 'delivery-current-source-changed');
+    // Absent now and bound as absent by the capture (never-tracked transient write) is
+    // conformity, not drift; any other absence still refuses before reading the binding.
+    const transient = source.status === 'absent' && !removal && !envelope.workspace.some(r => r.path === relative)
+      && capturedSourceHash(options, envelope, relative, codeRoot, requiresPresence) === null;
+    if (source.status !== 'valid' && !removal && !transient) fail(options[ENDPOINT_REMOVALS] ? 'delivery-current-source-binding-missing' : 'delivery-current-source-changed');
     const expected = capturedSourceHash(options, envelope, relative, codeRoot, requiresPresence);
     if (expected === null) {
       if (source.status !== 'absent') fail('delivery-current-source-changed');
