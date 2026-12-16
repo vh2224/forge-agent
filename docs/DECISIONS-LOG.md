@@ -1351,7 +1351,7 @@ The Sidecar path now persists the reservation inside the admitted owner window b
 
 The regression uses the real protected window with a controlled clock. Two refused starts leave the original receipt, lease and reservation count intact. With a valid lease, the same admitted dispatch receives one reservation and one Sidecar invocation through the existing transport fixture.
 
-## 2026-12-15 ? Hand off application database migrations to the owner
+## 2026-12-15 — Hand off application database migrations to the owner
 
 An approved execution plan can require before-and-after evidence around an application database migration. The text of the plan does not establish the database that the project script will reach.
 
