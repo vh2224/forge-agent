@@ -244,8 +244,8 @@ function revalidateGlobScopes(options) {
     require('./forge-delivery-source-scope').expand(row.codeRoot, row.envelope, row.declared, { current: true, committedRemovals: row.committedRemovals });
   }
 }
-function capturedTransientAbsence(options, envelope, codeRoot, relative) {
-  if (options[ENDPOINT_REMOVALS] || !envelope.source_inventory
+function capturedAbsence(options, envelope, codeRoot, relative) {
+  if (!envelope.source_inventory
       || options.executionContract?.code_roots.some(root => root.id === envelope.root_id && root.vcs === 'svn')) return false;
   const { key } = require('./forge-code-roots');
   const fileKey = key(relative);
@@ -254,7 +254,9 @@ function capturedTransientAbsence(options, envelope, codeRoot, relative) {
   const cache = options.deliveryCache.capturedPaths ||= new WeakMap();
   if (!cache.has(envelope)) {
     const inventory = require('./forge-delivery-source-scope').capturedInventory(envelope);
-    cache.set(envelope, new Set([...inventory.ignored, ...envelope.workspace.map(row => row.path)].map(key)));
+    const dirty = envelope.workspace.map(row => row?.path);
+    if (dirty.some(file => typeof file !== 'string')) fail('delivery-source-inventory-invalid');
+    cache.set(envelope, new Set([...inventory.ignored, ...dirty].map(key)));
   }
   const captured = cache.get(envelope), components = fileKey.split('/');
   while (components.length) {
@@ -292,13 +294,14 @@ function capturedSourceHash(options, envelope, relative, root, required) {
     if (captured) return captured;
   }
   if (options[ENDPOINT_REMOVALS]?.has(relative) && !required(relative)
-      && revisionSourceAbsent(options, codeRoot, envelope.revision, relative)) return null;
+      && capturedAbsence(options, envelope, codeRoot, relative)) return null;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(envelope.revision)) fail('delivery-current-source-binding-missing');
   const key = codeRoot + '\0' + envelope.revision + '\0' + relative;
   if (!cache.blobs.has(key)) {
     if (cache.blobs.size >= 256) fail('delivery-revision-limit');
     const read = (options.revisionBlobReader || revisionBlobHash)(codeRoot, envelope.revision, relative);
-    if (!read?.ok && !required(relative) && capturedTransientAbsence(options, envelope, codeRoot, relative)) return null;
+    if (!read?.ok && !options[ENDPOINT_REMOVALS] && !required(relative)
+        && capturedAbsence(options, envelope, codeRoot, relative)) return null;
     if (!read?.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(read.hash)) fail('delivery-revision-unreadable');
     cache.blobs.set(key, read.hash);
   }
@@ -326,8 +329,8 @@ function validateCurrentSources(options, envelope, fullScope, required = []) {
     const source = deliverySource(options, codeRoot, relative, sourceLimit, false, true);
     const removal = envelope.workspace.some(r => r.path === relative && r.hash === null) || options[ENDPOINT_REMOVALS]?.has(relative);
     if (source.status !== 'valid' && !removal) {
-      if (source.status === 'absent' && !requiresPresence(relative)
-          && capturedTransientAbsence(options, envelope, codeRoot, relative)) return { path: relative, hash: null };
+      if (source.status === 'absent' && !options[ENDPOINT_REMOVALS] && !requiresPresence(relative)
+          && capturedAbsence(options, envelope, codeRoot, relative)) return { path: relative, hash: null };
       fail(options[ENDPOINT_REMOVALS] ? 'delivery-current-source-binding-missing' : 'delivery-current-source-changed');
     }
     const expected = capturedSourceHash(options, envelope, relative, codeRoot, requiresPresence);
