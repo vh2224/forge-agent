@@ -862,7 +862,8 @@ function buildExecutePrompt(planText, extras) {
     '',
     'HARD PROHIBITIONS (violating any of these fails the task):',
     ' Never deploy or publish. Sidecar delivery never authorizes release, commit or deployment.',
-    ' Application database migrations require owner execution. If the plan requires one, record the available pre-migration evidence and return blocked with the owner step still pending.',
+    ' Application database migrations require owner execution. When the required owner step is pending or its completion evidence is missing, record available pre-migration evidence and return blocked.',
+    ' After an approved continuation supplies owner completion evidence, proceed with the permitted verification and distinguish retained evidence from checks you ran.',
     ...(extras && extras.constraints ? [' Operator constraints: ' + JSON.stringify(extras.constraints)] : []),
     // D5: HEAD != START_SHA and assertNoProtectedSidecarChanges are the real guards.
     // A total git ban kept the git-commit-required environment classification alive
