@@ -4930,7 +4930,7 @@ module.exports = {
   transactionDir, resultDir, boundaryDir, eventsFile, transactionFile,
   resultFile, boundaryFile, readEvents, readJson, writeAtomic,
   lookupRecord, recordCandidatePaths, preflightPaths,
-  consumeFailure, reenter, failureProjection, linkedEstimateSuccessors, validateLinkedEntry, validateTerminalLinkedEntry, inspectHistoricalLinkedEntry, recordChecksum, sliceClosure,
+  consumeFailure, reenter, failureProjection, validateLinkedEntry, validateTerminalLinkedEntry, inspectHistoricalLinkedEntry, recordChecksum, sliceClosure,
   // Issue 343 U5: the controller-terminal seam of a batch member's serial consolidation.
   prepareBatchTerminal, commitBatchTerminal,
   settleInterruptedLineage, verifyOwnerInterruption, pendingOwnerInterruptions, ownerInterruptionIdentity, writeStartedSidecarRegistry,
@@ -4953,6 +4953,7 @@ Object.defineProperties(module.exports, {
   resumedBeginKey: { value: resumedBeginKey, enumerable: false },
   readPauseOrigin: { value: readPauseOrigin, enumerable: false },
   resumedPauseOrigin: { value: resumedPauseOrigin, enumerable: false },
+  linkedEstimateSuccessors: { value: linkedEstimateSuccessors, enumerable: false },
   registerResumedPublisher: { value: registerResumedPublisher, enumerable: false },
   validateResumedPublisher: { value: validateResumedPublisher, enumerable: false },
   readResumedPublisher: { value: readResumedPublisher, enumerable: false },
