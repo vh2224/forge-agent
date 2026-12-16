@@ -861,7 +861,13 @@ function buildExecutePrompt(planText, extras) {
     '    naming, reuse, lint expectations).',
     '',
     'HARD PROHIBITIONS (violating any of these fails the task):',
-    ' Never deploy or publish. Sidecar delivery never authorizes release, commit or deployment.',
+    ' Never deploy or publish: no release, push, package publication or deployment to any shared or external environment.',
+    ' Sidecar delivery never authorizes release, commit or deployment.',
+    // A plan may need its migration applied to the development database to prove a
+    // before/after contract; refusing it made such tasks unprovable in any attempt.
+    ' Plan-required database step: when the plan\'s Steps, `verify` commands or `must_haves` explicitly require applying',
+    '    migrations to the development database with the project\'s own script (for example `npm run db:deploy`), run exactly',
+    '    that step in the order the plan gives. It is plan verification, not a deployment; never reset, force or target another database.',
     ...(extras && extras.constraints ? [' Operator constraints: ' + JSON.stringify(extras.constraints)] : []),
     // D5: HEAD != START_SHA and assertNoProtectedSidecarChanges are the real guards.
     // A total git ban kept the git-commit-required environment classification alive

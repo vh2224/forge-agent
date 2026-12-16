@@ -229,5 +229,14 @@ test('unknown declared capability resolves end-to-end to workspace policy', () =
   );
 });
 
+test('execute prompt forbids deployment but allows a plan-required dev database migration step', () => {
+  for (const capability of ['workspace', 'networked']) {
+    const prompt = buildExecutePrompt('# task', { capability });
+    assert.match(prompt, /Never deploy or publish: no release, push, package publication or deployment/);
+    assert.match(prompt, /Plan-required database step: when the plan's Steps, `verify` commands or `must_haves` explicitly require applying/);
+    assert.match(prompt, /It is plan verification, not a deployment; never reset, force or target another database\./);
+  }
+});
+
 process.stdout.write(`forge-xllm capability tests: ${passed} passed\n`);
 if (process.exitCode) process.exit(process.exitCode);
