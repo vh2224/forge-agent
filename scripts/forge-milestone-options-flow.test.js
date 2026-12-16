@@ -166,11 +166,15 @@ async function toDecision(f, proposal = PROPOSALS.base) {
 
 async function estimateAfterLinkedReentry() {
   const f = fixture('codex', 'linked-estimate');
+  const code = root('linked-estimate-code');
+  const sourceFile = 'src/estimate.js';
+  write(code, sourceFile, 'module.exports = 1;\n');
+  f.input.code = { root: fs.realpathSync.native(code), files: [sourceFile] };
   const estimate = invoke(f, 'next');
   assert.equal(estimate.outcome, 'dispatch_required');
   assert.equal(estimate.unit.key, 'estimate-milestone/' + M);
   const basis = estimate.controller_result.details.time_options.producer_basis;
-  const roots = [{ root_id: 'primary', path: f.cwd }];
+  const roots = [{ root_id: 'owner', path: fs.realpathSync.native(f.cwd) }, { root_id: 'primary', path: f.input.code.root }];
   const recovery = require('./forge-attempt-recovery');
   const live = { ...f.options,
     captureEntryBaseline: () => ({ sha256: digest(basis), roots }),
@@ -180,7 +184,7 @@ async function estimateAfterLinkedReentry() {
   };
   let active = estimate;
   for (let index = 0; index < 2; index++) {
-    const raw = { ...artifactRequest(f, estimate.unit.type), scope: 'milestone', phase: 'estimate' };
+    const raw = { ...artifactRequest(f, estimate.unit.type), cwd: f.input.code.root, scope: 'milestone', phase: 'estimate' };
     const failed = index === 0 ? raw : recovery.bindLinkedRequest({
       ...raw, linked_begin_key: active.controller_result.details.transaction.idempotency_key,
     }, { ...live, ownerToken: f.input.owner_token });
@@ -190,7 +194,8 @@ async function estimateAfterLinkedReentry() {
       ...live, inspectAttempt: () => ({ request: failed, receipt_path: failed.resultFile + '.receipt.json', roots }),
       reconcileRoots: ({ root, inspection }) => ({
         root_id: root.root_id, process_stopped: inspection.process_stopped,
-        reconciled: root.path === fs.realpathSync.native(f.cwd) && !fs.existsSync(path.join(f.cwd, OPTIONS)),
+        reconciled: roots.some(expected => expected.root_id === root.root_id && expected.path === root.path)
+          && !fs.existsSync(path.join(f.cwd, OPTIONS)),
       }),
     });
     assert.equal(consumed.reason_code, 'failure-consumed', JSON.stringify(consumed.controller_result));
@@ -202,20 +207,23 @@ async function estimateAfterLinkedReentry() {
     assert.equal(refused.reason_code, 'entry-authority-required');
     assert.equal(lease.observe(f.cwd, estimate.unit.key).lease, null);
     if (index === 0) {
-      const scope = path.join(f.cwd, '.gsd/milestones', M, M + '-SCOPE.md');
-      const originalScope = fs.readFileSync(scope);
-      fs.appendFileSync(scope, 'Changed estimate inputs.\n');
+      const withoutCode = invoke(f, 'reenter', consumed.snapshot, { unit: estimate.unit, entry, code: undefined }, live);
+      assert.equal(withoutCode.reason_code, 'time-option-pending');
+      const source = path.join(code, sourceFile);
+      const originalSource = fs.readFileSync(source);
+      fs.appendFileSync(source, '// Changed estimate inputs.\n');
       const stale = invoke(f, 'reenter', consumed.snapshot, { unit: estimate.unit, entry }, live);
       assert.equal(stale.reason_code, 'time-option-pending');
       assert.equal(lease.observe(f.cwd, estimate.unit.key).lease, null);
-      fs.writeFileSync(scope, originalScope);
+      fs.writeFileSync(source, originalSource);
     }
     active = invoke(f, 'reenter', consumed.snapshot, { unit: estimate.unit, entry }, live);
     assert.equal(active.reason_code, 'entry-ready', JSON.stringify(active.controller_result));
     assert.deepEqual(active.controller_result.details.time_options.producer_basis, basis);
   }
   const request = recovery.bindLinkedRequest({
-    ...artifactRequest(f, estimate.unit.type), scope: 'milestone', phase: 'estimate', producerBasis: basis,
+    ...artifactRequest(f, estimate.unit.type), cwd: f.input.code.root,
+    scope: 'milestone', phase: 'estimate', producerBasis: basis,
     linked_begin_key: active.controller_result.details.transaction.idempotency_key,
   }, { ...live, ownerToken: f.input.owner_token });
   assert.equal(sidecar.beginArtifactAttempt(request).state, 'started');
@@ -224,6 +232,13 @@ async function estimateAfterLinkedReentry() {
   const completed = invoke(f, 'complete', active.snapshot, { result: delivered });
   assert.equal(completed.outcome, 'completed', JSON.stringify(completed.controller_result));
 
+  const read = () => selection.readSelectionState(f.cwd, M, { code: f.input.code }).status;
+  const status = read();
+  assert(['materialization-required', 'decision-pending'].includes(status), status);
+  const unrelated = path.join(controller.transactionDir(f.cwd), 'unrelated-record.json');
+  fs.writeFileSync(unrelated, '{', { flag: 'wx' });
+  try { assert.equal(read(), status); }
+  finally { fs.unlinkSync(unrelated); }
   const decision = invoke(f, 'next', completed.snapshot);
   assert.equal(decision.reason_code, 'time-option-pending', JSON.stringify(decision.controller_result));
   assert.equal(selection.readSelectionState(f.cwd, M).status, 'decision-pending');

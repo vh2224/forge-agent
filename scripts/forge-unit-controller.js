@@ -3598,12 +3598,13 @@ function assertInterruptedEntryActor(cwd, failure, input, options) {
     || ownerDigest(input.owner_token) === failure.owner_digest) throw new ControllerError('owner-interruption-actor-mismatch', 'current observed owner and a new token are required');
 }
 
-function verifiedFailure(cwd, transaction) {
+function verifiedFailure(cwd, transaction, eventIndex) {
   if (!transaction?.terminal_failure || transaction.phase !== 'committed') return null;
   if (transaction.owner_interruption && !witnessedOwnerInterruption(cwd, transaction)) return null;
   const begin = lookupRecord(cwd, 'transaction', transaction.terminal_failure.begin_key);
   const result = lookupRecord(cwd, 'result', transaction.idempotency_key);
-  const event = readEvents(eventsFile(cwd, transaction.milestone)).find(item => item.idempotency_key === transaction.idempotency_key);
+  const event = eventIndex ? eventIndex.get(transaction.idempotency_key)
+    : readEvents(eventsFile(cwd, transaction.milestone)).find(item => item.idempotency_key === transaction.idempotency_key);
   const content = event && { ...event }; if (content) delete content.sequence;
   if (!begin || sha(begin) !== transaction.terminal_failure.begin_checksum || !result || sha(result) !== sha(transaction.result)
     || !content || sha(content) !== sha(transaction.event) || result.status !== 'failed') {
@@ -3628,12 +3629,12 @@ function failureProjectionFromRecords(cwd, milestone, records) {
   return failures;
 }
 // Exempt only ancestors whose immutable links and scope are fully verified.
-function failureAncestors(cwd, key) {
+function failureAncestors(cwd, key, eventIndex) {
   const keys = new Set();
   let failure = lookupRecord(cwd, 'transaction', key), expected = null;
   while (failure) {
     if (keys.has(failure.idempotency_key)) throw new ControllerError('entry-ancestry-invalid', 'failure cycle');
-    const checked = verifiedFailure(cwd, failure), begin = checked?.begin;
+    const checked = verifiedFailure(cwd, failure, eventIndex), begin = checked?.begin;
     // Terminal failures encode the STATE no-slice sentinel as null.
     const beginSlice = begin?.after?.state?.active_slice === '—' ? null : begin?.after?.state?.active_slice;
     if (!checked || begin.action !== 'begin' || begin.phase !== 'committed'
@@ -4562,15 +4563,45 @@ function consumedFailureKey(begin) {
 
 // Only a committed, checksummed failure and its bound reentry may extend
 // the original estimate's producer lineage.
-function linkedEstimateSuccessor(cwd, begin) {
-  const key = consumedFailureKey(begin);
-  const failure = lookupRecord(cwd, 'transaction', key);
-  if (!failure || failure.phase !== 'committed') return null;
-  const entry = failureProjection(cwd, begin.milestone).find(row => row.transaction.idempotency_key === key)?.entry;
-  if (!entry || entry.milestone !== begin.milestone || entry.unit.key !== begin.unit.key
-      || entry.linked_entry.begin_checksum !== sha(begin)) return null;
-  inspectHistoricalLinkedEntry(cwd, entry.idempotency_key);
-  return entry;
+function estimateReentryHistory(cwd, milestone) {
+  const unit = 'estimate-milestone/' + milestone;
+  const file = eventsFile(physicalOwner(cwd), milestone);
+  const limit = require('./forge-phase-cost').MAX_BYTES;
+  const source = require('./forge-autonomy-sources').readBoundedStableFile(file, limit, { expectedReal: file });
+  if (source.error) throw new ControllerError('record-conflict', 'histórico de estimativa ilegível');
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(source.buffer);
+  const events = new Map(), entries = new Map();
+  for (const row of parseEvents(file, text)) {
+    if (row?.milestone !== milestone || row.unit !== unit || typeof row.idempotency_key !== 'string') continue;
+    const { sequence, ...event } = row;
+    const key = event.idempotency_key;
+    if (events.has(key)) throw new ControllerError('record-conflict', 'eventos de estimativa duplicados');
+    events.set(key, event);
+    if (event.event !== 'unit-began' || event.action !== 'begin' || !/^linked-entry:[a-f0-9]{64}$/.test(key)) continue;
+    const entry = lookupRecord(cwd, 'transaction', key);
+    if (!entry || entry.phase !== 'committed') continue;
+    const linked = entry.linked_entry;
+    if (!linked || entry.action !== 'begin' || entry.unit?.key !== unit || entry.milestone !== milestone
+        || sha(entry.event) !== sha(event) || entries.has(linked.failure_key)) {
+      throw new ControllerError('record-conflict', 'eventos de reentrada de estimativa divergentes');
+    }
+    entries.set(linked.failure_key, entry);
+  }
+  return { events, entries };
+}
+
+function linkedEstimateSuccessors(cwd, milestone) {
+  let history;
+  return begin => {
+    const key = consumedFailureKey(begin);
+    const failure = lookupRecord(cwd, 'transaction', key);
+    if (!failure || failure.phase !== 'committed') return null;
+    history ||= estimateReentryHistory(cwd, milestone);
+    const entry = history.entries.get(key);
+    if (!entry || entry.linked_entry.begin_checksum !== sha(begin)) return null;
+    historicalLinkedEntry(cwd, entry.idempotency_key, history.events);
+    return entry;
+  };
 }
 
 function consumeFailure(cwd, request, options = {}) {
@@ -4789,11 +4820,14 @@ function validateLinkedScope(cwd, key, options) {
 // proven by its own checksummed failure chain. No owner token, lease, question
 // or authorization is validated or implied; this is never a linked binding.
 function inspectHistoricalLinkedEntry(cwd, key) {
+  return historicalLinkedEntry(cwd, key);
+}
+function historicalLinkedEntry(cwd, key, eventIndex) {
   const begin = lookupRecord(cwd, 'transaction', key);
   if (!begin?.linked_entry || begin.action !== 'begin' || begin.phase !== 'committed') throw new ControllerError('entry-invalid', 'begin vinculado ausente');
   const linked = begin.linked_entry;
   const failure = lookupRecord(cwd, 'transaction', linked.failure_key);
-  failureAncestors(cwd, linked.failure_key);
+  failureAncestors(cwd, linked.failure_key, eventIndex);
   if (!failure || linked.failure_checksum !== sha(failure)) throw new ControllerError('entry-conflict', 'linked failure changed');
   return clone({ entry_id: linked.entry_id, entry_digest: linked.entry_digest, begin_key: key, begin_checksum: sha(begin),
     unit: begin.unit.key, roots: linked.roots, host_runtime: begin.host_runtime, milestone: begin.milestone,
@@ -4896,7 +4930,7 @@ module.exports = {
   transactionDir, resultDir, boundaryDir, eventsFile, transactionFile,
   resultFile, boundaryFile, readEvents, readJson, writeAtomic,
   lookupRecord, recordCandidatePaths, preflightPaths,
-  consumeFailure, reenter, failureProjection, linkedEstimateSuccessor, validateLinkedEntry, validateTerminalLinkedEntry, inspectHistoricalLinkedEntry, recordChecksum, sliceClosure,
+  consumeFailure, reenter, failureProjection, linkedEstimateSuccessors, validateLinkedEntry, validateTerminalLinkedEntry, inspectHistoricalLinkedEntry, recordChecksum, sliceClosure,
   // Issue 343 U5: the controller-terminal seam of a batch member's serial consolidation.
   prepareBatchTerminal, commitBatchTerminal,
   settleInterruptedLineage, verifyOwnerInterruption, pendingOwnerInterruptions, ownerInterruptionIdentity, writeStartedSidecarRegistry,
