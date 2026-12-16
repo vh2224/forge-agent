@@ -4504,9 +4504,11 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       xllm.authorizeSidecar('artifacts', options);
       heartbeat(null);
       if (options.engine === 'claude') {
+        const calibrationPhase = sessionPhase === 'plan' ? 'plan'
+          : r.unitType === 'estimate-milestone' && r.phase === 'estimate' ? 'artifacts' : r.phase || 'artifacts';
         enterTransport();
         transportEntered = true;
-        const output = await xllm.invokeClaudeTransport({ ...options, prompt, resultProfile:loc.preparation?'preparation':'artifacts', resultSchema:schema, calibrationPhase:sessionPhase === 'plan' ? 'plan' : r.phase || 'artifacts',
+        const output = await xllm.invokeClaudeTransport({ ...options, prompt, resultProfile:loc.preparation?'preparation':'artifacts', resultSchema:schema, calibrationPhase,
           ...(options.claudeSession ? { session: options.claudeSession } : {}),
           readOnly: true, validateCandidate: value => inspectArtifacts(value, loc.allowed, loc.required, payloadLimit, loc.rules,
             { forbidArtifactsOnNonDone: loc.preparation === true, detailedDeliveryDiagnostic: true }), onHeartbeat: heartbeat,

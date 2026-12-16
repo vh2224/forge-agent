@@ -1040,13 +1040,23 @@ function handoff(inputValue) {
 function linkedOperation(operation, inputValue, options) {
   const input = normalizeInput(inputValue);
   try {
+    let estimate = null;
+    const estimateReentry = operation === 'reenter' && unit(inputValue.unit)?.type === 'estimate-milestone';
+    if (estimateReentry) {
+      const selected = timeSelection.readSelectionState(input.cwd, input.milestone, input.code ? { code: input.code } : {});
+      if (selected?.status === 'estimate-required') estimate = {
+        status: selected.status, key_suffix: selected.key_suffix, producer_basis: estimateProducerBasis(input, selected),
+      };
+    }
     const result = operation === 'consume-failure' ? forgeController.consumeFailure(input.cwd, { ...inputValue, ...input }, options)
-      : forgeController.reenter(input.cwd, { ...inputValue, ...input }, options);
+      : forgeController.reenter(input.cwd, { ...inputValue, ...input }, estimateReentry && input.code
+        ? { ...options, timeOptionsCode: input.code } : options);
     const output = base(operation, operation === 'reenter' ? 'completed' : 'failed', result.reason, input);
     output.unit = unit(result.transaction.unit); output.boundary = result.transaction.boundary;
     output.details = result;
     output.details.transaction = { ...result.transaction,
       begin_checksum: operation === 'reenter' ? checksum(forgeController.lookupRecord(input.cwd, 'transaction', result.transaction.idempotency_key)) : undefined };
+    if (estimate) output.details.time_options = { ...estimate, begin_key: result.transaction.idempotency_key };
     // A consumed terminal failure is also a reconciled owner boundary: actual
     // invocation evidence may be observed; a pre-provider refusal adds no interval.
     if (operation === 'consume-failure') attachWorkers(output, observeWorkers(input, output.unit.key, inputValue.begin_key,

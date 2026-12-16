@@ -159,7 +159,7 @@ function estimateBeginKey(milestone, suffix) {
   return 'forge-orchestrate-next:' + milestone + ':' + ESTIMATE_UNIT + '/' + milestone + ':' + suffix;
 }
 // Real committed begin and successful complete of the estimate unit for this key.
-function producerProof(owner, milestone, suffix) {
+function producerProof(owner, milestone, suffix, linkedSuccessor) {
   const c = controller(), key = estimateBeginKey(milestone, suffix), unit = ESTIMATE_UNIT + '/' + milestone;
   const begin = c.lookupRecord(owner, 'transaction', key);
   const committed = (r, action) => !!r && r.action === action && r.phase === 'committed' && r.milestone === milestone && r.unit?.key === unit;
@@ -178,6 +178,8 @@ function producerProof(owner, milestone, suffix) {
       .map(pause => c.lookupRecord(owner, 'transaction', c.resumedBeginKey(pause)))
       .filter(resumed => committed(resumed, 'begin')
         && c.resumedPauseOrigin(owner, resumed)?.begin.idempotency_key === attempt.idempotency_key);
+    const linked = linkedSuccessor(attempt);
+    if (linked) successors.push(linked);
     if (successors.length !== 1) break;
     [attempt] = successors;
   }
@@ -185,7 +187,7 @@ function producerProof(owner, milestone, suffix) {
 }
 // Only records whose frozen producer basis matches a real committed estimate are
 // proposals; the head is the latest one no other proven record names as predecessor.
-function proposalChain(owner, milestone) {
+function proposalChain(owner, milestone, linkedSuccessor) {
   const listing = time().listOptions({ cwd: owner, milestone });
   if (listing.status !== 'valid') fail(listing.reason);
   const shas = listing.records.map(r => r.options_sha256), proven = [];
@@ -194,7 +196,7 @@ function proposalChain(owner, milestone) {
     if (!object(basis) || basis.producer !== PRODUCER || !hash(basis.identity_sha256) || !object(r.record.inputs)) continue;
     const previous = [null, ...shas.filter(s => s !== r.options_sha256)].find(p => basisIdentity(milestone, r.record.inputs, p) === basis.identity_sha256);
     if (previous === undefined) continue;
-    const proof = producerProof(owner, milestone, basis.identity_sha256.slice(0, SUFFIX_LENGTH));
+    const proof = producerProof(owner, milestone, basis.identity_sha256.slice(0, SUFFIX_LENGTH), linkedSuccessor);
     if (proof.status === 'complete' && proof.frozen_at === basis.frozen_at) proven.push({ ...r, previous });
   }
   const named = new Set(proven.map(r => r.previous));
@@ -338,7 +340,8 @@ function preselectionState(owner, milestone, base, options) {
     if (listing.status !== 'valid') return { state: invalidState(milestone, listing.reason) };
     return { state: { ...base, status: 'preselection', options_recorded: listing.records.length } };
   }
-  const chain = proposalChain(owner, milestone);
+  const linkedSuccessor = controller().linkedEstimateSuccessors(owner, milestone);
+  const chain = proposalChain(owner, milestone, linkedSuccessor);
   const explicit = options.code !== undefined && options.code !== null;
   const basis = codeBasis(owner, explicit ? options.code : chain.head ? recoverCode(owner, milestone, chain.head) : undefined), inputs = captureInputs(owner, milestone, basis);
   let previous = null, reason = 'no-options', changed = [], scopeReduction = null, reEstimate = null;
@@ -366,7 +369,7 @@ function preselectionState(owner, milestone, base, options) {
   }
   const identity = basisIdentity(milestone, inputs, previous), suffix = identity.slice(0, SUFFIX_LENGTH);
   const estimate = { key_suffix: suffix, previous_options_sha256: previous, reason, changed, ...(scopeReduction ? { scope_reduction: scopeReduction } : {}), ...(reEstimate ? { re_estimate: reEstimate } : {}) };
-  const proof = producerProof(owner, milestone, suffix);
+  const proof = producerProof(owner, milestone, suffix, linkedSuccessor);
   if (proof.status !== 'complete') return { state: { ...base, status: 'estimate-required', ...estimate } };
   const proposal = readProposal(owner, milestone);
   if (!proposal.valid) return { state: invalidState(milestone, proposal.reason) };

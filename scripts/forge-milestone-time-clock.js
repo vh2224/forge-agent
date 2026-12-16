@@ -136,6 +136,50 @@ function revisionSourceMode(options, root, revision, relative) {
   }
   return cache.get(key);
 }
+// Absence needs conservative alias matching even when Git's names differ
+// from the checkout's case or Unicode normalization rules.
+function absenceSourceKey(value) { return value.normalize('NFC').toLowerCase(); }
+
+function revisionSourceAbsent(options, root, revision, relative) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision || '')) fail('delivery-revision-unreadable');
+  const { git } = require('./forge-git-process');
+  const parts = relative.split('/');
+  if (relative.length > 1024 || /[\\\x00-\x1f:]/.test(relative)
+      || parts.some(part => !part || part === '.' || part === '..' || /[. ]$/.test(part))) return false;
+
+  // Walk only the relevant directories. Opaque ancestors and ambiguous
+  // case aliases cannot establish the absence of a descendant.
+  const cache = options.deliveryCache.revisionDirectories ||= { trees: new Map(), bytes: 0 };
+  let tree = revision + '^{commit}';
+  for (const part of parts) {
+    const cacheKey = root + '\0' + tree;
+    if (!cache.trees.has(cacheKey)) {
+      if (cache.trees.size >= MAX_CAPTURE_SOURCES) fail('delivery-revision-limit');
+      let entries;
+      try {
+        entries = git(root, ['ls-tree', '-z', tree], { maxBuffer: 4 * MAX_JSON,
+          env: { GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1' } });
+      } catch { fail('delivery-revision-unreadable'); }
+      cache.bytes += Buffer.byteLength(entries);
+      if (cache.bytes > 8 * MAX_JSON) fail('delivery-revision-limit');
+      if (entries.includes('\uFFFD')) fail('delivery-revision-unreadable');
+      const directory = new Map();
+      for (const line of entries.split('\0').filter(Boolean)) {
+        const entry = /^\d+ (blob|tree|commit) ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0/]+)$/.exec(line);
+        if (!entry) fail('delivery-revision-unreadable');
+        const name = absenceSourceKey(entry[3]);
+        directory.set(name, !directory.has(name) && entry[1] === 'tree' ? entry[2] : null);
+      }
+      cache.trees.set(cacheKey, directory);
+    }
+    const child = cache.trees.get(cacheKey).get(absenceSourceKey(part));
+    if (child === undefined) return true;
+    if (child === null) return false;
+    tree = child;
+  }
+  return false;
+}
+
 // The physical code root is retained evidence, never the artifact owner by default:
 // an explicit caller root wins; schema-v2 deliveries use their revalidated execution
 // contract; schema-v1 deliveries need one agreed envelope root that is a real checkout.
@@ -204,6 +248,27 @@ function revalidateGlobScopes(options) {
     require('./forge-delivery-source-scope').expand(row.codeRoot, row.envelope, row.declared, { current: true, committedRemovals: row.committedRemovals });
   }
 }
+function capturedAbsence(options, envelope, codeRoot, relative) {
+  if (!envelope.source_inventory
+      || options.executionContract?.code_roots.some(root => root.id === envelope.root_id && root.vcs === 'svn')) return false;
+  const fileKey = absenceSourceKey(relative);
+  // Git's captured dirty and ignored inventories omit installation products.
+  if (require('./forge-surgical-reset').isInstallArtifactPath(fileKey)) return false;
+  const cache = options.deliveryCache.capturedPaths ||= new WeakMap();
+  if (!cache.has(envelope)) {
+    const inventory = require('./forge-delivery-source-scope').capturedInventory(envelope);
+    const dirty = envelope.workspace.map(row => row?.path);
+    if (dirty.some(file => typeof file !== 'string')) fail('delivery-source-inventory-invalid');
+    cache.set(envelope, new Set([...inventory.ignored, ...dirty].map(absenceSourceKey)));
+  }
+  const captured = cache.get(envelope), components = fileKey.split('/');
+  while (components.length) {
+    if (captured.has(components.join('/'))) return false;
+    components.pop();
+  }
+  return revisionSourceAbsent(options, codeRoot, envelope.revision, relative);
+}
+
 function capturedSourceHash(options, envelope, relative, root, required) {
   const cache = options.deliveryCache, codeRoot = root || options.codeDir || options.cwd;
   const entries = envelope.workspace.filter(r => r.path === relative);
@@ -232,12 +297,14 @@ function capturedSourceHash(options, envelope, relative, root, required) {
     if (captured) return captured;
   }
   if (options[ENDPOINT_REMOVALS]?.has(relative) && !required(relative)
-      && revisionSourceMode(options, codeRoot, envelope.revision, relative) === null) return null;
+      && capturedAbsence(options, envelope, codeRoot, relative)) return null;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(envelope.revision)) fail('delivery-current-source-binding-missing');
   const key = codeRoot + '\0' + envelope.revision + '\0' + relative;
   if (!cache.blobs.has(key)) {
     if (cache.blobs.size >= 256) fail('delivery-revision-limit');
     const read = (options.revisionBlobReader || revisionBlobHash)(codeRoot, envelope.revision, relative);
+    if (!read?.ok && !options[ENDPOINT_REMOVALS] && !required(relative)
+        && capturedAbsence(options, envelope, codeRoot, relative)) return null;
     if (!read?.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(read.hash)) fail('delivery-revision-unreadable');
     cache.blobs.set(key, read.hash);
   }
@@ -248,9 +315,12 @@ function capturedSourceHash(options, envelope, relative, root, required) {
 const CURRENT_SOURCE_LIMIT = 8 * MAX_JSON;
 function requiredSources(options, envelope, required) {
   const globs = require('./forge-delivery-source-scope');
-  const matchers = rootDeclarations(options.executionContract, envelope.root_id, required).map(value => globs.isGlob(value)
+  const matchers = rootDeclarations(options.executionContract, envelope.root_id, required).map(absenceSourceKey).map(value => globs.isGlob(value)
     ? require('./forge-parallelism').globToRegex(value) : value);
-  return relative => matchers.some(matcher => typeof matcher === 'string' ? matcher === relative : matcher.test(relative));
+  return relative => {
+    const fileKey = absenceSourceKey(relative);
+    return matchers.some(matcher => typeof matcher === 'string' ? matcher === fileKey : matcher.test(fileKey));
+  };
 }
 function validateCurrentSources(options, envelope, fullScope, required = []) {
   const cache = options.deliveryCache, { codeRoot, scope } = captureScope(options, envelope, fullScope), sourceLimit = CURRENT_SOURCE_LIMIT;
@@ -260,7 +330,11 @@ function validateCurrentSources(options, envelope, fullScope, required = []) {
   return scope.map(relative => {
     const source = deliverySource(options, codeRoot, relative, sourceLimit, false, true);
     const removal = envelope.workspace.some(r => r.path === relative && r.hash === null) || options[ENDPOINT_REMOVALS]?.has(relative);
-    if (source.status !== 'valid' && !removal) fail(options[ENDPOINT_REMOVALS] ? 'delivery-current-source-binding-missing' : 'delivery-current-source-changed');
+    if (source.status !== 'valid' && !removal) {
+      if (source.status === 'absent' && !options[ENDPOINT_REMOVALS] && !requiresPresence(relative)
+          && capturedAbsence(options, envelope, codeRoot, relative)) return { path: relative, hash: null };
+      fail(options[ENDPOINT_REMOVALS] ? 'delivery-current-source-binding-missing' : 'delivery-current-source-changed');
+    }
     const expected = capturedSourceHash(options, envelope, relative, codeRoot, requiresPresence);
     if (expected === null) {
       if (source.status !== 'absent') fail('delivery-current-source-changed');
@@ -560,19 +634,24 @@ function endpointRemovals(captures, codeRoot) {
     const revisions = new Set(group.map(c => c.revision));
     const nullCounts = new Map();
     for (const capture of group) {
+      const aliases = new Map();
       for (const binding of capture.source_bindings) {
-        nullCounts.set(binding.path, (nullCounts.get(binding.path) || 0) + (binding.hash === null ? 1 : 0));
+        const key = absenceSourceKey(binding.path);
+        aliases.set(key, (aliases.get(key) ?? true) && binding.hash === null);
         if (binding.hash === null) observed.add(binding.path);
       }
+      for (const [key, absent] of aliases) {
+        nullCounts.set(key, (nullCounts.get(key) || 0) + (absent ? 1 : 0));
+      }
     }
-    for (const [relative, count] of nullCounts) {
-      const previous = latest.get(relative);
+    for (const [key, count] of nullCounts) {
+      const previous = latest.get(key);
       if (previous && previous.at > at) continue;
       const removed = revisions.size === 1 && count === group.length;
-      latest.set(relative, { at, removed: removed && !(previous?.at === at && !previous.removed) });
+      latest.set(key, { at, removed: removed && !(previous?.at === at && !previous.removed) });
     }
   }
-  const removed = new Set([...latest].filter(([, row]) => row.removed).map(([relative]) => relative));
+  const removed = new Set([...observed].filter(relative => latest.get(absenceSourceKey(relative))?.removed));
   if (observed.size > MAX_CAPTURE_SOURCES) fail('delivery-source-inventory-limit');
   return { removed, observed };
 }

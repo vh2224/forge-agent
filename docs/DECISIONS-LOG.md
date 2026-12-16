@@ -1356,3 +1356,9 @@ The regression uses the real protected window with a controlled clock. Two refus
 An approved execution plan can require before-and-after evidence around an application database migration. The database that the project script will reach requires independent verification.
 
 The execute prompt directs the worker to record available pre-migration evidence and return blocked with the migration pending for the owner. The operator controls the application database step and its destination. An approved continuation can carry the owner completion evidence into the remaining permitted verification. The template test checks this handoff for read-only, workspace and networked workers with deployment disabled.
+
+## 2026-12-16 — Keep the estimate basis through linked reentry
+
+A milestone estimate can fail at the transport and be reopened by the owner through linked reentry. The reopened unit uses the original estimate basis. The controller checks the current input fingerprints and the linked failure records before admission. The planner receives the same source manifest used to admit the reentry.
+
+A successful linked estimate can produce the time options when its completion belongs to the same lease and owner. The original failure remains in the history. The regression follows two linked attempts and checks that stale inputs and missing reentry authority still block admission. A separate live choice remains necessary before roadmap planning.

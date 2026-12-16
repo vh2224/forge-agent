@@ -91,4 +91,4 @@ function expand(root,envelope,scope,{current=false,committedRemovals=[]}={}){
  }
  if(paths.size>256)fail('delivery-source-inventory-limit');return{paths:[...paths].sort(),globs};
 }
-module.exports={expand,isGlob,capturedRemovals};
+module.exports={expand,isGlob,capturedInventory,capturedRemovals};

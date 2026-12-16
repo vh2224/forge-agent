@@ -287,7 +287,8 @@ const adapter = require('./scripts/forge-long-workflow-adapter');
 const sidecar = require('./scripts/forge-unit-sidecar');
 async function consumeAndReenter(live, snapshot) {
   const input = { cwd: live.owner, milestone: live.milestone,
-    workflow_id: snapshot.workflow_id, ...live.ownerIdentity };
+    workflow_id: snapshot.workflow_id, ...live.ownerIdentity,
+    ...(live.code ? { code: live.code } : {}) };
   const consumed = adapter.invoke(snapshot.host_runtime, 'auto', 'consume-failure',
     { ...input, failure: live.failureReferences }, snapshot, live.dependencies).result;
   if (consumed.reason_code !== 'failure-consumed') return consumed;
@@ -301,7 +302,9 @@ async function consumeAndReenter(live, snapshot) {
   if (entered.reason_code !== 'entry-ready') return entered;
   // newRequest is separately prepared by the canonical resolver/builder, with
   // fresh output paths and the complete gates/claims/execution contract.
+  const estimate = entered.controller_result.details.time_options?.producer_basis;
   return sidecar.runUnitSidecar({ ...live.newRequest,
+    ...(estimate ? { producerBasis: estimate } : {}),
     linked_begin_key: entered.controller_result.details.transaction.idempotency_key,
   }, { linkedEntryOptions: { ...live.dependencies,
     ownerToken: live.ownerIdentity.owner_token } });
@@ -310,6 +313,9 @@ async function consumeAndReenter(live, snapshot) {
 
 The live dependency contract is:
 
+- For estimate reentry with an investigated CODE_DIR, pass its original code
+  locator and source paths as `live.code`. The owner measures them again before
+  admission. The admitted estimate basis travels with the fresh sidecar request.
 - `inspectAttempt({cwd, begin, references})` returns the actual original `request`,
   `receipt_path`, complete `roots:[{root_id,path}]`, question IDs/status and any
   `provenance_gaps`. A failure reference is only a locator. Historical reason is

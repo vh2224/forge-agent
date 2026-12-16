@@ -868,6 +868,68 @@ async function reviewFixMatrix() {
 }
 
 (async () => {
+  // The controller's explicit request keeps its estimate phase while the
+  // actual Claude CLI adapter uses the established artifacts calibration.
+  for (const invalidCalibration of [false, true]) {
+    const cwd = setup(), milestone = 'M001', milestoneDir = path.join(cwd, '.gsd/milestones', milestone);
+    fs.unlinkSync(path.join(milestoneDir, milestone + '-ROADMAP.md'));
+    for (const kind of ['SCOPE', 'BRAINSTORM']) write(path.join(milestoneDir, milestone + '-' + kind + '.md'), '# Fixture\n');
+    fs.mkdirSync(path.join(cwd, '.gsd/forge'), { recursive: true });
+    const models = Object.fromEntries(['light', 'standard', 'heavy', 'max'].map(tier => [tier, ['claude-sonnet-5']]));
+    write(path.join(cwd, '.gsd/forge-prefs.jsonc'), { tier_models: models, routing: { default: { planner: models } } });
+    const selection = require('./forge-milestone-time-selection');
+    assert.strictEqual(selection.enroll(cwd, milestone, { source: 'owner' }).status, 'enrolled');
+    const selected = selection.readSelectionState(cwd, milestone);
+    assert.strictEqual(selected.status, 'estimate-required');
+    const invoke = xllm.invokeClaudeTransport;
+    const savedProfile = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    const userHome = path.join(root, 'estimate-calibration-home');
+    process.env.HOME = process.env.USERPROFILE = userHome;
+    try {
+      const r = { ...request(cwd, 'estimate-milestone'), scope: 'milestone', phase: 'estimate' };
+      state.write(cwd, { milestone, kind: 'milestone', phase: r.unitType, active_slice: '—', active_task: '—', auto_mode: 'on' });
+      require('./forge-unit-controller').begin(cwd, {
+        milestone, unit: r.unitType + '/' + milestone, host_runtime: 'codex', owner_token: 'fixture-owner',
+        idempotency_key: selection.estimateBeginKey(milestone, selected.key_suffix),
+      });
+      const candidate = payload(r), artifact = path.join(cwd, candidate.artifacts[0].path);
+      write(path.join(cwd, 'payload.json'), candidate);
+      let seen;
+      xllm.invokeClaudeTransport = async options => {
+        seen = { attemptPhase: options.phase, calibrationPhase: options.calibrationPhase };
+        return invoke(invalidCalibration ? { ...options, calibrationPhase: 'fixture-invalid' } : options);
+      };
+      const runtime = { calibrationOptions: { userHome } };
+      if (invalidCalibration) {
+        await assert.rejects(() => unit.runUnitSidecar(r, runtime), {
+          code: 'claude-invalid-options', provider_called: false,
+        });
+        const failure = JSON.parse(fs.readFileSync(r.resultFile, 'utf8'));
+        assert.strictEqual(failure.provider_called, false);
+        assert.strictEqual(failure.layer, 'transport-adapter');
+        assert.strictEqual(failure.diagnostic.reason, 'calibration-refused');
+        assert.strictEqual(failure.final_evidence.stage, 'prepared');
+        assert(!fs.existsSync(artifact) && !fs.existsSync(path.join(cwd, 'invocations.txt')));
+      } else {
+        const result = await unit.runUnitSidecar(r, runtime);
+        assert.strictEqual(result.status, 'done');
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(artifact, 'utf8')), PROPOSALS.base);
+        assert.strictEqual(fs.readFileSync(path.join(cwd, 'invocations.txt'), 'utf8'), 'spawn\n');
+        const receipt = JSON.parse(fs.readFileSync(r.resultFile + '.receipt.json', 'utf8'));
+        assert.strictEqual(receipt.phase, 'ready');
+        assert.strictEqual(require('./forge-request-retention').read(receipt, r).restore().phase, 'estimate');
+      }
+      assert.deepStrictEqual(seen, { attemptPhase: 'estimate', calibrationPhase: 'artifacts' });
+    } finally {
+      xllm.invokeClaudeTransport = invoke;
+      for (const [key, value] of Object.entries(savedProfile)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  }
+  console.log('PASS explicit milestone estimate reaches fixture Claude and preserves closed pre-spawn diagnostics');
+  if (process.argv.includes('--estimate-calibration-only')) return;
+
   for (const foreign of [false, true]) {
     const invalidContext = request(setup(), 'research-milestone');
     if (foreign) invalidContext.route.resolution_context.milestone_id = 'M999';
