@@ -1966,9 +1966,9 @@
     },
     "scripts/forge-xllm-test-support.cjs": {
       "before": null,
-      "after": "d6341d5dc4774761d2b70e07aa31ce9f9368d7afdbf8b5ade09aa9ead2e058f2",
+      "after": "9f98b8ae810e9c60e97fda971538eff305225a05bda5b4d02e3e77370e647bc8",
       "attributed_before": null,
-      "attributed_after": "d6341d5dc4774761d2b70e07aa31ce9f9368d7afdbf8b5ade09aa9ead2e058f2"
+      "attributed_after": "9f98b8ae810e9c60e97fda971538eff305225a05bda5b4d02e3e77370e647bc8"
     },
     "shared/forge-completer-slice.md": {
       "before": "718b1752b76a4a60c5588f71e6ba2421575a9d9d441995ab8513ad8a567a27d2",
