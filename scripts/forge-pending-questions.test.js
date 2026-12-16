@@ -239,4 +239,14 @@ try {
   assert(bounded.census.excess > 0 && bounded.census.invalid > 0);
   console.log('PASS immutable origin bytes, explicit S03 join, mismatched scope, invalid-state census and file-count ceiling');
   console.log('PASS personal scope, no answer disclosure, bounded census and read-only bytes/mtime/directory preservation');
+  {
+    const childOwner = path.join(root, 'owner-child');
+    fs.mkdirSync(path.join(childOwner, '.gsd/forge'), { recursive: true });
+    const scope = task => ({ cwd: childOwner, unit: 'execute-task/T06.1', milestone: 'M001', slice: 'S04', task, workflow: 'M001', decision_set: 'owner-choice', questions });
+    const child = api.openQuestions(scope('T06.1'));
+    assert.strictEqual(child.status, 'pending', 'a decomposed or added child task can hold an owner decision');
+    assert.strictEqual(child.identity.task, 'T06.1');
+    for (const bad of ['T06.', 'T06.x', 'T6.1', 'T06..1', 'S06.1']) assert.throws(() => api.openQuestions(scope(bad)), /pending-question-scope-invalid/, bad);
+    console.log('PASS dotted child task ids (decompose/add-task) hold owner decisions; malformed ids refused');
+  }
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
