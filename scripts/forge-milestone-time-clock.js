@@ -136,9 +136,13 @@ function revisionSourceMode(options, root, revision, relative) {
   }
   return cache.get(key);
 }
+// Absence needs conservative alias matching even when Git's names differ
+// from the checkout's case or Unicode normalization rules.
+function absenceSourceKey(value) { return value.normalize('NFC').toLowerCase(); }
+
 function revisionSourceAbsent(options, root, revision, relative) {
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision || '')) fail('delivery-revision-unreadable');
-  const { key } = require('./forge-code-roots'), { git } = require('./forge-git-process');
+  const { git } = require('./forge-git-process');
   const parts = relative.split('/');
   if (relative.length > 1024 || /[\\\x00-\x1f:]/.test(relative)
       || parts.some(part => !part || part === '.' || part === '..' || /[. ]$/.test(part))) return false;
@@ -163,12 +167,12 @@ function revisionSourceAbsent(options, root, revision, relative) {
       for (const line of entries.split('\0').filter(Boolean)) {
         const entry = /^\d+ (blob|tree|commit) ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0/]+)$/.exec(line);
         if (!entry) fail('delivery-revision-unreadable');
-        const name = key(entry[3]);
+        const name = absenceSourceKey(entry[3]);
         directory.set(name, !directory.has(name) && entry[1] === 'tree' ? entry[2] : null);
       }
       cache.trees.set(cacheKey, directory);
     }
-    const child = cache.trees.get(cacheKey).get(key(part));
+    const child = cache.trees.get(cacheKey).get(absenceSourceKey(part));
     if (child === undefined) return true;
     if (child === null) return false;
     tree = child;
@@ -247,8 +251,7 @@ function revalidateGlobScopes(options) {
 function capturedAbsence(options, envelope, codeRoot, relative) {
   if (!envelope.source_inventory
       || options.executionContract?.code_roots.some(root => root.id === envelope.root_id && root.vcs === 'svn')) return false;
-  const { key } = require('./forge-code-roots');
-  const fileKey = key(relative);
+  const fileKey = absenceSourceKey(relative);
   // Git's captured dirty and ignored inventories omit installation products.
   if (require('./forge-surgical-reset').isInstallArtifactPath(fileKey)) return false;
   const cache = options.deliveryCache.capturedPaths ||= new WeakMap();
@@ -256,7 +259,7 @@ function capturedAbsence(options, envelope, codeRoot, relative) {
     const inventory = require('./forge-delivery-source-scope').capturedInventory(envelope);
     const dirty = envelope.workspace.map(row => row?.path);
     if (dirty.some(file => typeof file !== 'string')) fail('delivery-source-inventory-invalid');
-    cache.set(envelope, new Set([...inventory.ignored, ...dirty].map(key)));
+    cache.set(envelope, new Set([...inventory.ignored, ...dirty].map(absenceSourceKey)));
   }
   const captured = cache.get(envelope), components = fileKey.split('/');
   while (components.length) {
@@ -312,11 +315,10 @@ function capturedSourceHash(options, envelope, relative, root, required) {
 const CURRENT_SOURCE_LIMIT = 8 * MAX_JSON;
 function requiredSources(options, envelope, required) {
   const globs = require('./forge-delivery-source-scope');
-  const { key } = require('./forge-code-roots');
-  const matchers = rootDeclarations(options.executionContract, envelope.root_id, required).map(key).map(value => globs.isGlob(value)
+  const matchers = rootDeclarations(options.executionContract, envelope.root_id, required).map(absenceSourceKey).map(value => globs.isGlob(value)
     ? require('./forge-parallelism').globToRegex(value) : value);
   return relative => {
-    const fileKey = key(relative);
+    const fileKey = absenceSourceKey(relative);
     return matchers.some(matcher => typeof matcher === 'string' ? matcher === fileKey : matcher.test(fileKey));
   };
 }

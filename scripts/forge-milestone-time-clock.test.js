@@ -1181,11 +1181,9 @@ expected_output:
       assert.throws(() => historyOf(captured, [ignored]), { code: 'delivery-revision-unreadable' });
       assert.throws(() => cacheApi.validateCurrentSources(options(), captured, [ignored]), { code: 'delivery-current-source-changed' });
       assert.throws(() => historyOf(captured, ['src/kept.ts/other.ts']), { code: 'delivery-revision-unreadable' });
-      if (process.platform === 'win32') {
-        assert.throws(() => historyOf(captured, ['SRC/KEPT.ts']), { code: 'delivery-revision-unreadable' });
-        assert.throws(() => cacheApi.validateCurrentSources(options(), captured, [probe], ['SRC/PROBE.ts']),
-          { code: 'delivery-current-source-changed' });
-      }
+      assert.throws(() => historyOf(captured, ['SRC/KEPT.ts']), { code: 'delivery-revision-unreadable' });
+      assert.throws(() => cacheApi.validateCurrentSources(options(), captured, [probe], ['SRC/PROBE.ts']),
+        { code: 'delivery-current-source-changed' });
       write(cwd, probe, 'export const left = 1;' + String.fromCharCode(10));
       assert.throws(() => cacheApi.validateCurrentSources(options(), captured, [probe]), error => error.code === 'delivery-current-source-changed', 'a transient write that reappears uncaptured is drift');
     });
