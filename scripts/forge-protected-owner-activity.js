@@ -1444,7 +1444,7 @@ function createOwnerReconciliation(options = {}) {
     request_sha256: roots.digest(r), receipt_sha256: sha(view.receiptBytes), baseline_sha256: roots.digest(view.baseline),
     delta_sha256: view.deltaSha, changes: structuredClone(view.changes) });
   const historicalPins = new Map();
-  let stateHash = sha(view.stateBytes), checkCompactSignals;
+  let stateHash = sha(view.stateBytes), checkCompactSignals, checkReplayRefusalRecord;
   function live(acceptReset = false) {
     checkHistoricalDecisionRecords(view, historicalPins);
     if (rootAppend) rootAppend.check();
@@ -1464,6 +1464,7 @@ function createOwnerReconciliation(options = {}) {
       stateHash = sha(stateBytes);
     }
     if (checkCompactSignals) checkCompactSignals();
+    if (checkReplayRefusalRecord) checkReplayRefusalRecord();
   }
   live();
   let operatorApproved = false, preTransferApproved = false;
@@ -1554,7 +1555,9 @@ function createOwnerReconciliation(options = {}) {
       if (!Buffer.isBuffer(prior) || change.before !== null && sha(prior) !== change.before
           || change.before === null && prior.length) fail('owner-reconciliation-before-bytes-required');
       if (row.kind === 'hook-append' && prior.length > HOOK_FILE_MAX_BYTES) fail('owner-reconciliation-delta-limit');
-      const current = regular(path.join(view.owner, change.path), row.kind === 'hook-append' ? HOOK_FILE_MAX_BYTES : undefined);
+      // The canonical events log is appended up to 64 MiB (forge-attempt-abandon ownerAppend).
+      const current = regular(path.join(view.owner, change.path), row.kind === 'hook-append' ? HOOK_FILE_MAX_BYTES
+        : row.kind === 'replay-refusal-event' ? 64 * 1024 * 1024 : undefined);
       if (row.kind === 'same-unit-lease-clock') {
         if (change.path !== leasePath) fail('owner-reconciliation-lease-scope-invalid');
         const old = JSON.parse(prior), next = JSON.parse(current), immutable = value => Object.fromEntries(Object.entries(value).filter(([key]) => !['heartbeat_at', 'expires_at'].includes(key)));
@@ -1564,6 +1567,24 @@ function createOwnerReconciliation(options = {}) {
         if (!/^\.gsd\/forge\/evidence[-~][A-Za-z0-9_.~-]+\.jsonl$/.test(change.path)
             || current.length < prior.length || !current.subarray(0, prior.length).equals(prior) || current.at(-1) !== 10) fail('owner-reconciliation-append-invalid');
         hookAppendRows(prior, current);
+      } else if (row.kind === 'replay-refusal-event') {
+        // A metadata-refused canonical replay of this same attempt appends only its
+        // own refusal event; the operator reviewed it as part of this delta.
+        if (!operatorApproved || change.path !== '.gsd/forge/events.jsonl' || current.length <= prior.length
+            || current.length - prior.length > 16 * 2048
+            || !current.subarray(0, prior.length).equals(prior) || current.at(-1) !== 10) fail('owner-reconciliation-append-invalid');
+        try {
+          const suffix = new TextDecoder('utf-8', { fatal: true }).decode(current.subarray(prior.length));
+          let offset = prior.length;
+          const offsets = suffix.slice(0, -1).split('\n').map(line => {
+            const before = offset;
+            offset += Buffer.byteLength(line, 'utf8') + 1;
+            return before;
+          });
+          checkReplayRefusalRecord = require('./forge-attempt-abandon').verifyReplayRefusalEvents({
+            request, receiptSha256: sha(view.receiptBytes), events: current, offsets,
+          });
+        } catch { fail('owner-reconciliation-append-invalid'); }
       } else if (row.kind === 'canonical-owner-transfer') {
         const proof = ownerTransfers.get(options.ownerTransfer);
         if (!proof || proof.requestHash !== roots.digest(r) || proof.recordPath !== change.path || !current.equals(proof.afterBytes)) fail('owner-reconciliation-transfer-proof-required');

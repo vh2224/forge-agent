@@ -1645,6 +1645,9 @@ function beforeInventory(collected, known) {
 // Admission must have the same usable parent pause that decompose-continue and
 // aggregate verification require. This reads durable proof; it observes no live worker.
 // Historical chain/admission replay deliberately does not call this guard.
+// Same settled statuses forge-unit-controller pauseDecomposition inspects (done, or
+// stopped with work left); the pause itself is always recorded as cancelled.
+const DECOMPOSABLE_ATTEMPT_STATUSES = Object.freeze(['done', 'partial', 'blocked']);
 function assertDecompositionPause(cwd, scope, parentSha256) {
   const key = `execute-task/${scope.parent}`, api = controller();
   const required = reason => refuse('plan-mutation-decomposition-pause-required',
@@ -1658,7 +1661,7 @@ function assertDecompositionPause(cwd, scope, parentSha256) {
     if (pending.length !== 1) required(pending.length ? 'ambiguous-pause' : 'matching-pause-missing');
     const pause = pending[0], proof = pause.result.output.decomposition_attempt;
     if (pause.phase !== 'committed' || pause.boundary?.handoff_ready !== true || pause.result.status !== 'cancelled'
-      || !isObject(proof) || proof.status !== 'done' || proof.plan_sha256 !== parentSha256
+      || !isObject(proof) || !DECOMPOSABLE_ATTEMPT_STATUSES.includes(proof.status) || proof.plan_sha256 !== parentSha256
       || typeof proof.workflow_id !== 'string' || !proof.workflow_id.trim()
       || !Number.isInteger(proof.parent_step) || proof.parent_step < 1
       || !Number.isInteger(proof.max_steps) || proof.parent_step > proof.max_steps) required('pause-proof-invalid');

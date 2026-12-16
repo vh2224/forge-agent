@@ -229,5 +229,17 @@ test('unknown declared capability resolves end-to-end to workspace policy', () =
   );
 });
 
+test('execute prompt keeps application database migrations with the owner', () => {
+  const plan = '# Execution plan\nApply the application migration after capturing pre-migration evidence.';
+  for (const capability of ['workspace', 'networked', 'readonly']) {
+    const prompt = buildExecutePrompt(plan, { capability, constraints: { deploy: false } });
+    assert.match(prompt, /Never deploy or publish\./);
+    assert.match(prompt, /Application database migrations require owner execution\./);
+    assert.match(prompt, /When the required owner step is pending or its completion evidence is missing, record available pre-migration evidence and return blocked\./);
+    assert.match(prompt, /After an approved continuation supplies owner completion evidence, proceed with the permitted verification/);
+    assert.match(prompt, /"deploy":false/);
+  }
+});
+
 process.stdout.write(`forge-xllm capability tests: ${passed} passed\n`);
 if (process.exitCode) process.exit(process.exitCode);

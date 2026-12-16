@@ -2873,6 +2873,8 @@ Layer 0 governs the **Claude `Agent()`** path only. The sidecar (`dispatch_engin
 
 ### Recovery layer precedence
 
+The precedence rules below govern automatic recovery. The operator can choose administrative decomposition through the separate settled-attempt path described after these rules.
+
 The three recovery layers are **mutually exclusive**. Every failure enters exactly one layer based on its trigger signal:
 
 | Layer | Name | Trigger signal | Mechanism | Reference |
@@ -2889,6 +2891,8 @@ The three recovery layers are **mutually exclusive**. Every failure enters exact
 2. If worker returns `status: blocked` → Layer 2 only. Never reaches Layer 1 or 3.
 3. If worker returns `status: done` or `status: partial` → verification gate runs. If signals show must_have drift → Layer 3 only. The Retry Handler never sees verification results (Anti-recursion rule above).
 4. **`context_overflow` belongs to Layer 2, never Layer 3.** It is not a verification-signal failure — it is a capacity failure. Routing it to PRUNE would silently discard requirements under resource pressure. If the S03 context-monitor bridge reports severity CRITICAL, Node Repair **suppresses DECOMPOSE and PRUNE** entirely (see § Context-monitor suppression below) and forces RETRY or `blocked`.
+
+The operator can choose administrative decomposition after a single execute-task attempt settles with a canonical ready receipt and a result of done, partial or blocked. The host uses the begin-bound inspector and verifies that every possible writer has joined, every physical root is reconciled, the original plan is bound to the attempt, and all required decisions are resolved. Forge Auto and Forge Next then use decompose-pause and the owner mutation gate. The parent remains unchecked while the children carry the admitted work.
 
 ### Replay, operational refusal, abandonment and new begin
 

@@ -3,10 +3,18 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 
-// #638 adds only two prompt-assembly hunks. Authenticate the live source
-// before reversing those exact hunks for the historical #440 consumers.
-const CURRENT_SHA256 = '92ca29eba28e167f2feadb7358e265cffeb135a5e4a701ae1a187f42c0474257';
+// Authenticate the live source before reversing the exact prompt-only hunks
+// added by #653 and #638 for the historical #440 consumers.
+const CURRENT_SHA256 = 'a88cf7bb4547b59f374b8bee3f487f21118219ae0eb3c8206c17efc10e259ba1';
 const HUNKS = [
+  {
+    current: [
+      "    ' Never deploy or publish. Sidecar delivery never authorizes release, commit or deployment.',",
+      "    ' Application database migrations require owner execution. When the required owner step is pending or its completion evidence is missing, record available pre-migration evidence and return blocked.',",
+      "    ' After an approved continuation supplies owner completion evidence, proceed with the permitted verification and distinguish retained evidence from checks you ran.',",
+    ].join('\n'),
+    historical: "    ' Never deploy or publish. Sidecar delivery never authorizes release, commit or deployment.',",
+  },
   {
     current: [
       "  const text = prompt.join('\\n');",
@@ -25,10 +33,10 @@ const HUNKS = [
 ];
 
 function xllmBeforeScopedPrompt(bytes) {
-  assert.equal(createHash('sha256').update(bytes).digest('hex'), CURRENT_SHA256, 'measured #638 XLLM bytes changed');
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), CURRENT_SHA256, 'measured current XLLM bytes changed');
   let historical = bytes.toString('utf8');
   for (const { current, historical: before } of HUNKS) {
-    assert.equal(historical.split(current).length, 2, 'exact #638 XLLM hunk must occur once');
+    assert.equal(historical.split(current).length, 2, 'exact measured prompt hunk must occur once');
     historical = historical.replace(current, before);
   }
   return Buffer.from(historical, 'utf8');
