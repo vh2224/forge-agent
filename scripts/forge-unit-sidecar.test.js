@@ -2306,6 +2306,7 @@ async function reviewFixSvnInterruptedRecovery(profile = 'legacy') {
   const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
   const recovery = require('./forge-attempt-recovery'), roots = require('./forge-code-roots'), runs = require('./forge-runs');
   const xllm = require('./forge-xllm'), originalRunFix = xllm.runFix;
+  const originalKill = process.kill;
   const launched = profile.startsWith('launch-'), prelaunch = profile.startsWith('pre-launch'), whole = profile.endsWith('-whole');
   if (whole && process.platform !== 'win32') return;
   if (!require('./forge-svn-lab').hasSvnToolchain()) {
@@ -2410,6 +2411,14 @@ async function reviewFixSvnInterruptedRecovery(profile = 'legacy') {
     if (profile !== 'legacy') {
       assert.strictEqual(receipt.review_fix_prelaunch?.schema_version, 1);
       privateChannel = receipt.review_fix_prelaunch.channel_file;
+      assert(Number.isSafeInteger(producer.pid) && producer.pid > 0);
+      assert.strictEqual(receipt.review_fix_prelaunch.coordinator_pid, producer.pid);
+      // spawnSync joined this exact child with exit 91. A host PID lookup can
+      // later refer to a different process, so model the joined child only.
+      process.kill = function (pid, signal) {
+        if (pid !== producer.pid || signal !== 0) return originalKill.call(process, pid, signal);
+        throw Object.assign(new Error('fixture coordinator exited'), { code: 'ESRCH' });
+      };
       reservationMarker = path.join(path.dirname(privateChannel), `review-fix-reservation-${roots.digest(request.dispatchId)}.json`);
       const alternateState = request.resultFile + '.alternate-recovery.json';
       await assert.rejects(sidecar.recoverUnitSidecar(request, { stateFile: alternateState, receiptFile }),
@@ -2731,6 +2740,7 @@ async function reviewFixSvnInterruptedRecovery(profile = 'legacy') {
     assert(!fs.existsSync(request.resultFile));
     console.log('PASS interrupted milestone review-fix SVN: named missing state and baseline, original receipt and local work preserved');
   } finally {
+    process.kill = originalKill;
     xllm.runFix = originalRunFix;
     if (privateChannel) fs.unlinkSync(privateChannel);
     if (successorChannel) fs.unlinkSync(successorChannel);

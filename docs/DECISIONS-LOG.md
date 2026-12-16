@@ -1362,3 +1362,9 @@ The execute prompt directs the worker to record available pre-migration evidence
 A milestone estimate can fail at the transport and be reopened by the owner through linked reentry. The reopened unit uses the original estimate basis. The controller checks the current input fingerprints and the linked failure records before admission. The planner receives the same source manifest used to admit the reentry.
 
 A successful linked estimate can produce the time options when its completion belongs to the same lease and owner. The original failure remains in the history. The regression follows two linked attempts and checks that stale inputs and missing reentry authority still block admission. A separate live choice remains necessary before roadmap planning.
+
+## 2026-12-16 - Bind the Windows SVN fixture to its joined coordinator (#659)
+
+The interruption fixture now confirms that the receipt names the exact child joined by the test. For that child only, its post-exit probes use the observed exit. The live and inaccessible coordinator checks still exercise the normal refusal.
+
+On Windows, simulated occupied and inaccessible PID observations reproduced the test failure after the child exited. The recorded runner failures did not identify the original PID observation.
