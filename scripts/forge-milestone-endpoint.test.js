@@ -114,7 +114,7 @@ function fixture(opts = {}) {
       fs.unlinkSync(file(cwd, removedPath));
     }
     if (opts.stagedRemoval && task.id === 'T01') git(['add', '--', removedPath]);
-    if (opts.restoreRemoval && task.id === 'T02') write(cwd, removedPath, 'module.exports = true;\n');
+    if (opts.restoreRemoval && task.id === 'T02') write(cwd, opts.restoreAlias ? 'legacy/Retired.js' : removedPath, 'module.exports = true;\n');
     if (task.source) { write(cwd, 'scripts/result.js', task.source); commit(git, 'B legitimately changes the source verified by A'); }
     revisions.push(git(['rev-parse', 'HEAD']));
     const unit = { type: 'task', id: task.id, slice: 'S01', milestone: M }, base = `${sdir}/tasks/${task.id}/${task.id}`;
@@ -356,11 +356,14 @@ try {
   }
   const requiredRemoval = fixture({ removal: true, globRemoval: true, requiredRemoval: true });
   expectProof(requiredRemoval, 'unproven', 'endpoint-delivery-unproven', 'a deleted expected output cannot prove the historical delivery');
-  const restored = fixture({ removal: true, restoreRemoval: true, globRemoval: true });
-  fs.unlinkSync(file(restored.cwd, 'legacy/retired.js'));
-  commit(restored.git, 'remove the source again without a task delivery');
-  assert.equal(endpoint.writeEndpointVerification({ cwd: restored.cwd, milestone: M }).status, 'verified');
-  expectProof(restored, 'unproven', 'endpoint-scope-missing', 'a later positive task binding supersedes the earlier deletion');
+  for (const restoreAlias of [false, true]) {
+    const restored = fixture({ removal: true, restoreRemoval: true, globRemoval: true, restoreAlias, stagedRemoval: restoreAlias });
+    if (restoreAlias) assert(restored.git(['ls-tree', '-r', '--name-only', 'HEAD']).split('\n').includes('legacy/Retired.js'));
+    fs.unlinkSync(file(restored.cwd, restoreAlias ? 'legacy/Retired.js' : 'legacy/retired.js'));
+    commit(restored.git, 'remove the source again without a task delivery');
+    assert.equal(endpoint.writeEndpointVerification({ cwd: restored.cwd, milestone: M }).status, 'verified');
+    expectProof(restored, 'unproven', 'endpoint-scope-missing', 'a later positive task binding supersedes the earlier deletion');
+  }
   pass('endpoint-declared-removal-through-capture-task-proof-and-record');
   const written = endpoint.writeEndpointVerification({ cwd, milestone: M });
   assert.equal(written.status, 'verified', JSON.stringify(written));

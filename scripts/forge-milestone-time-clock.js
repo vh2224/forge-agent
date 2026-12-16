@@ -634,19 +634,24 @@ function endpointRemovals(captures, codeRoot) {
     const revisions = new Set(group.map(c => c.revision));
     const nullCounts = new Map();
     for (const capture of group) {
+      const aliases = new Map();
       for (const binding of capture.source_bindings) {
-        nullCounts.set(binding.path, (nullCounts.get(binding.path) || 0) + (binding.hash === null ? 1 : 0));
+        const key = absenceSourceKey(binding.path);
+        aliases.set(key, (aliases.get(key) ?? true) && binding.hash === null);
         if (binding.hash === null) observed.add(binding.path);
       }
+      for (const [key, absent] of aliases) {
+        nullCounts.set(key, (nullCounts.get(key) || 0) + (absent ? 1 : 0));
+      }
     }
-    for (const [relative, count] of nullCounts) {
-      const previous = latest.get(relative);
+    for (const [key, count] of nullCounts) {
+      const previous = latest.get(key);
       if (previous && previous.at > at) continue;
       const removed = revisions.size === 1 && count === group.length;
-      latest.set(relative, { at, removed: removed && !(previous?.at === at && !previous.removed) });
+      latest.set(key, { at, removed: removed && !(previous?.at === at && !previous.removed) });
     }
   }
-  const removed = new Set([...latest].filter(([, row]) => row.removed).map(([relative]) => relative));
+  const removed = new Set([...observed].filter(relative => latest.get(absenceSourceKey(relative))?.removed));
   if (observed.size > MAX_CAPTURE_SOURCES) fail('delivery-source-inventory-limit');
   return { removed, observed };
 }
