@@ -513,8 +513,30 @@ async function poolReapSuffixCases(){
   });
   console.log('PASS pool stale-slot reaps join the root append grammar only in their exact shape');
 }
+async function replayRefusalEventCase(){await support.fixture(async f=>{
+  const events='.gsd/forge/events.jsonl',file=path.join(f.owner,events);
+  const h=support.historical(f),prefix=h.originalBytes[events],line=row=>Buffer.from(JSON.stringify({event:'attempt-replay-refused',unit:'execute-task/'+h.request.taskId,
+    dispatch_id:h.request.dispatchId,reason_code:'replay-refusal-retained-output',record_sha256:'a'.repeat(64),...row})+'\n');
+  const classify=kind=>challenge=>({challenge_sha256:roots.digest(challenge),changes:challenge.changes.map(row=>({...row,
+    kind:row.path.includes('/questions')?'decision-record':row.path===events?kind:row.path.includes('/runs/')?'canonical-stop':row.path.includes('/leases/')?'same-unit-lease-clock':row.path==='.gsd/forge/auto-mode.json'?'canonical-stop':'operator-reviewed',reference:'synthetic replay refusal observation'}))});
+  const approve=()=>{const opened=questions.openQuestions(activity.reconciliationDecision(h.request));
+    questions.answer({cwd:f.owner,identity:opened.identity_sha256,answers:[{id:'owner-delta-approval',answer:'Autorizar (Recomendado)',source:'tool-answer'}]});return opened.identity_sha256;};
+  const options=(decision,kind='replay-refusal-event')=>({request:h.request,hostRuntime:'codex',operatorDecision:decision,assertAuthority:()=>true,attestStoppedWriter:()=>true,
+    readPendingQuestions:()=>[],originalBytes:h.originalBytes,attestChanges:classify(kind)});
+  const attempt=(suffix,kind)=>{fs.writeFileSync(file,Buffer.concat([prefix,suffix]));return activity.createOwnerReconciliation(options(approve(),kind));};
+  const cap=attempt(line({}));activity.withOwnerReconciliationRead(cap,h.request,()=>{});
+  assert.throws(()=>attempt(line({dispatch_id:'foreign-dispatch'})),/append-invalid/,'foreign dispatch refusal event');
+  assert.throws(()=>attempt(line({reason_code:'replay-refusal-other'})),/append-invalid/,'other refusal reason');
+  assert.throws(()=>attempt(Buffer.concat([line({}),Buffer.from('{"other":true}\n')])),/append-invalid/,'extra event row');
+  assert.throws(()=>attempt(line({}),'hook-append'),/append-invalid/,'events are not a hook journal');
+  fs.writeFileSync(file,Buffer.concat([prefix,line({})]));
+  assert.throws(()=>activity.createOwnerReconciliation({...options(approve()),operatorDecision:undefined}),/operator-decision-required|change-kind-invalid|append-invalid/,'needs operator approval');
+  fs.writeFileSync(file,prefix);support.unchanged(f,h);
+  console.log('PASS replay-refusal-event admits only the canonical refusal line of this unit and dispatch under operator approval');
+});}
+
 async function main(){
-  await poolReapSuffixCases();await approvalLabelCases();await hookAppendBudgetCases();await classifiedHookBudgetCase();
+  await poolReapSuffixCases();await approvalLabelCases();await hookAppendBudgetCases();await classifiedHookBudgetCase();await replayRefusalEventCase();
   await fixture(async x=>{
     await nativeProfileForgeryNegatives(x);
     assert.throws(()=>activity.createOwnerReconciliation(x.options()),/root-append-answer-required/,'unanswered cannot authorize');

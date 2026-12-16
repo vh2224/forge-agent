@@ -24,6 +24,19 @@ function withoutVerifyBlock(text){
   if(seen!==1)fail('verification-successor-correction-plan-invalid');
   return out.join('');
 }
+// A canonical replay refused only by protected owner metadata rewrites the output
+// file and nothing else: the receipt, its retained capture and returned response
+// stay intact. The original verification failure remains proven by the receipt
+// (delivery_capture.passed false, matched below against the live failure
+// attestation) and by the attempt history, whose first row is that failure and
+// whose later rows are only metadata-refused replays.
+function replayedVerificationFailure(r,output){
+  if(output.reason_code!=='execution-protected-metadata'||output.recovery!=='replay-publication')return false;
+  let state;try{state=JSON.parse(fs.readFileSync(r.resultFile+'.recovery.json','utf8'));}catch{return false;}
+  const rows=Array.isArray(state?.attempts)?state.attempts:[];
+  return rows.length>=2&&rows[0]?.reason_code==='execution-verification-failed'&&rows[0].layer==='publication'
+    &&rows.slice(1).every(row=>row?.reason_code==='execution-protected-metadata'&&row.layer==='publication');
+}
 function create({request,timeoutMs,reference,assertAuthority,assertBoundary,attestStoppedWriter,attestFailure,lease,ownerVerificationEvents,policyCorrection,scratchReconciliation}={}){
   const scratch=scratchReconciliation!==undefined;
   // Issue 510: the scratch mode has no verification failure to attest; the parent's
@@ -63,7 +76,7 @@ function create({request,timeoutMs,reference,assertAuthority,assertBoundary,atte
     ||standalone&&roots.digest(saved.execution_contract)!==roots.digest(r.execution_contract)
     ||parent.dispatch_id!==r.dispatchId||parent.fingerprint!==side.artifactFingerprint(r)
     ||parent.recovery_identity_sha256!==roots.digest(recovery.requestIdentity(recovery.canonicalRequest(r)))
-    ||output.status!=='adapter-failed'||output.dispatch_id!==r.dispatchId||output.reason_code!=='execution-verification-failed')fail('verification-successor-parent-binding');
+    ||output.status!=='adapter-failed'||output.dispatch_id!==r.dispatchId||output.reason_code!=='execution-verification-failed'&&!replayedVerificationFailure(r,output))fail('verification-successor-parent-binding');
   const baseline=parent.recovery_baseline;
   if(!baseline||baseline.schema_version!==1||baseline.dispatch_id!==r.dispatchId||baseline.fingerprint!==parent.fingerprint
     ||roots.digest(baseline.execution_contract)!==roots.digest(r.execution_contract))fail('verification-successor-baseline-binding');
@@ -178,9 +191,15 @@ function create({request,timeoutMs,reference,assertAuthority,assertBoundary,atte
       ||hash(e.originalBytes)!==originalOwner[eventsRelative]||e.appendedBytes.length===0||e.appendedBytes.length>65536
       ||!Buffer.concat([e.originalBytes,e.appendedBytes]).equals(eventsBytes))fail('verification-successor-diagnostic-events-proof-required');
     let rows;try{rows=e.appendedBytes.toString('utf8').trimEnd().split('\n').map(JSON.parse);}catch{fail('verification-successor-diagnostic-events-invalid');}
-    if(rows.length>128||e.appendedBytes.at(-1)!==10||rows.some((row,i)=>Object.keys(row).sort().join(',')!=='kind,reason,ts'
+    // The metadata-refused replay itself appends its canonical refusal event: only
+    // that exact line of this unit and dispatch, and only for a replayed output.
+    const replayRefusal=row=>!scratch&&replayedVerificationFailure(r,output)&&Object.keys(row).sort().join(',')==='dispatch_id,event,reason_code,record_sha256,unit'
+      &&row.event==='attempt-replay-refused'&&row.unit===r.unitType+'/'+r.taskId&&row.dispatch_id===r.dispatchId
+      &&row.reason_code==='replay-refusal-retained-output'&&/^[a-f0-9]{64}$/.test(row.record_sha256||'');
+    const diagnostics=rows.filter(row=>!replayRefusal(row));
+    if(rows.length>128||e.appendedBytes.at(-1)!==10||diagnostics.some((row,i)=>Object.keys(row).sort().join(',')!=='kind,reason,ts'
       ||row.kind!=='resource-clamp-skipped'||row.reason!=='intact:not-runner-command'||!Number.isFinite(Date.parse(row.ts))||Date.parse(row.ts)>Date.now()
-      ||i>0&&Date.parse(row.ts)<Date.parse(rows[i-1].ts)))fail('verification-successor-diagnostic-events-invalid');
+      ||i>0&&Date.parse(row.ts)<Date.parse(diagnostics[i-1].ts)))fail('verification-successor-diagnostic-events-invalid');
     const challenge={dispatch_id:r.dispatchId,parent_receipt_sha256:hash(parentBytes),original_sha256:hash(e.originalBytes),appended_sha256:hash(e.appendedBytes),current_sha256:hash(eventsBytes),event_count:rows.length};
     const observed=e.attestAppend(Object.freeze(challenge));
     if(observed?.observed!==true||typeof observed.reference!=='string'||!observed.reference.trim()||observed.reference.length>512)fail('verification-successor-diagnostic-events-attestation-required');
