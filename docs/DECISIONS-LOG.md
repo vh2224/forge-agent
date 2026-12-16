@@ -1353,6 +1353,6 @@ The regression uses the real protected window with a controlled clock. Two refus
 
 ## 2026-12-15 — Hand off application database migrations to the owner
 
-An approved execution plan can require before-and-after evidence around an application database migration. The text of the plan does not establish the database that the project script will reach.
+An approved execution plan can require before-and-after evidence around an application database migration. The database that the project script will reach requires independent verification.
 
 The execute prompt directs the worker to record available pre-migration evidence and return blocked with the migration pending for the owner. The operator controls the application database step and its destination. An approved continuation can carry the owner completion evidence into the remaining permitted verification. The template test checks this handoff for read-only, workspace and networked workers with deployment disabled.

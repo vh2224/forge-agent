@@ -5,7 +5,7 @@ const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const roots=require('./forge-code-roots'),execution=require('./forge-task-execution');
 const records=new WeakMap(),hash=b=>crypto.createHash('sha256').update(b).digest('hex');
 const fail=code=>{throw Object.assign(new Error(code),{code,provider_called:false});};
-const readBytes=file=>{const stat=fs.lstatSync(file);if(!stat.isFile()||stat.isSymbolicLink()||stat.size>16777216)fail('verification-successor-file-invalid');const r=require('./forge-autonomy-sources').readBoundedStableFile(file,16777216,{expectedReal:fs.realpathSync.native(file)});if(r.error)fail('verification-successor-file-unstable');return r.buffer;};
+const readBytes=(file,limit=16777216)=>{const stat=fs.lstatSync(file);if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.size>limit)fail('verification-successor-file-invalid');const r=require('./forge-autonomy-sources').readBoundedStableFile(file,stat.size,{expectedReal:fs.realpathSync.native(file)});if(r.error)fail('verification-successor-file-unstable');return r.buffer;};
 // Issue 498: the frontmatter `verify:` block is the only plan region a policy
 // correction may change. Everything else (other frontmatter keys, must_haves,
 // writes and the whole body) must stay byte-identical to the original attempt.
@@ -28,14 +28,29 @@ function withoutVerifyBlock(text){
 // file and nothing else: the receipt, its retained capture and returned response
 // stay intact. The original verification failure remains proven by the receipt
 // (delivery_capture.passed false, matched below against the live failure
-// attestation) and by the attempt history, whose first row is that failure and
-// whose later rows are only metadata-refused replays.
-function replayedVerificationFailure(r,output){
-  if(output.reason_code!=='execution-protected-metadata'||output.recovery!=='replay-publication')return false;
-  let state;try{state=JSON.parse(fs.readFileSync(r.resultFile+'.recovery.json','utf8'));}catch{return false;}
-  const rows=Array.isArray(state?.attempts)?state.attempts:[];
-  return rows.length>=2&&rows[0]?.reason_code==='execution-verification-failed'&&rows[0].layer==='publication'
-    &&rows.slice(1).every(row=>row?.reason_code==='execution-protected-metadata'&&row.layer==='publication');
+// attestation) and by the canonical history for this receipt and result.
+function replayedVerificationFailure(r, parent, output) {
+  if (r.scope !== 'milestone' || parent.delivery_capture?.passed !== false
+      || output.reason_code !== 'execution-protected-metadata' || output.recovery !== 'replay-publication') return null;
+  const side = require('./forge-unit-sidecar'), recovery = require('./forge-attempt-recovery');
+  try {
+    const { receiptFile, resultFile } = side.artifactAttemptFiles(r);
+    const file = r.recoveryStateFile || resultFile + '.recovery.json';
+    recovery.validateStateTarget(file, r, r.execution_contract);
+    const bytes = readBytes(file, recovery.RECOVERY_STATE_MAX_BYTES);
+    const state = recovery.validateState(JSON.parse(bytes.toString('utf8')));
+    if (state.unit !== r.unitType + '/' + r.taskId || state.roots_sha256 !== roots.digest(r.execution_contract)
+        || state.request_identity_sha256 !== parent.recovery_identity_sha256) return null;
+    const matches = (value, known) => typeof value === 'string' && (roots.key(path.resolve(value)) === roots.key(path.resolve(known)));
+    const current = row => matches(row?.receipt, receiptFile) && (matches(row.result, resultFile) || matches(row.result, r.resultFile));
+    const start = state.attempts.findIndex(current);
+    if (start < 0) return null;
+    const rows = state.attempts.slice(start);
+    if (rows.length < 2 || rows[0].reason_code !== 'execution-verification-failed'
+        || rows.some(row => !current(row) || row.layer !== 'publication')
+        || rows.slice(1).some(row => row.reason_code !== 'execution-protected-metadata')) return null;
+    return { file, sha256: hash(bytes), limit: recovery.RECOVERY_STATE_MAX_BYTES };
+  } catch { return null; }
 }
 function create({request,timeoutMs,reference,assertAuthority,assertBoundary,attestStoppedWriter,attestFailure,lease,ownerVerificationEvents,policyCorrection,scratchReconciliation}={}){
   const scratch=scratchReconciliation!==undefined;
@@ -71,12 +86,13 @@ function create({request,timeoutMs,reference,assertAuthority,assertBoundary,atte
       ||returned.result?.status!=='done'||!Array.isArray(returned.result.files_changed))fail('verification-successor-returned-response-invalid');
     saved={};
   }
+  const replayHistory = scratch ? null : replayedVerificationFailure(r, parent, output);
   if(scratch);
   else if(parent.phase!=='executed'||parent.result?.status!=='done'||!saved||typeof saved!=='object'||Array.isArray(saved)||Object.hasOwn(parent,otherKey)
     ||standalone&&roots.digest(saved.execution_contract)!==roots.digest(r.execution_contract)
     ||parent.dispatch_id!==r.dispatchId||parent.fingerprint!==side.artifactFingerprint(r)
     ||parent.recovery_identity_sha256!==roots.digest(recovery.requestIdentity(recovery.canonicalRequest(r)))
-    ||output.status!=='adapter-failed'||output.dispatch_id!==r.dispatchId||output.reason_code!=='execution-verification-failed'&&!replayedVerificationFailure(r,output))fail('verification-successor-parent-binding');
+    ||output.status!=='adapter-failed'||output.dispatch_id!==r.dispatchId||output.reason_code!=='execution-verification-failed'&&!replayHistory)fail('verification-successor-parent-binding');
   const baseline=parent.recovery_baseline;
   if(!baseline||baseline.schema_version!==1||baseline.dispatch_id!==r.dispatchId||baseline.fingerprint!==parent.fingerprint
     ||roots.digest(baseline.execution_contract)!==roots.digest(r.execution_contract))fail('verification-successor-baseline-binding');
@@ -183,23 +199,37 @@ function create({request,timeoutMs,reference,assertAuthority,assertBoundary,atte
   if(!originalOwner||typeof originalOwner!=='object'||Array.isArray(originalOwner))fail('verification-successor-parent-binding');
   if(standalone&&(!Array.isArray(baseline.protected_roots)||baseline.protected_roots.length!==r.execution_contract.code_roots.length
     ||r.execution_contract.code_roots.some(root=>baseline.protected_roots.filter(row=>row.root_id===root.id&&row.path===root.path).length!==1)))fail('verification-successor-baseline-binding');
-  const eventsRelative='.gsd/forge/events.jsonl',eventsFile=path.join(r.contextRoot,eventsRelative),eventsBytes=readBytes(eventsFile);
-  let eventEvidence=null;const deferred={lease:false,events:false};
+  const eventsRelative='.gsd/forge/events.jsonl',eventsFile=path.join(r.contextRoot,eventsRelative),eventsLimit=64*1024*1024,eventsBytes=readBytes(eventsFile,eventsLimit);
+  let eventEvidence=null,checkRefusalRecord;const deferred={lease:false,events:false};
   if(hash(eventsBytes)!==originalOwner[eventsRelative]&&!(scratch&&ownerVerificationEvents===undefined&&(deferred.events=true))){
     const e=ownerVerificationEvents;
     if(!Buffer.isBuffer(e?.originalBytes)||!Buffer.isBuffer(e.appendedBytes)||typeof e.attestAppend!=='function'
       ||hash(e.originalBytes)!==originalOwner[eventsRelative]||e.appendedBytes.length===0||e.appendedBytes.length>65536
       ||!Buffer.concat([e.originalBytes,e.appendedBytes]).equals(eventsBytes))fail('verification-successor-diagnostic-events-proof-required');
-    let rows;try{rows=e.appendedBytes.toString('utf8').trimEnd().split('\n').map(JSON.parse);}catch{fail('verification-successor-diagnostic-events-invalid');}
-    // The metadata-refused replay itself appends its canonical refusal event: only
-    // that exact line of this unit and dispatch, and only for a replayed output.
-    const replayRefusal=row=>!scratch&&replayedVerificationFailure(r,output)&&Object.keys(row).sort().join(',')==='dispatch_id,event,reason_code,record_sha256,unit'
-      &&row.event==='attempt-replay-refused'&&row.unit===r.unitType+'/'+r.taskId&&row.dispatch_id===r.dispatchId
-      &&row.reason_code==='replay-refusal-retained-output'&&/^[a-f0-9]{64}$/.test(row.record_sha256||'');
-    const diagnostics=rows.filter(row=>!replayRefusal(row));
-    if(rows.length>128||e.appendedBytes.at(-1)!==10||diagnostics.some((row,i)=>Object.keys(row).sort().join(',')!=='kind,reason,ts'
+    let rows;
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(e.appendedBytes);
+      if (!text.endsWith('\n')) fail('verification-successor-diagnostic-events-invalid');
+      let offset = e.originalBytes.length;
+      rows = text.slice(0, -1).split('\n').map(line => {
+        const row = { value: JSON.parse(line), offset };
+        offset += Buffer.byteLength(line, 'utf8') + 1;
+        return row;
+      });
+    } catch { fail('verification-successor-diagnostic-events-invalid'); }
+    const refusalOffsets = rows.filter(row => row.value?.event === 'attempt-replay-refused').map(row => row.offset);
+    const diagnostics = rows.filter(row => row.value?.event !== 'attempt-replay-refused').map(row => row.value);
+    if(rows.length>128||diagnostics.some((row,i)=>Object.keys(row||{}).sort().join(',')!=='kind,reason,ts'
       ||row.kind!=='resource-clamp-skipped'||row.reason!=='intact:not-runner-command'||!Number.isFinite(Date.parse(row.ts))||Date.parse(row.ts)>Date.now()
       ||i>0&&Date.parse(row.ts)<Date.parse(diagnostics[i-1].ts)))fail('verification-successor-diagnostic-events-invalid');
+    if (refusalOffsets.length) {
+      if (!replayHistory) fail('verification-successor-diagnostic-events-invalid');
+      try {
+        checkRefusalRecord = require('./forge-attempt-abandon').verifyReplayRefusalEvents({
+          request: r, receiptSha256: hash(parentBytes), events: eventsBytes, offsets: refusalOffsets,
+        });
+      } catch { fail('verification-successor-diagnostic-events-invalid'); }
+    }
     const challenge={dispatch_id:r.dispatchId,parent_receipt_sha256:hash(parentBytes),original_sha256:hash(e.originalBytes),appended_sha256:hash(e.appendedBytes),current_sha256:hash(eventsBytes),event_count:rows.length};
     const observed=e.attestAppend(Object.freeze(challenge));
     if(observed?.observed!==true||typeof observed.reference!=='string'||!observed.reference.trim()||observed.reference.length>512)fail('verification-successor-diagnostic-events-attestation-required');
@@ -227,9 +257,14 @@ function create({request,timeoutMs,reference,assertAuthority,assertBoundary,atte
       for(const row of baseline.protected_roots)if(path.resolve(row.path)!==path.resolve(r.contextRoot))execution.assertProtected(row.path,row.snapshot);
     }
     if(hash(readBytes(parentFile))!==hash(parentBytes)||hash(readBytes(r.resultFile))!==hash(outputBytes)||!standalone&&hash(readBytes(leaseFile))!==hash(currentLeaseBytes)
-      ||hash(readBytes(baseline.state_file))!==hash(stateBytes)||hash(readBytes(eventsFile))!==hash(eventsBytes)
+      ||hash(readBytes(baseline.state_file))!==hash(stateBytes)||hash(readBytes(eventsFile,eventsLimit))!==hash(eventsBytes)
       ||inputs.some(row=>hash(readBytes(row.file))!==row.sha256)||roots.digest(require('./forge-runs').get(r.contextRoot,r.runId)?.write_claim)!==roots.digest(r.claim)
       ||!standalone&&roots.digest(execution.replayState(r.cwd,r.execution_contract))!==roots.digest(saved.code_state))fail('verification-successor-source-changed');
+    if (replayHistory) {
+      recovery.validateStateTarget(replayHistory.file, r, r.execution_contract);
+      if (hash(readBytes(replayHistory.file, replayHistory.limit)) !== replayHistory.sha256) fail('verification-successor-source-changed');
+    }
+    if (checkRefusalRecord) checkRefusalRecord();
     roots.validateContract(r.execution_contract,{owner:r.contextRoot,revalidate:true});
   };
   check();

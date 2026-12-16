@@ -775,6 +775,38 @@ async function recordRefusal(input = {}) {
   }
 }
 
+// Historical attribution for a replay-refusal append. The caller still owns
+// the live reconciliation and verifies its exact owner surface independently.
+function verifyReplayRefusalEvents({ request, receiptSha256, events, offsets }) {
+  const ctx = scopeAndIdentity(request, {});
+  if (!ctx.anchor || ctx.binding.receipt_sha256 !== receiptSha256 || !Buffer.isBuffer(events)
+      || !Array.isArray(offsets) || offsets.length < 1 || offsets.length > 16
+      || new Set(offsets).size !== offsets.length) refuse('abandon-delta-unexplained', 'replay-events-binding');
+  const wanted = new Set(offsets);
+  let classification = null;
+  for (const [index, row] of ctx.rows.entries()) {
+    if (row.kind === 'refusal') classification = row;
+    if (row.kind !== 'owner-event' || row.event !== 'attempt-replay-refused' || row.status !== 'appended'
+        || !wanted.has(row.before_size)) continue;
+    if (!classification || classification.code !== 'replay-refusal-retained-output'
+        || classification.eligible !== false || classification.class !== 'blocking'
+        || classification.receipt_sha256 !== receiptSha256 || row.reason_code !== classification.code
+        || !Number.isSafeInteger(row.before_size) || row.before_size < 0)
+      refuse('abandon-delta-unexplained', 'replay-events-classification');
+    const recordPrefix = ctx.anchor.bytes.subarray(0, ctx.rows[index - 1].end);
+    const expected = Buffer.from(JSON.stringify({ event: row.event, unit: ctx.unit, dispatch_id: ctx.request.dispatchId,
+      reason_code: row.reason_code, record_sha256: sha(recordPrefix) }) + '\n', 'utf8');
+    const end = row.before_size + expected.length;
+    if (row.event_size !== expected.length || row.event_sha256 !== sha(expected)
+        || !events.subarray(row.before_size, end).equals(expected)
+        || sha(events.subarray(0, row.before_size)) !== row.before_sha256 || sha(events.subarray(0, end)) !== row.after_sha256)
+      refuse('abandon-delta-unexplained', 'replay-events-content');
+    wanted.delete(row.before_size);
+  }
+  if (wanted.size) refuse('abandon-delta-unexplained', 'replay-events-unattributed');
+  return () => assertRecordUnchanged(ctx);
+}
+
 function appendRecoveryEvent(input = {}) {
   try {
     const ctx = scopeAndIdentity(input.request, {});
@@ -787,6 +819,6 @@ function appendRecoveryEvent(input = {}) {
 
 module.exports = {
   ABANDON_VERSION, REASON_CODES, EVENT_NAMES, LINE_KINDS, LIMITS,
-  createAbandonmentAdapter, abandonAttempt, readAbandonment, recordSuccessorAdmission, appendRecoveryEvent, recordRefusal,
+  createAbandonmentAdapter, abandonAttempt, readAbandonment, recordSuccessorAdmission, appendRecoveryEvent, recordRefusal, verifyReplayRefusalEvents,
   internals: Object.freeze({ baselineDigest }),
 };

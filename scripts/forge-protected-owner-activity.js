@@ -1444,7 +1444,7 @@ function createOwnerReconciliation(options = {}) {
     request_sha256: roots.digest(r), receipt_sha256: sha(view.receiptBytes), baseline_sha256: roots.digest(view.baseline),
     delta_sha256: view.deltaSha, changes: structuredClone(view.changes) });
   const historicalPins = new Map();
-  let stateHash = sha(view.stateBytes), checkCompactSignals;
+  let stateHash = sha(view.stateBytes), checkCompactSignals, checkReplayRefusalRecord;
   function live(acceptReset = false) {
     checkHistoricalDecisionRecords(view, historicalPins);
     if (rootAppend) rootAppend.check();
@@ -1464,6 +1464,7 @@ function createOwnerReconciliation(options = {}) {
       stateHash = sha(stateBytes);
     }
     if (checkCompactSignals) checkCompactSignals();
+    if (checkReplayRefusalRecord) checkReplayRefusalRecord();
   }
   live();
   let operatorApproved = false, preTransferApproved = false;
@@ -1571,12 +1572,18 @@ function createOwnerReconciliation(options = {}) {
         // own refusal event; the operator reviewed it as part of this delta.
         if (!operatorApproved || change.path !== '.gsd/forge/events.jsonl' || current.length <= prior.length
             || !current.subarray(0, prior.length).equals(prior) || current.at(-1) !== 10) fail('owner-reconciliation-append-invalid');
-        let rows;
-        try { rows = new TextDecoder('utf-8', { fatal: true }).decode(current.subarray(prior.length)).trimEnd().split('\n').map(JSON.parse); }
-        catch { fail('owner-reconciliation-append-invalid'); }
-        if (!rows.length || rows.length > 16 || rows.some(event => Object.keys(event || {}).sort().join(',') !== 'dispatch_id,event,reason_code,record_sha256,unit'
-            || event.event !== 'attempt-replay-refused' || event.unit !== unit || event.dispatch_id !== r.dispatchId
-            || event.reason_code !== 'replay-refusal-retained-output' || !/^[a-f0-9]{64}$/.test(event.record_sha256 || ''))) fail('owner-reconciliation-append-invalid');
+        try {
+          const suffix = new TextDecoder('utf-8', { fatal: true }).decode(current.subarray(prior.length));
+          let offset = prior.length;
+          const offsets = suffix.slice(0, -1).split('\n').map(line => {
+            const before = offset;
+            offset += Buffer.byteLength(line, 'utf8') + 1;
+            return before;
+          });
+          checkReplayRefusalRecord = require('./forge-attempt-abandon').verifyReplayRefusalEvents({
+            request, receiptSha256: sha(view.receiptBytes), events: current, offsets,
+          });
+        } catch { fail('owner-reconciliation-append-invalid'); }
       } else if (row.kind === 'canonical-owner-transfer') {
         const proof = ownerTransfers.get(options.ownerTransfer);
         if (!proof || proof.requestHash !== roots.digest(r) || proof.recordPath !== change.path || !current.equals(proof.afterBytes)) fail('owner-reconciliation-transfer-proof-required');

@@ -164,17 +164,34 @@ function beginExecute(dir, task, key) {
 }
 // Synthetic ready receipt and joined local process, as in the original R9 fixture.
 // The real pause API still validates request/plan, owner, workflow and root bindings.
-function genuineDecompositionPause(dir, task, key, status = 'done', anchor = 'execution') {
+function genuineDecompositionPause(dir, task, key, status = 'done', options = {}) {
   const begun = beginExecute(dir, task, key);
   assert.strictEqual(begun.ok, true, JSON.stringify(begun));
   const record = controller.lookupRecord(dir, 'transaction', key), planFile = taskFile(dir, task);
   const request = { cwd: dir, contextRoot: dir, milestoneId: M, sliceId: S, taskId: task, phase: 'execute', scope: 'milestone',
     unitType: 'execute-task', workflowId: key, dispatchId: key, planFile, route: { host_runtime: HOST, resolved_worker_engine: 'claude' } };
-  const receipt = path.join(dir, '.gsd', `${key}.receipt.json`);
-  fs.writeFileSync(receipt, JSON.stringify({ phase: 'ready', fingerprint: require('./forge-unit-sidecar').artifactFingerprint(request),
-    recovery_identity_sha256: require('./forge-code-roots').digest(require('./forge-attempt-recovery').requestIdentity(request)),
-    ...(anchor === 'execution' ? { execution: { inputs: { [planFile]: sha(fs.readFileSync(planFile)) } } }
-      : { verification_seal: { plan_sha256: anchor === 'seal' ? sha(fs.readFileSync(planFile)) : '0'.repeat(64) } }), result: { status, questions: [] } }));
+  const roots = require('./forge-code-roots');
+  if (options.seal) {
+    const init = spawnSync('git', ['init', '-q', dir], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(init.status, 0, init.stderr);
+    request.route.worker_mode = 'sidecar';
+    request.execution_contract = roots.singleContract(dir, dir);
+  }
+  const identity = { dispatch_id: request.dispatchId, fingerprint: require('./forge-unit-sidecar').artifactFingerprint(request),
+    recovery_identity_sha256: roots.digest(require('./forge-attempt-recovery').requestIdentity(request)) };
+  const originalPlan = fs.readFileSync(planFile, 'utf8');
+  let planBinding = { execution: { inputs: { [planFile]: sha(originalPlan) } } };
+  if (options.seal) {
+    const original = options.seal === 'foreign-plan' ? originalPlan + '\nForeign plan.\n' : originalPlan;
+    const sealedIdentity = options.seal === 'foreign-dispatch' ? { ...identity, dispatch_id: 'foreign-dispatch' } : identity;
+    const seal = require('./forge-verify').normalizeExecutionVerification(request.execution_contract, original,
+      { preferenceCommands: ['node --version'] }, {}, sealedIdentity);
+    planBinding = { verification_seal: options.seal === 'digest-only' ? { plan_sha256: sha(originalPlan) } : seal };
+  }
+  const receipt = path.join(dir, '.gsd', key + '.receipt.json');
+  fs.writeFileSync(receipt, JSON.stringify({ phase: 'ready', ...identity, ...planBinding, route: request.route,
+    input_pending_questions: options.inputPendingQuestions || [], result: { status, questions: [] } }));
+  if (options.repairCounter) repair.incrementRepairCount(planFile);
   const stopped = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true });assert.strictEqual(stopped.status, 0);
   const context = { request, receipt_path: receipt, begin_key: key, begin_checksum: controller.recordChecksum(record),
     roots: [{ root_id: 'primary', path: dir }], pending_questions: [] };
@@ -632,10 +649,25 @@ test('decompose-pause accepts a settled partial or blocked parent and refuses an
   }
   {
     const dir = planned('dp-sealed', VALID()).dir;
-    const { pause } = genuineDecompositionPause(dir, 'T01', 'dp-sealed-parent', 'partial', 'seal');
-    assert.strictEqual(pause.result.output.decomposition_attempt.original_plan_sha256, sha(fs.readFileSync(taskFile(dir, 'T01'))), 'a sidecar receipt anchors the plan through its verification seal');
-    const foreign = planned('dp-foreign-seal', VALID()).dir;
-    assert.throws(() => genuineDecompositionPause(foreign, 'T01', 'dp-foreign-seal-parent', 'partial', 'foreign-seal'), error => error.code === 'attempt-evidence-changed', 'a seal of another plan is never an anchor');
+    const { pause } = genuineDecompositionPause(dir, 'T01', 'dp-sealed-parent', 'partial', { seal: 'canonical' });
+    const proof = pause.result.output.decomposition_attempt;
+    assert.strictEqual(proof.original_plan_sha256, sha(fs.readFileSync(taskFile(dir, 'T01'))));
+    assert.strictEqual(proof.plan_transition, 'unchanged');
+    const changed = planned('dp-repair-counter', VALID()).dir;
+    const originalPlanSha = sha(fs.readFileSync(taskFile(changed, 'T01')));
+    const repaired = genuineDecompositionPause(changed, 'T01', 'dp-sealed-repair', 'blocked', { seal: 'canonical', repairCounter: true });
+    assert.strictEqual(repaired.pause.result.output.decomposition_attempt.original_plan_sha256, originalPlanSha);
+    assert.strictEqual(repaired.pause.result.output.decomposition_attempt.plan_transition, 'repair-counter-only');
+    for (const seal of ['foreign-plan', 'foreign-dispatch', 'digest-only']) {
+      const foreign = planned('dp-' + seal, VALID()).dir;
+      assert.throws(() => genuineDecompositionPause(foreign, 'T01', 'dp-' + seal + '-parent', 'partial', { seal }),
+        error => error.code === 'attempt-evidence-changed', seal + ' does not prove the original plan');
+    }
+    const pending = planned('dp-pending-input', VALID()).dir;
+    const pendingInput = { id: 'fixture-question', question: 'Which choice is approved?', status: 'pending' };
+    assert.throws(() => genuineDecompositionPause(pending, 'T01', 'dp-pending-input-parent', 'blocked',
+      { seal: 'canonical', inputPendingQuestions: [pendingInput] }), error => error.code === 'pending-questions');
+    assert.strictEqual(controller.lookupRecord(pending, 'transaction', 'dp-pending-input-parent-pause'), null);
   }
   for (const status of ['failed', 'cancelled']) {
     const dir = planned('dp-' + status, VALID()).dir;

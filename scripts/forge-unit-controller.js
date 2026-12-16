@@ -3996,22 +3996,29 @@ function inspectSettledAttempt(cwd, begin, options, statuses, replaySource = tru
     const observed = options.reconcileRoots({ cwd, root, context, inspection, begin: clone(begin) });
     if (!observed || observed.root_id !== root.root_id || observed.process_stopped !== true || observed.reconciled !== true) throw new ControllerError('roots-unreconciled', 'actual root reconciliation required');
   }
-  const pending = require('./forge-interaction').mergePendingQuestions(receipt.pending_questions || [], receipt.result.questions || []);
+  const { mergePendingQuestions } = require('./forge-interaction');
+  const unresolvedInputs = (receipt.input_pending_questions || []).filter(row => row?.status !== 'resolved');
+  const retained = mergePendingQuestions(receipt.pending_questions || [], unresolvedInputs);
+  const pending = mergePendingQuestions(retained, receipt.result.questions || []);
   return { begin_key: begin.idempotency_key, begin_checksum: sha(begin), receipt_sha256: inspection.receipt_sha256,
     request_sha256: archived ? archived.caller_request_sha256 : recovery.callerRequestHash(context.request), claim_sha256: rootsApi.digest(context.request.claim || null),
-    status: receipt.result.status, roots, pending_questions: require('./forge-interaction').mergePendingQuestions(pending, context.pending_questions || []) };
+    status: receipt.result.status, roots, pending_questions: mergePendingQuestions(pending, context.pending_questions || []) };
 }
-// A verified ready/done attempt can be administratively paused for repair.
+// A settled ready attempt can be administratively paused for repair.
 // This records no accepted parent delivery and cannot be supplied as JSON proof.
 function decompositionPlanBinding(cwd, begin, options, proof, plan) {
   const context = originalAttemptContext(cwd, begin, options.inspectAttempt({ cwd, begin: clone(begin), references: { purpose: 'decompose-plan-binding' } }), options);
   if (!context?.request?.planFile || context.begin_key !== begin.idempotency_key || context.begin_checksum !== sha(begin)) throw new ControllerError('attempt-evidence-missing', 'original plan input binding required');
-  const receipt = require('./forge-attempt-recovery').inspectReceipt(context.receipt_path);
-  if (receipt.receipt_sha256 !== proof.receipt_sha256) throw new ControllerError('attempt-evidence-changed', 'original receipt changed');
-  // Native execution receipts retain their plan input; a milestone sidecar receipt
-  // without that block carries the hash its verification seal bound at dispatch.
-  const sealed = receipt.receipt.execution ? undefined : receipt.receipt.verification_seal?.plan_sha256;
-  const original = receipt.receipt.execution?.inputs?.[context.request.planFile] ?? sealed;
+  const recovery = require('./forge-attempt-recovery');
+  const inspection = recovery.inspectReceipt(context.receipt_path), receipt = inspection.receipt;
+  if (inspection.receipt_sha256 !== proof.receipt_sha256) throw new ControllerError('attempt-evidence-changed', 'original receipt changed');
+  // Native receipts retain the input hash. A milestone sidecar can use the
+  // verification seal in its place once the full seal has been revalidated.
+  const request = recovery.canonicalRequest(context.request);
+  const seal = receipt.execution === undefined && request.scope === 'milestone'
+    && request.route?.worker_mode === 'sidecar' && receipt.route?.worker_mode === 'sidecar'
+    ? receipt.verification_seal : undefined;
+  const original = receipt.execution?.inputs?.[request.planFile] ?? seal?.plan_sha256;
   if (typeof original !== 'string' || !/^[a-f0-9]{64}$/.test(original)) throw new ControllerError('attempt-evidence-missing', 'original plan hash is unknown; never infer an anchor');
   const digest = text => crypto.createHash('sha256').update(text).digest('hex'), candidates = new Set([plan.content]);
   const count = require('./forge-repair').readRepairCount(plan.content);
@@ -4021,6 +4028,20 @@ function decompositionPlanBinding(cwd, begin, options, proof, plan) {
   }
   const prior = [...candidates].find(text => digest(text) === original);
   if (prior === undefined) throw new ControllerError('attempt-evidence-changed', 'only the exact original plan or canonical repair counter increment is accepted');
+  if (seal) {
+    const roots = require('./forge-code-roots');
+    const archived = archivedProof(cwd, begin, context);
+    const callerHash = archived ? archived.caller_request_sha256 : recovery.callerRequestHash(context.request);
+    const identity = { dispatch_id: request.dispatchId,
+      fingerprint: archived ? archived.fingerprint : require('./forge-unit-sidecar').artifactFingerprint(context.request),
+      recovery_identity_sha256: roots.digest(archived ? archived.identity : recovery.requestIdentity(request)) };
+    if (callerHash !== proof.request_sha256 || receipt.dispatch_id !== identity.dispatch_id
+      || receipt.fingerprint !== identity.fingerprint || receipt.recovery_identity_sha256 !== identity.recovery_identity_sha256) {
+      throw new ControllerError('attempt-evidence-changed', 'verification seal request binding changed');
+    }
+    try { require('./forge-verify').assertExecutionVerification(seal, request.execution_contract, prior, identity); }
+    catch { throw new ControllerError('attempt-evidence-changed', 'original milestone sidecar verification seal is invalid'); }
+  }
   return { original_plan_sha256: original, plan_transition: prior === plan.content ? 'unchanged' : 'repair-counter-only' };
 }
 // A parent is decomposed from any settled attempt: a finished one (done) and one
