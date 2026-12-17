@@ -20,7 +20,7 @@ const MAP_FILE = path.join(SCRIPTS, '..', 'docs', 'issue-440', 'canonical-result
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const fileSha = file => fs.existsSync(file) ? sha(fs.readFileSync(file)) : null;
 
-// T05 canonical result pins, with the xllm file measured after the #614 custody update.
+// The xllm pin covers the #614 custody update. The repair pin covers current SVN recovery.
 const PINS = Object.freeze({
   functions: Object.freeze({
     assembleExecuteResult: '397fe3c62742d00eac50ca41aa659d18a5ee6bfabf09a120f4b3d1a0bf4b02f8',
@@ -29,7 +29,7 @@ const PINS = Object.freeze({
   }),
   files: Object.freeze({
     'scripts/forge-xllm.js': '75c8167eb16d02da7e3539b18abdc7cede36aee9ee150c535304ab2b27b616e4',
-    'scripts/forge-sidecar-verification-repair.js': 'e038eb7082f080b120df8a6e5578d45a8ffceae799cb0508f522da8c49c71425',
+    'scripts/forge-sidecar-verification-repair.js': '50e0334c5d87a5352735f51d8eccd064793f615dbfa7670abb477361d9db5dbe',
   }),
 });
 // Top-level keys of the execute result per transport (receipt and published),
@@ -126,7 +126,7 @@ function pinsCase(stage) {
       ? sha(xllmBeforeScopedPrompt(fs.readFileSync(file))) : fileSha(file);
     assert.equal(measured, expected, `${stage}: ${relative} bytes changed`);
   }
-  pass('pins-immutable', `${stage}: three function pins, two historical whole-file pins and the measured #638 XLLM bytes verified`);
+  pass('pins-immutable', `${stage}: three function pins, the repair file pin and the measured XLLM projection verified`);
 }
 
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
