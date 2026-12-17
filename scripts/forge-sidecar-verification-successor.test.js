@@ -94,6 +94,17 @@ async function svnTestDependency({shared=false,historical=false}={}){
     lab.command('svn',['propset','fixture-check','unexpected',relative],f.a);
     assert.throws(()=>repair.create({...options,ownerReconciliation:reconcileOwner()}),/content-only|unapproved-delta/);
     lab.command('svn',['propdel','fixture-check',relative],f.a);
+    // same.txt already carries the original worker's content edit. A property
+    // edit leaves its path/hash projection unchanged but is still foreign.
+    const capture=require('./forge-surgical-reset').captureAttemptSnapshot;
+    const beforeProperty=capture(f.a);
+    lab.command('svn',['propset','fixture-unrelated-property','changed','same.txt'],f.a);
+    try {
+      const afterProperty=capture(f.a);
+      assert.deepEqual(afterProperty.pre_dirty,beforeProperty.pre_dirty);
+      assert.notEqual(afterProperty.svn_state.coverage.fingerprint,beforeProperty.svn_state.coverage.fingerprint);
+      assert.throws(()=>repair.create({...options,ownerReconciliation:reconcileOwner()}),/unapproved-delta/);
+    } finally { lab.command('svn',['propdel','fixture-unrelated-property','same.txt'],f.a); }
     if(historical) {
       const corrupt=structuredClone(record);
       corrupt.milestone_delivery.protected_roots[0].snapshot[eventPath]='1'.repeat(64);
@@ -160,8 +171,14 @@ async function svnPremeasuredOutput(){
     await assert.rejects(side.runUnitSidecar(request),{code:'execution-verification-failed'});
     const receipt=side.artifactAttemptFiles(request).receiptFile, original=fs.readFileSync(receipt), record=JSON.parse(original);
     assert.equal(record.delivery_capture.artifacts[0].result.missing[0].path,'alpha::generated/measured.json');
-    const anchor=repair.observePremeasuredOutput({request,output:'generated/measured.json',assertAuthority:()=>true,
-      attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original)});
+    const observation={request,output:'generated/measured.json',assertAuthority:()=>true,
+      attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original)};
+    const contextBytes=fs.readFileSync(request.contextFile);
+    assert.equal(record.recovery_baseline.context_input.sha256,contextSha);
+    fs.appendFileSync(request.contextFile,'Changed after the original attempt.\n');
+    try { assert.throws(()=>repair.observePremeasuredOutput(observation),/context-unbound/); }
+    finally { fs.writeFileSync(request.contextFile,contextBytes); }
+    const anchor=repair.observePremeasuredOutput(observation);
     fs.copyFileSync(staged,target,fs.constants.COPYFILE_EXCL);
     const reconcile=()=>activity.createOwnerReconciliation({request,hostRuntime:'codex',assertAuthority:()=>true,attestStoppedWriter:()=>true,
       readPendingQuestions:()=>[],originalBytes:{[leasePath]:leaseBefore},

@@ -36,6 +36,11 @@ function captureTestDependency(contract) {
   return { svnState: snapshot.svn_state, codeState: [{ root_id: root.id, identity_sha256: root.identity_sha256,
     start_sha: snapshot.start_sha, pre_dirty: snapshot.pre_dirty, vcs: snapshot.vcs }] };
 }
+function assertRetainedSvnEvidence(parent, root, snapshot, entries, reason) {
+  const retained = parent.milestone_delivery?.svn_evidence;
+  const observed = execution.svnCodeEvidence(root, snapshot, entries);
+  if (!Array.isArray(retained) || retained.length !== 1 || roots.digest(retained[0]) !== roots.digest(observed)) fail(reason);
+}
 function reconcileSvnTestDependencies({ request, contract, parent, state, checked, correction, observed }) {
   const corrections = Array.isArray(correction) ? correction : [correction];
   if (!corrections.length || contract.code_roots.length !== 1) fail('verification-test-dependency-proof-required');
@@ -47,8 +52,12 @@ function reconcileSvnTestDependencies({ request, contract, parent, state, checke
   if (!original || !prepared) fail('verification-test-dependency-not-clean-before');
   if (!require('./forge-vcs').validateSvnStrictSnapshot(prepared.svn_state)) fail('verification-test-dependency-svn-census');
   const testName = /(?:^|\/)__tests__\/[A-Za-z0-9_./-]+\.test\.[cm]?[jt]sx?$/;
-  const seen = new Set();
+  const seen = new Set(), originalRows = new Map();
   const rowKey = row => roots.key(path.resolve(root.path, row.path));
+  function assertRoot(measured) {
+    const entries = measured.entries.map(row => originalRows.get(rowKey(row)) || row);
+    assertRetainedSvnEvidence(parent, root, measured, entries, 'verification-test-dependency-unapproved-delta');
+  }
 
   const proofs = corrections.map(correction => {
     if (typeof correction?.attest !== 'function' || !SHA.test(correction.before_sha256 ?? '')
@@ -76,6 +85,7 @@ function reconcileSvnTestDependencies({ request, contract, parent, state, checke
     if (prior?.kind !== 'file' || prior.status?.item !== 'normal' || !priorInventory || prior.hash !== correction.before_sha256)
       fail('verification-test-dependency-not-clean-before');
     const expected = { ...prior, hash: correction.after_sha256, status: { ...prior.status, item: 'modified' } };
+    originalRows.set(key, prior);
     const assertSvn = measured => {
       if (!measured || roots.digest(measured.entries.find(samePath)) !== roots.digest(expected)
           || roots.digest(measured.baseline.inventory.find(samePath)) !== roots.digest(priorInventory))
@@ -100,19 +110,29 @@ function reconcileSvnTestDependencies({ request, contract, parent, state, checke
   });
   if (roots.digest([{ ...current, pre_dirty: current.pre_dirty.filter(row => !seen.has(rowKey(row))) }]) !== roots.digest(saved))
     fail('verification-test-dependency-unapproved-delta');
-  const evidence = proofs.map(proof => {
-    proof.assertSvn(svnState);
-    return { ...proof.facts, reference: proof.observe() };
-  });
+  for (const proof of proofs) proof.assertSvn(svnState);
+  assertRoot(svnState);
+  const evidence = proofs.map(proof => ({ ...proof.facts, reference: proof.observe() }));
   return { evidence, snapshots: state.repos.map(row => row === prepared
     ? { ...row, pre_dirty: [...row.pre_dirty, ...proofs.map(proof => proof.entry)] } : row), readCodeState() {
       for (const [index, proof] of proofs.entries())
         if (proof.observe() !== evidence[index].reference) fail('verification-test-dependency-attestation-changed');
       const current = captureTestDependency(contract);
       for (const proof of proofs) proof.assertSvn(current.svnState);
+      assertRoot(current.svnState);
       return current.codeState;
     } };
 }
+function readOriginalContext(request, receipt) {
+  const input = receipt.recovery_baseline?.context_input;
+  if (typeof input?.path !== 'string' || !path.isAbsolute(input.path) || typeof request.contextFile !== 'string'
+      || !path.isAbsolute(request.contextFile) || roots.key(path.resolve(input.path)) !== roots.key(path.resolve(request.contextFile))
+      || !SHA.test(input.sha256 ?? '')) fail('verification-measured-output-context-unbound');
+  const context = bytes(request.contextFile);
+  if (hash(context) !== input.sha256) fail('verification-measured-output-context-unbound');
+  return context;
+}
+
 // Take a strict snapshot after the original writer and gate stop and before
 // the owner copies the exact measured output.
 function observePremeasuredOutput({ request, output, assertAuthority, attestStoppedWriter } = {}) {
@@ -134,12 +154,15 @@ function observePremeasuredOutput({ request, output, assertAuthority, attestStop
   function assertLive() {
     if (assertAuthority(challenge) !== true || attestStoppedWriter(challenge) !== true || !bytes(parentFile).equals(receipt))
       fail('verification-measured-output-proof-required');
+    readOriginalContext(canonical, parent);
   }
   assertLive();
   const observed = captureTestDependency(contract);
   if (!require('./forge-vcs').validateSvnStrictSnapshot(observed.svnState)
       || fs.existsSync(target.absolute) || roots.digest(observed.codeState) !== roots.digest(parent.milestone_delivery?.code_state))
     fail('verification-measured-output-unapproved-delta');
+  assertRetainedSvnEvidence(parent, contract.code_roots[0], observed.svnState, undefined,
+    'verification-measured-output-unapproved-delta');
   assertLive();
   const cap = Object.freeze({});
   measuredOutputAnchors.set(cap, { challenge, path: roots.qualified(target),
@@ -169,7 +192,7 @@ function reconcilePremeasuredOutput({ request, contract, parent, state, checked,
   validateTarget(proof.source, root.path);
   const source = fs.realpathSync.native(proof.source);
   const sourceDigest = () => hash(bytes(source));
-  const context = bytes(request.contextFile), sourceInContext = source.replace(/\\/g, '/');
+  const context = readOriginalContext(request, parent), sourceInContext = source.replace(/\\/g, '/');
   const contextText = context.toString('utf8').replace(/\\/g, '/');
   if (!Number.isFinite(Date.parse(parent.started_at)) || fs.statSync(source).mtimeMs > Date.parse(parent.started_at)
       || hash(context) !== proof.contextSha256 || contextText.split(sourceInContext + '. SHA-256 ' + proof.sha256 + '.').length !== 2
@@ -377,7 +400,7 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
   const actor = runs.observeHostSession(r.route.host_runtime, process.env.FORGE_CLAUDE_OWNER_SESSION_ID);
   if (!actor) fail('verification-repair-owner-required');
   const inputFiles = [...new Set([r.planFile, r.contextFile, r.securityFile, r.researchFile, r.roadmapFile, r.promptFile].filter(Boolean))]
-    .map(file => ({ file, sha256: hash(bytes(file)) }));
+    .map(file => ({ file, sha256: measured && file === r.contextFile ? measured.evidence.context_sha256 : hash(bytes(file)) }));
   const outputBytes = fs.existsSync(r.resultFile) ? bytes(r.resultFile) : null;
   const challenge = Object.freeze({ owner, unit: `execute-task/${r.taskId}`, dispatch_id: r.dispatchId,
     request_sha256: roots.digest(r), parent_receipt_sha256: hash(parentBytes), original_baseline_sha256: hash(stateBytes),

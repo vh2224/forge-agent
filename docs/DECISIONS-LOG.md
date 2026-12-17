@@ -1368,3 +1368,11 @@ A successful linked estimate can produce the time options when its completion be
 The interruption fixture now confirms that the receipt names the exact child joined by the test. For that child only, its post-exit probes use the observed exit. The live and inaccessible coordinator checks still exercise the normal refusal.
 
 On Windows, simulated occupied and inaccessible PID observations reproduced the test failure after the child exited. The recorded runner failures did not identify the original PID observation.
+
+## 2026-12-17 - Preserve original evidence for retained milestone verification
+
+An executed sidecar receipt without a verification capture can use the verification-only successor with the original seal and live owner reconciliation. This keeps the original receipt and executes only the retained checks. A receipt with a passing capture can use the separately verified ready transition.
+
+Native recovery treats aggregate output on either stream as corroboration. A named criterion needs a specific witness. SVN prerequisite repairs compare the complete retained source census after accounting for only the named test edits. A missing premeasured output also requires the original context hash from before launch.
+
+The Windows fixtures exercise lease renewal before capture, aggregate-only evidence, properties on an already modified path, and context bytes changed after execution.

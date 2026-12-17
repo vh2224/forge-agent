@@ -438,13 +438,28 @@ function assertReplay(r, record) {
   }
   if (JSON.stringify(replayState(r.cwd, record.execution.execution_contract)) !== JSON.stringify(record.execution.code_state)) fail('execution-replay-baseline-changed');
 }
-function replayState(cwd, contract) {
-  if (contract) {
-    roots.validateContract(contract, { revalidate: true });
-    return contract.code_roots.map(root => ({ root_id: root.id, identity_sha256: root.identity_sha256, ...replayState(root.path) }));
-  }
-  const state = require('./forge-surgical-reset').captureAttemptSnapshot(cwd);
-  return { start_sha: state.start_sha, pre_dirty: state.pre_dirty, vcs: state.vcs };
+function svnCodeEvidence(root, snapshot, entries = snapshot.entries) {
+  if (snapshot.coverage?.scope !== 'all-local-descendants' || !snapshot.baseline?.fingerprint)
+    fail('execution-svn-evidence-unavailable');
+  // The owner journal and lease can advance after execution. Their separate
+  // protected-metadata proof covers unversioned .gsd paths. Keep all tracked
+  // entries in the source census, including their SVN property evidence.
+  const metadata = /^\.gsd(?:\/|$)/;
+  const trackedMetadata = new Set(snapshot.baseline.inventory.filter(row => metadata.test(roots.key(row.path))).map(row => roots.key(row.path)));
+  const codeEntries = entries.filter(row => !metadata.test(roots.key(row.path)) || trackedMetadata.has(roots.key(row.path)));
+  return { root_id: root.id, root_identity_sha256: root.identity_sha256,
+    entries_sha256: roots.digest(codeEntries), baseline_sha256: snapshot.baseline.fingerprint };
+}
+function replayState(cwd, contract, { onSvnEvidence } = {}) {
+  const project = state => ({ start_sha: state.start_sha, pre_dirty: state.pre_dirty, vcs: state.vcs });
+  const capture = require('./forge-surgical-reset').captureAttemptSnapshot;
+  if (!contract) return project(capture(cwd));
+  roots.validateContract(contract, { revalidate: true });
+  return contract.code_roots.map(root => {
+    const state = capture(root.path);
+    if (onSvnEvidence && state.vcs === 'svn') onSvnEvidence(svnCodeEvidence(root, state.svn_state));
+    return { root_id: root.id, identity_sha256: root.identity_sha256, ...project(state) };
+  });
 }
 module.exports = { locations, prepare, protectedSnapshot, assertProtected, verifyResult, assertReplay, replayState, withAutoPlanGate,
-  createAutoPlanGateAdapter, withAutoPlanGateAdapter, withAutoPlanGateAdapterSync, autoGateAllowed, milestonePlanFile };
+  createAutoPlanGateAdapter, withAutoPlanGateAdapter, withAutoPlanGateAdapterSync, autoGateAllowed, milestonePlanFile, svnCodeEvidence };

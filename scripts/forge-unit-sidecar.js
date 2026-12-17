@@ -542,6 +542,11 @@ function captureMilestoneBaseline(request, receipt, options = {}) {
   const stateFile = `${request.resultFile}.reset-state.json`;
   require('./forge-attempt-recovery').validateStateTarget(stateFile, request, contract);
   if (fs.existsSync(stateFile)) fail('recovery-baseline-already-exists');
+  // Bind only the context bytes actually supplied to this single-root sidecar.
+  const contextInput = options.contextBytes === undefined ? null : {
+    path: path.resolve(request.contextFile), sha256: hash(options.contextBytes),
+  };
+  if (contextInput && !readExecutionInput(contextInput.path).equals(options.contextBytes)) fail('execution-input-changed');
   const state = require('./forge-surgical-reset').initState(stateFile, { cwd: request.cwd,
     attempt: request.dispatchId, executionContract: contract });
   const input = { path: checked.planFile, sha256: roots.digest(fs.readFileSync(checked.planFile)) };
@@ -554,6 +559,7 @@ function captureMilestoneBaseline(request, receipt, options = {}) {
   // broker's S0 and every sibling's signed append), never by a private snapshot of a shared owner.
   return { schema_version: 1, state_file: stateFile, state_sha256: baselineDigest(state),
     execution_contract: contract, fingerprint: receipt.fingerprint, dispatch_id: receipt.dispatch_id, input,
+    ...(contextInput ? { context_input: contextInput } : {}),
     protected_owner: options.member !== undefined ? null : execution.protectedSnapshot(contract.owner),
     protected_roots: contract.code_roots.map(root => ({ root_id: root.id, path: root.path, snapshot: execution.protectedSnapshot(root.path) })),
     ...(live ? { managed_surfaces: { declaration: live.declaration, declaration_sha256: live.declaration_sha256 } } : {}) };
@@ -3852,15 +3858,21 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   const execution = executionApi ? executionApi.prepare({ ...r, ...(nativeBinding ? { nativeInvocation: nativeBinding } : {}) }, root, cwd) : null;
   const partialContinuation = runtime.partialContinuation === undefined ? null
     : require('./forge-execution-continuation').apply(runtime.partialContinuation, r, execution);
-  let executeProcedure, executeQuestions;
+  let executeProcedure, executeQuestions, executeContextBytes;
   if (transport.mode === 'execute') {
     executeProcedure = require('./forge-procedure-context').loadProcedureContext({ cwd,
       phase: r.scope === 'standalone-task' ? 'execute-loose-task' : 'execute-task',
       forgeHome: process.env.FORGE_HOME || path.resolve(__dirname, '..') });
     if (r.prompt || r.promptFile) require('./forge-prompt').composeProcedurePrompt(r.prompt
       || fs.readFileSync(r.promptFile, 'utf8'), executeProcedure, r.procedure_context);
-    if (r.contextFile) require('./forge-prompt').separateProcedurePrompt(fs.readFileSync(r.contextFile, 'utf8'),
-      executeProcedure, r.procedure_context);
+    if (r.contextFile) {
+      const codeRoots = r.execution_contract?.code_roots;
+      const pinsContext = r.scope === 'milestone' && r.route.worker_mode === 'sidecar' && !member && !r.ownerBroker
+        && codeRoots?.length === 1 && codeRoots[0].vcs === 'svn';
+      if (pinsContext) executeContextBytes = readExecutionInput(r.contextFile);
+      const contextText = executeContextBytes?.toString('utf8') ?? fs.readFileSync(r.contextFile, 'utf8');
+      require('./forge-prompt').separateProcedurePrompt(contextText, executeProcedure, r.procedure_context);
+    }
     if (r.scope === 'milestone' && r.unitType === 'execute-task') {
       executeQuestions = executionQuestionContext({ cwd: root,
         milestoneId: r.milestoneId, sliceId: r.sliceId, taskId: r.taskId, workflowId: r.workflowId });
@@ -4177,7 +4189,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     // snapshot is not the caller's durable recovery authority.
     if (transport.mode === 'execute') {
       const saved = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
-      const baseline = captureMilestoneBaseline(r, saved, { nativeInvocation: nativeBinding, ...(member ? { member } : {}),
+      const baseline = captureMilestoneBaseline(r, saved, { nativeInvocation: nativeBinding, contextBytes: executeContextBytes,
+        ...(member ? { member } : {}),
         ...(verificationSuccessor || runtime.assertRecoveryReady ? { ownOwnerChannel: true } : {}) });
       const eventsOrigin = retainInterruptedRequest ? { owner: root,
         sha256: baseline.protected_owner['.gsd/forge/events.jsonl'] ?? null } : null;
@@ -4341,6 +4354,9 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
         // Save the validated response before checks/publication. A failing gate
         // must replay delivery, never infer again or capture a new writer baseline.
         const isResidual = member && ['partial','blocked'].includes(result.status);
+        const svnEvidence = [];
+        const replayOptions = !member && !r.ownerBroker && r.execution_contract.code_roots.length === 1
+          ? { onSvnEvidence: row => svnEvidence.push(row) } : undefined;
         const residual = isResidual ? {result_status:result.status,reason_code:typeof result.reason_code==='string'?result.reason_code:'worker-'+result.status,
           reason:typeof result.reason==='string'?result.reason:(result.must_haves_status || []).find(item=>item.reason)?.reason || null,
           pending_questions:result.pending_questions || [],provider_called:true} : null;
@@ -4354,7 +4370,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
             ...(member ? { verified_modes: captureMemberModes(r, verifiedFiles) } : {}),
             protected_owner: member ? null : api.protectedSnapshot(root),
             protected_roots: saved.recovery_baseline.protected_roots,
-            code_state: api.replayState(cwd, r.execution_contract) },
+            code_state: api.replayState(cwd, r.execution_contract, replayOptions),
+            ...(svnEvidence.length ? { svn_evidence: svnEvidence } : {}) },
           result: { ...result, dispatch_id: dispatchId, workflow_id: r.workflowId,
             host_runtime: route.host_runtime, worker_engine: options.engine } };
         json(receiptFile, executed);
@@ -4383,7 +4400,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
             require('./forge-code-roots').key(fs.realpathSync.native(code.path)) !==
             require('./forge-code-roots').key(fs.realpathSync.native(cwd))).map(code => code.path) : r.writableRoots,
         executionContext: execution || (r.execution_contract
-          ? { execution_contract: r.execution_contract, budgets: r.budgets || {} } : undefined),
+          ? { execution_contract: r.execution_contract, budgets: r.budgets || {},
+              ...(executeContextBytes ? { contextText: executeContextBytes.toString('utf8') } : {}) } : undefined),
         procedureContext: { procedureText, procedure_context } });
       return await finishExecute(result);
     } else if (transport.mode === 'plan') {
