@@ -115,7 +115,7 @@ async function svnTestDependency({shared=false,historical=false}={}){
     console.log('PASS retained SVN verification with '+(multiple?'two independently repaired test dependencies':'one independently repaired test dependency')+' and unchanged worker result');
   } finally {xllm.runExecute=run;process.env=previous;f.cleanup();}
 }
-async function svnPremeasuredOutput(){
+async function svnPremeasuredOutput({watcher=false}={}){
   const lab=require('./forge-code-roots.test'), f=lab.fixture('svn'), previous={...process.env}, execute=xllm.runExecute;
   const repair=require('./forge-sidecar-verification-repair'), activity=require('./forge-protected-owner-activity');
   try {
@@ -124,6 +124,21 @@ async function svnPremeasuredOutput(){
     Object.assign(process.env,{HOME:home,USERPROFILE:home,FORGE_HOME:path.resolve(__dirname,'..')});
     const request=require('./forge-issues-429-432.test').activityRequest(f,'codex');
     const target=path.join(f.a,'generated/measured.json'), staged=path.join(f.dir,'measured-before-worker.json');
+    const cache='services/node_modules/.cache/webpack/client_development';
+    const unrelatedCache='unrelated/node_modules/.cache/webpack/client_development';
+    const cachePath=path.join(f.a,cache);
+    if(watcher){
+      const packages=['services','unrelated'];
+      for(const name of packages)fs.mkdirSync(path.join(f.a,name));
+      fs.writeFileSync(path.join(f.a,'services','package.json'),JSON.stringify({scripts:{test:'node --version'}}));
+      lab.command('svn',['add',...packages],f.a);
+      lab.command('svn',['propset','svn:ignore','node_modules',...packages],f.a);
+      lab.command('svn',['commit','-m','fixture verification packages',...packages],f.a);
+      for(const dir of [cachePath,path.join(f.a,unrelatedCache)]){
+        fs.mkdirSync(dir,{recursive:true});
+        fs.writeFileSync(path.join(dir,'index.pack'),'initial pack');
+      }
+    }
     const contents='{"diagnostics":[]}\n', contentSha=hash(contents);
     fs.writeFileSync(staged,contents);
     const before=new Date(Date.now()-10000);fs.utimesSync(staged,before,before);
@@ -135,7 +150,8 @@ async function svnPremeasuredOutput(){
       .replace('expected_output:\n',"expected_output:\n  - 'alpha::generated/measured.json'\n")
       .replace("  artifacts:\n","  artifacts:\n    - path: 'alpha::generated/measured.json'\n      provides: 'Premeasured output'\n      min_lines: 1\n");
     const check="node -e \"process.exit(require('node:fs').existsSync('generated/measured.json')?0:2)\"";
-    fs.writeFileSync(request.planFile,plan.replace('must_haves:','verify:\n  - '+JSON.stringify(check)+'\nmust_haves:'));
+    const checks=watcher?[check,'npm --prefix services test -- probe']:[check];
+    fs.writeFileSync(request.planFile,plan.replace('must_haves:','verify:\n'+checks.map(command=>'  - '+JSON.stringify(command)).join('\n')+'\nmust_haves:'));
     request.roadmapFile=path.join(f.owner,'.gsd/milestones/M001/M001-ROADMAP.md');
     fs.writeFileSync(request.roadmapFile,'# Roadmap\n- [ ] **S01: Fixture** `depends:[]`\n');
     request.route=require('./forge-dispatch-resolve').resolveDispatch({cwd:f.owner,unitType:'execute-task',scope:'milestone',phase:'execute',
@@ -160,8 +176,11 @@ async function svnPremeasuredOutput(){
     await assert.rejects(side.runUnitSidecar(request),{code:'execution-verification-failed'});
     const receipt=side.artifactAttemptFiles(request).receiptFile, original=fs.readFileSync(receipt), record=JSON.parse(original);
     assert.equal(record.delivery_capture.artifacts[0].result.missing[0].path,'alpha::generated/measured.json');
-    const anchor=repair.observePremeasuredOutput({request,output:'generated/measured.json',assertAuthority:()=>true,
-      attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original)});
+    const observation={request,output:'generated/measured.json',assertAuthority:()=>true,
+      attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original)};
+    if(watcher)assert.throws(()=>repair.observePremeasuredOutput({...observation,webpackPackCache:unrelatedCache}),/cache-unbound/);
+    const strictAnchor=repair.observePremeasuredOutput(observation);
+    const anchor=watcher?repair.observePremeasuredOutput({...observation,webpackPackCache:cache}):strictAnchor;
     fs.copyFileSync(staged,target,fs.constants.COPYFILE_EXCL);
     const reconcile=()=>activity.createOwnerReconciliation({request,hostRuntime:'codex',assertAuthority:()=>true,attestStoppedWriter:()=>true,
       readPendingQuestions:()=>[],originalBytes:{[leasePath]:leaseBefore},
@@ -172,6 +191,20 @@ async function svnPremeasuredOutput(){
       attest:facts=>({observed:facts.source_sha256===contentSha,facts_sha256:roots.digest(facts),reference:'fixture pre-edit output'})};
     const options={request,bindings:request.verification.bindings,reference:'fixture completes measured output',assertAuthority:()=>true,
       attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original),readPendingQuestions:()=>[],ownerReconciliation,premeasuredOutput:proof};
+    if(watcher){
+      fs.renameSync(path.join(cachePath,'index.pack'),path.join(cachePath,'index.pack.old'));
+      fs.writeFileSync(path.join(cachePath,'index.pack'),'new index');
+      fs.writeFileSync(path.join(cachePath,'7.pack'),'new pack');
+      assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,anchor:strictAnchor}}),/unapproved-delta/);
+      const unexpected=path.join(cachePath,'unexpected.js');
+      fs.writeFileSync(unexpected,'unrelated ignored source');
+      assert.throws(()=>repair.create(options),/unapproved-delta/);
+      fs.unlinkSync(unexpected);
+      const fakePack=path.join(cachePath,'8.pack');
+      fs.mkdirSync(fakePack);
+      try { assert.throws(()=>repair.create(options),/cache-unbound/); }
+      finally { fs.rmdirSync(fakePack); }
+    }
     assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,path:'same.txt'}}),/proof-required/);
     assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,sha256:'9'.repeat(64)}}),/source-unbound/);
     assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,contextSha256:'8'.repeat(64)}}),/source-unbound/);
@@ -188,6 +221,11 @@ async function svnPremeasuredOutput(){
     assert.deepEqual(followed.result,record.result);
     assert.deepEqual(followed.milestone_delivery.verified_files,record.milestone_delivery.verified_files);
     assert.equal(followed.verification_successor.premeasured_output.source_sha256,contentSha);
+    if(watcher){
+      const evidence=followed.verification_successor.premeasured_output;
+      assert.equal(evidence.webpack_pack_cache,cache);
+      assert.notEqual(evidence.full_post_join_svn_sha256,evidence.post_join_svn_sha256);
+    }
     assert.deepEqual(fs.readFileSync(receipt),original);
     assert.equal(workerCalls,1);
     console.log('PASS exact missing premeasured output, unchanged executor result, and original receipt');
@@ -196,6 +234,7 @@ async function svnPremeasuredOutput(){
 async function main(){
   if(process.argv.includes('--svn-test-dependency-only'))return svnTestDependency();
   if(process.argv.includes('--svn-measured-output-only'))return svnPremeasuredOutput();
+  if(process.argv.includes('--svn-measured-cache-only'))return svnPremeasuredOutput({watcher:true});
   if(process.argv.includes('--svn-shared-test-dependency-only')){
     await svnTestDependency({shared:true,historical:true});
     return svnTestDependency({shared:true});
@@ -203,6 +242,7 @@ async function main(){
   await svnTestDependency({shared:true,historical:true});
   await svnTestDependency({shared:true});
   await svnPremeasuredOutput();
+  await svnPremeasuredOutput({watcher:true});
   const f=await require('./forge-native-recovery-delivery.test').fixture();
   const original=xllm.runExecute,previousThread=process.env.CODEX_THREAD_ID;
   try{
