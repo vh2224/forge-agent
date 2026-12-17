@@ -38,15 +38,24 @@ function retainedExecutable(command, excludedRoots,
 function currentScope() { return contexts.getStore() || null; }
 // One window covers every sealed check in sequence. A seal it cannot cover is
 // refused here, and the sidecar asks the same question before any provider call.
-function verificationWindowFor(seal) {
+function verificationWindowFor(seal, contract) {
   const commands = Array.isArray(seal?.roots) ? seal.roots.reduce((sum, root) => sum + (root.commands?.length || 0), 0) : 0;
   if (!Number.isSafeInteger(seal?.command_timeout_ms) || seal.command_timeout_ms <= 0) fail('protected-owner-verification-window-invalid');
-  const wanted = require('./forge-worker-timeout').protectedWindowMs(Math.max(1, commands) * seal.command_timeout_ms);
+  // A joined milestone sidecar still measures its write delta, records and
+  // rechecks its replay state, captures both delivery sources and validates
+  // the replay state at publication. Reserve the strict capture budget for
+  // each, in addition to the verification commands and existing grace.
+  const snapshotBudget = (contract?.code_roots || []).filter(root => root.vcs === 'svn').reduce((sum, root) => {
+    const { strictTimeoutMs } = require('./forge-surgical-reset').svnSnapshotPreference(root.path);
+    return sum + 6 * (strictTimeoutMs ?? require('./forge-vcs').SVN_STRICT_TIMEOUT_MS);
+  }, 0);
+  const wanted = require('./forge-worker-timeout').protectedWindowMs(Math.max(1, commands) * seal.command_timeout_ms + snapshotBudget);
   if (!wanted.covers) fail('protected-owner-verification-window-limit');
   return wanted;
 }
-function assertVerificationWindowFits(seal) {
-  if (currentScope()) verificationWindowFor(seal);
+function assertVerificationWindowFits(seal, contract) {
+  const scope = currentScope();
+  if (scope) verificationWindowFor(seal, scopes.has(scope) && scope.kind !== 'native-execution' ? contract : undefined);
 }
 function assertPreflightAdmission() {
   const refusal = preflightRefusals.getStore();
@@ -389,7 +398,7 @@ async function withExecutionActivity(request, runtime, action) {
     verificationWindow(seal) {
       if (!join?.joined) fail('protected-owner-writer-unproven');
       assertLive();
-      const wanted = verificationWindowFor(seal);
+      const wanted = verificationWindowFor(seal, r.execution_contract);
       if (leaseWindow.borrowed) {
         if (leaseWindow.deadline_at - Date.now() < wanted.duration_ms) fail('protected-owner-verification-window-limit');
         return;
@@ -1444,7 +1453,7 @@ function createOwnerReconciliation(options = {}) {
     request_sha256: roots.digest(r), receipt_sha256: sha(view.receiptBytes), baseline_sha256: roots.digest(view.baseline),
     delta_sha256: view.deltaSha, changes: structuredClone(view.changes) });
   const historicalPins = new Map();
-  let stateHash = sha(view.stateBytes), checkCompactSignals, checkReplayRefusalRecord;
+  let stateHash = sha(view.stateBytes), expectedReceipt = view.receiptBytes, checkCompactSignals, checkReplayRefusalRecord;
   function live(acceptReset = false) {
     checkHistoricalDecisionRecords(view, historicalPins);
     if (rootAppend) rootAppend.check();
@@ -1456,7 +1465,7 @@ function createOwnerReconciliation(options = {}) {
         || roots.digest(current.write_claim) !== roots.digest(r.claim) || sha(regular(r.planFile)) !== view.planSha) fail('owner-reconciliation-authority-changed');
     roots.validateContract(view.contract, { owner: view.owner, revalidate: true });
     const receipt = regular(view.receiptFile, 8 * 1024 * 1024);
-    if (!receipt.equals(view.receiptBytes)) fail('owner-reconciliation-parent-changed');
+    if (!receipt.equals(expectedReceipt)) fail('owner-reconciliation-parent-changed');
     const stateBytes = regular(view.baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES);
     if (sha(stateBytes) !== stateHash) {
       const { reconciliation: ignored, ...immutableState } = JSON.parse(stateBytes);
@@ -1623,6 +1632,22 @@ function createOwnerReconciliation(options = {}) {
     checkRoots();
   }
   const entry = { requestHash: roots.digest(view.r), view, challenge, live, assertCurrent, checkRoots, active: false, consumed: false,
+    publishReady(executed, ready, publish) {
+      if (!entry.active || executed.phase !== 'executed' || ready.phase !== 'ready' || executed.delivery_capture?.passed !== true
+          || !Array.isArray(ready.artifacts) || !ready.artifacts.length) fail('owner-reconciliation-ready-transition-invalid');
+      const { phase: ignoredPhase, artifacts: ignoredArtifacts, ...stable } = ready;
+      const { phase: ignoredExecutedPhase, ...retained } = executed;
+      if (roots.digest(stable) !== roots.digest(retained)) fail('owner-reconciliation-ready-transition-invalid');
+      const original = Buffer.from(JSON.stringify(executed, null, 2) + '\n');
+      const next = Buffer.from(JSON.stringify(ready, null, 2) + '\n');
+      if (!original.equals(expectedReceipt)) fail('owner-reconciliation-parent-changed');
+      windows.withMutation(view.owner, () => {
+        live();
+        publish();
+        if (!regular(view.receiptFile, 8 * 1024 * 1024).equals(next)) fail('owner-reconciliation-ready-readback-invalid');
+        expectedReceipt = next;
+      });
+    },
     project(root, before) {
       if (!entry.active) fail('owner-reconciliation-operation-inactive');
       if (roots.key(fs.realpathSync.native(root)) !== roots.key(view.owner)) {
@@ -1667,6 +1692,15 @@ function withOwnerReconciliation(handle, request, action) {
     entry.acceptReconciled(result); return result;
   } finally { entry.active = false; }
 }
+function persistReconciledReady(request, receiptFile, executed, ready, publish) {
+  const entry = reconciliationContext.getStore();
+  if (!entry || !entry.publishingReplay || roots.key(path.resolve(receiptFile)) !== roots.key(entry.view.receiptFile)
+      || entry.requestHash !== roots.digest(require('./forge-attempt-recovery').canonicalRequest(request))) {
+    return false;
+  }
+  entry.publishReady(executed, ready, publish);
+  return true;
+}
 async function withReconciliationHandoff(request, runtime, action) {
   if (runtime.ownerReconciliation === undefined) return action();
   const entry = reconciliations.get(runtime.ownerReconciliation);
@@ -1678,13 +1712,14 @@ async function withReconciliationHandoff(request, runtime, action) {
   if (r.resultFile === old.resultFile) {
     if (entry.active) fail('owner-reconciliation-operation-active');
     entry.active = true;
+    entry.publishingReplay = true;
     try { return await reconciliationContext.run(entry, action); }
-    finally { entry.active = false; entry.consumed = true; }
+    finally { entry.publishingReplay = false; entry.active = false; entry.consumed = true; }
   }
   try { return await handoffs.run(entry, action); }
   finally { entry.consumed = true; }
 }
-module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, assertVerificationWindowFits, expectedProtectedOwner, reconciliationDecision,
-  createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff,
+module.exports = { nativeOwnerCheckEligible, assertNativeProtectedOwner, withExecutionActivity, withNativeExecutionActivity, currentScope, assertPreflightAdmission, verificationWindowFor, assertVerificationWindowFits, expectedProtectedOwner, reconciliationDecision,
+  createOwnerReconciliation, assertOwnerReconciliationReady, withOwnerReconciliation, withReconciliationHandoff, persistReconciledReady,
   codeRootAppendDecision, withOwnerReconciliationRead,
   resumeAttemptOwner, inspectAttemptResume, hookAppendProof };

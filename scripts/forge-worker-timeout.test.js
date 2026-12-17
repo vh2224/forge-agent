@@ -166,6 +166,27 @@ test('ceilingFromRoute ignores a historical integer remainder written over a tie
   assert.strictEqual(ceilingFromRoute({ tier: 'heavy', workers_timeout: 21, workers_timeout_source: 'explicit' }).seconds, 21);
 });
 
+test('milestone SVN verification budgets six strict captures before publication', () => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const { verificationWindowFor } = require('./forge-protected-owner-activity');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-verification-window-'));
+  const prefs = path.join(root, '.gsd', 'forge-prefs.jsonc');
+  try {
+    fs.mkdirSync(path.dirname(prefs));
+    fs.writeFileSync(prefs, '{"svn_snapshot":{"timeout_ms":600000}}');
+    const seal = { command_timeout_ms: 120000, roots: [{ commands: ['npm test'] }] };
+    const svnRoot = { vcs: 'svn', path: root };
+    assert.equal(verificationWindowFor(seal, { code_roots: [{ vcs: 'git', path: root }] }).duration_ms, 180000);
+    assert.equal(verificationWindowFor(seal, { code_roots: [svnRoot] }).duration_ms, 3780000);
+    assert.throws(() => verificationWindowFor(seal, { code_roots: [svnRoot, svnRoot] }),
+      { code: 'protected-owner-verification-window-limit' });
+  } finally {
+    fs.unlinkSync(prefs);
+    fs.rmdirSync(path.dirname(prefs));
+    fs.rmdirSync(root);
+  }
+});
+
 let failed = 0;
 for (const { name, run } of tests) {
   try {

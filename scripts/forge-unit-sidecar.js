@@ -2927,7 +2927,10 @@ async function completeExecutionCore(context, record, deferredEvents = null) {
     const marker = createTaskMarker(r, root, record.before?.[taskMarkerPath(r)], member ? context.markerChain : undefined);
     if (marker) ready.artifacts.push(marker);
   }
-  if (persist) json(context.receiptFile, ready);
+  if (persist) {
+    const publish = () => json(context.receiptFile, ready);
+    if (!require('./forge-protected-owner-activity').persistReconciledReady(r, context.receiptFile, record, ready, publish)) publish();
+  }
   if (context.verificationSuccessor) verificationSuccessorReady.set(ready, {
     cap: context.successorCapability, record: require('./forge-code-roots').digest(ready),
     request: require('./forge-code-roots').digest(r),
@@ -3894,7 +3897,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   // A protected owner window that cannot cover the sealed checks would refuse
   // after the worker returned; refuse it now, before any receipt or provider call.
   if (verificationSeal && transport.mode === 'execute' && !verificationSuccessor) {
-    try { require('./forge-protected-owner-activity').assertVerificationWindowFits(verificationSeal); }
+    try { require('./forge-protected-owner-activity').assertVerificationWindowFits(verificationSeal, r.execution_contract); }
     catch (refusal) { refusal.provider_called = false; throw refusal; }
   }
   // Resolve permissions before creating a receipt or entering a transport.
