@@ -194,12 +194,54 @@ function leaseRenewalSharedOwner() {
     console.log('PASS native lease renewal with shared owner and primary root preserves the baseline and rejects foreign metadata');
   } finally { f.cleanup(); }
 }
+async function retainedStderrVerification() {
+  const f=fixture();
+  try {
+    const {request,assertAuthority,assertBoundary,persistDeliveryReceipt}=f.options;
+    for(const root of f.contract.code_roots)f.put(path.join(root.path,'check.cjs'),
+      "require('assert').equal(require('fs').readFileSync('same.txt','utf8'),'after\\n');console.error('      PASS claimed root content');");
+    await assert.rejects(wrapper.run(f.options),{code:'criterion-unobserved-evidence'});
+    assert.equal(f.calls(),1);
+    const dir=path.dirname(request.resultFile),manifest=JSON.parse(fs.readFileSync(request.resultFile+'.manifest.json','utf8'));
+    assert.equal(f.receipts.length,1);
+    const returnedReceiptFile=f.receipts[0].file,receipt=JSON.parse(fs.readFileSync(returnedReceiptFile,'utf8'));
+    const captureFile=path.join(dir,fs.readdirSync(dir).find(name=>name.startsWith('forge-verification-')));
+    const original=fs.readFileSync(captureFile),capture=JSON.parse(original);
+    assert.equal(capture.capture.passed,true);
+    const options={request,returnedReceiptFile,captureFile,assertAuthority,attestStoppedWriter:()=>true,
+      attestCapture:facts=>facts.capture_sha256===sha(original)&&facts.receipt_sha256===f.receipts[0].sha256};
+    assert.throws(()=>delivery.createRetainedVerificationOutput({...options,attestCapture:()=>false}),/output-attestation/);
+    const retainedVerificationOutput=delivery.createRetainedVerificationOutput(options);
+    const invocation=native.buildNativeInvocation(f.options.invocationOptions);
+    const resume={request,nativeInvocation:invocation,savedManifest:manifest,assertAuthority,assertBoundary,persistDeliveryReceipt};
+    assert.throws(()=>delivery.prepare({...resume,retainedVerificationOutput:{}}),/output-capability-required/);
+    const session=delivery.prepare({...resume,retainedVerificationOutput,
+      onCheck:()=>assert.fail('retained verification should not execute a check again')});
+    session.start();
+    assert.throws(()=>session.returned(receipt.result),/output-replay-only/);
+    const changed=Buffer.concat([original,Buffer.from(' ')]);fs.writeFileSync(captureFile,changed);
+    assert.throws(()=>session.verify(receipt.result),/output-changed/);
+    fs.writeFileSync(captureFile,original);
+    session.verify(receipt.result);
+    const ready=session.publish(receipt.result);
+    assert.equal(ready.phase,'ready');
+    assert.equal(ready.verification_output_reconciliation.capture_sha256,sha(original));
+    assert(ready.verification_output_reconciliation.stderr.every(row=>row.observed_line==='      PASS claimed root content'));
+    assert.deepEqual(ready.result,receipt.result);
+    assert.deepEqual(fs.readFileSync(captureFile),original);
+    assert.throws(()=>session.replayReady(ready),/output-ready-replay-unsupported/);
+    assert.equal(f.calls(),1);
+    console.log('PASS retained native stderr evidence with exact successful captures and no new invocation');
+  } finally { f.cleanup(); }
+}
 async function main() {
+  if (process.argv.includes('--retained-stderr-only')) return retainedStderrVerification();
   if (process.argv.includes('--shared-owner-lease-only')) return leaseRenewalSharedOwner();
   if (process.argv.includes('--file-prompt-only')) return fileBackedPrompt();
   if (process.argv.includes('--auto-gate-only')) return autoGateCase();
   if (process.argv.includes('--bounded-inputs-only')) return boundedInputs();
   leaseRenewalSharedOwner();
+  await retainedStderrVerification();
   await fileBackedPrompt();
   const positive = fixture();
   try {
