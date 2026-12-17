@@ -4849,7 +4849,8 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
       }
       if (record.milestone_delivery) next.milestone_delivery = {
         ...record.milestone_delivery, protected_owner: { ...record.milestone_delivery.protected_owner, [eventPath]: eventSha256 },
-        protected_roots: record.milestone_delivery.protected_roots.map(advanceSharedCodeRoot),
+        ...(Array.isArray(record.milestone_delivery.protected_roots)
+          ? { protected_roots: record.milestone_delivery.protected_roots.map(advanceSharedCodeRoot) } : {}),
       };
       json(receiptFile, next);
       // Preserve shared references to the existing receipt projections.
