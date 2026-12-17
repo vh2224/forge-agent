@@ -1373,6 +1373,6 @@ On Windows, simulated occupied and inaccessible PID observations reproduced the 
 
 An executed sidecar receipt without a verification capture can use the verification-only successor with the original seal and live owner reconciliation. This keeps the original receipt and executes only the retained checks. A receipt with a passing capture can use the separately verified ready transition.
 
-Native recovery treats aggregate output on either stream as corroboration. A named criterion needs a specific witness. SVN prerequisite repairs compare the complete retained source census after accounting for only the named test edits. A missing premeasured output also requires the original context hash from before launch.
+Native recovery treats aggregate output on either stream as corroboration. A named criterion needs a specific witness. SVN prerequisite repairs compare the complete retained source census after accounting for only the named test edits. A missing premeasured output also requires the original context hash from before launch. Once the original strict census is revalidated, the owner can observe one ignored Webpack cache tied to the artifact package or a sealed check. Only pack files in that directory may vary after the new checkpoint.
 
 The Windows fixtures exercise lease renewal before capture, aggregate-only evidence, properties on an already modified path, and context bytes changed after execution.

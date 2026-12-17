@@ -135,7 +135,32 @@ function readOriginalContext(request, receipt) {
 
 // Take a strict snapshot after the original writer and gate stop and before
 // the owner copies the exact measured output.
-function observePremeasuredOutput({ request, output, assertAuthority, attestStoppedWriter } = {}) {
+// A live development watcher can rewrite Webpack's disposable pack files when
+// the measured output is attached. Keep the complete SVN census, and project
+// only direct pack files in one explicitly named, ignored cache directory.
+function webpackPackProjection(snapshot, cache) {
+  const parent = path.posix.dirname(cache);
+  const container = path.posix.dirname(parent);
+  const dependencies = path.posix.dirname(container);
+  const emptyProperties = hash('[]');
+  for (const dir of [cache, parent, container, dependencies]) {
+    const entry = snapshot.entries.find(row => row.path === dir);
+    if (entry?.kind !== 'dir' || entry.status.props !== 'none' || entry.properties_hash !== emptyProperties
+        || entry.status.item !== (dir === dependencies ? 'ignored' : 'normal'))
+      fail('verification-measured-output-cache-unbound');
+  }
+  if (snapshot.baseline.inventory.some(row => row.path === cache || row.path.startsWith(cache + '/')))
+    fail('verification-measured-output-cache-unbound');
+  return entry => {
+    if (path.posix.dirname(entry.path) !== cache || !/^(?:index|\d+)\.pack(?:\.old)?$/.test(path.posix.basename(entry.path))) return false;
+    if (entry.kind !== 'file' || entry.status.item !== 'normal' || entry.status.props !== 'none'
+        || entry.properties_hash !== emptyProperties)
+      fail('verification-measured-output-cache-unbound');
+    return true;
+  };
+}
+
+function observePremeasuredOutput({ request, output, assertAuthority, attestStoppedWriter, webpackPackCache } = {}) {
   if (typeof assertAuthority !== 'function' || typeof attestStoppedWriter !== 'function')
     fail('verification-measured-output-proof-required');
   const canonical = require('./forge-attempt-recovery').canonicalRequest(request);
@@ -143,9 +168,27 @@ function observePremeasuredOutput({ request, output, assertAuthority, attestStop
   side.validateRecoveryRequest(canonical);
   const contract = roots.validateContract(canonical.execution_contract, { owner: canonical.contextRoot, revalidate: true });
   const target = roots.resolvePath(contract, { root_id: contract.primary_root_id, path: output });
+  const root = contract.code_roots.find(row => row.id === target.root_id);
   const parentFile = side.artifactAttemptFiles(canonical).receiptFile, receipt = bytes(parentFile), parent = JSON.parse(receipt);
+  let cache = null;
+  if (webpackPackCache !== undefined) {
+    const location = roots.resolvePath(contract, { root_id: target.root_id, path: webpackPackCache });
+    cache = path.relative(root.path, location.absolute).replace(/\\/g, '/');
+    if (process.platform === 'win32') cache = cache.toLowerCase();
+    const packageRoot = path.resolve(location.absolute, '../../../..');
+    const commands = parent.verification_seal?.roots?.find(row => row.root_id === root.id)?.commands ?? [];
+    // A monorepo may keep the widget outside the package that tests it.
+    const verifiesPackage = commands.some(command => {
+      const npmTest = /^npm --prefix ([A-Za-z0-9_@./-]+) test -- [A-Za-z0-9_@./ -]+$/.exec(command);
+      return npmTest && roots.key(path.resolve(root.path, npmTest[1])) === roots.key(packageRoot);
+    });
+    if (!/(?:^|\/)node_modules\/\.cache\/webpack\/[a-z0-9][a-z0-9_.-]*$/i.test(cache)
+        || roots.within(location.absolute, target.absolute) || !roots.within(packageRoot, target.absolute) && !verifiesPackage)
+      fail('verification-measured-output-cache-unbound');
+  }
   const challenge = Object.freeze({ owner: contract.owner, unit: 'execute-task/' + canonical.taskId,
-    dispatch_id: canonical.dispatchId, request_sha256: roots.digest(canonical), parent_receipt_sha256: hash(receipt) });
+    dispatch_id: canonical.dispatchId, request_sha256: roots.digest(canonical), parent_receipt_sha256: hash(receipt),
+    ...(cache ? { webpack_pack_cache: cache } : {}) });
   const missing = parent.delivery_capture?.artifacts?.find(row => row.root_id === target.root_id)?.result?.missing;
   if (parent.phase !== 'executed' || parent.dispatch_id !== canonical.dispatchId || parent.delivery_capture?.passed !== false
       || !missing?.some(row => row.path === roots.qualified(target) && row.reason === 'expected_output_missing')
@@ -165,8 +208,11 @@ function observePremeasuredOutput({ request, output, assertAuthority, attestStop
     'verification-measured-output-unapproved-delta');
   assertLive();
   const cap = Object.freeze({});
+  const pack = cache && webpackPackProjection(observed.svnState, cache);
   measuredOutputAnchors.set(cap, { challenge, path: roots.qualified(target),
-    entriesSha256: observed.svnState.coverage.fingerprint, baselineSha256: observed.svnState.baseline.fingerprint });
+    entriesSha256: pack ? hash(JSON.stringify(observed.svnState.entries.filter(row => !pack(row)))) : observed.svnState.coverage.fingerprint,
+    baselineSha256: observed.svnState.baseline.fingerprint,
+    ...(cache ? { cache, fullEntriesSha256: observed.svnState.coverage.fingerprint } : {}) });
   return cap;
 }
 
@@ -229,13 +275,15 @@ function reconcilePremeasuredOutput({ request, contract, parent, state, checked,
     if (entry?.kind !== 'file' || entry.hash !== proof.sha256 || entry.status.props !== 'none'
         || measured.baseline.inventory.some(samePath) || !isUnversioned(measured, entry))
       fail('verification-measured-output-not-unversioned');
+    const pack = checkpoint.cache && webpackPackProjection(measured, checkpoint.cache);
     if (measured.baseline.fingerprint !== checkpoint.baselineSha256
-        || hash(JSON.stringify(measured.entries.filter(row => !samePath(row)))) !== checkpoint.entriesSha256)
+        || hash(JSON.stringify(measured.entries.filter(row => !samePath(row) && (!pack || !pack(row))))) !== checkpoint.entriesSha256)
       fail('verification-measured-output-unapproved-delta');
   }
   assertUnversioned(svnState);
   const facts = Object.freeze({ dispatch_id: request.dispatchId, root_id: root.id, path: target.path,
-    source_sha256: proof.sha256, context_sha256: hash(context), post_join_svn_sha256: checkpoint.entriesSha256 });
+    source_sha256: proof.sha256, context_sha256: hash(context), post_join_svn_sha256: checkpoint.entriesSha256,
+    ...(checkpoint.cache ? { webpack_pack_cache: checkpoint.cache, full_post_join_svn_sha256: checkpoint.fullEntriesSha256 } : {}) });
   function observe() {
     const value = proof.attest(facts);
     if (value?.observed !== true || value.facts_sha256 !== roots.digest(facts) || typeof value.reference !== 'string'
