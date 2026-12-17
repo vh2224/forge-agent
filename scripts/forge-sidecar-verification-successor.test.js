@@ -123,7 +123,7 @@ async function svnPremeasuredOutput(){
     const home=path.join(f.dir,'home');fs.mkdirSync(home);
     Object.assign(process.env,{HOME:home,USERPROFILE:home,FORGE_HOME:path.resolve(__dirname,'..')});
     const request=require('./forge-issues-429-432.test').activityRequest(f,'codex');
-    const target=path.join(f.a,'measured.json'), staged=path.join(f.dir,'measured-before-worker.json');
+    const target=path.join(f.a,'generated/measured.json'), staged=path.join(f.dir,'measured-before-worker.json');
     const contents='{"diagnostics":[]}\n', contentSha=hash(contents);
     fs.writeFileSync(staged,contents);
     const before=new Date(Date.now()-10000);fs.utimesSync(staged,before,before);
@@ -131,10 +131,10 @@ async function svnPremeasuredOutput(){
     fs.writeFileSync(request.contextFile,'Owner measured input before edits: '+staged+'. SHA-256 '+contentSha+'.\n');
     const contextSha=hash(fs.readFileSync(request.contextFile));
     const plan=fs.readFileSync(request.planFile,'utf8')
-      .replace('writes:\n',"writes:\n  - 'alpha::measured.json'\n")
-      .replace('expected_output:\n',"expected_output:\n  - 'alpha::measured.json'\n")
-      .replace("  artifacts:\n","  artifacts:\n    - path: 'alpha::measured.json'\n      provides: 'Premeasured output'\n      min_lines: 1\n");
-    const check="node -e \"process.exit(require('node:fs').existsSync('measured.json')?0:2)\"";
+      .replace('writes:\n',"writes:\n  - 'alpha::generated/measured.json'\n  - 'alpha::generated/seed.txt'\n")
+      .replace('expected_output:\n',"expected_output:\n  - 'alpha::generated/measured.json'\n")
+      .replace("  artifacts:\n","  artifacts:\n    - path: 'alpha::generated/measured.json'\n      provides: 'Premeasured output'\n      min_lines: 1\n");
+    const check="node -e \"process.exit(require('node:fs').existsSync('generated/measured.json')?0:2)\"";
     fs.writeFileSync(request.planFile,plan.replace('must_haves:','verify:\n  - '+JSON.stringify(check)+'\nmust_haves:'));
     request.roadmapFile=path.join(f.owner,'.gsd/milestones/M001/M001-ROADMAP.md');
     fs.writeFileSync(request.roadmapFile,'# Roadmap\n- [ ] **S01: Fixture** `depends:[]`\n');
@@ -152,15 +152,15 @@ async function svnPremeasuredOutput(){
     let workerCalls=0,leaseBefore;
     xllm.runExecute=async options=>{
       workerCalls++;options.onBeforeSpawn?.();leaseBefore=fs.readFileSync(path.join(f.owner,leasePath));
-      const child=activity.currentScope().spawn(process.execPath,['-e',"require('fs').writeFileSync('same.txt','after\\n')"],
+      const child=activity.currentScope().spawn(process.execPath,['-e',"const fs=require('fs');fs.writeFileSync('same.txt','after\\n');fs.mkdirSync('generated');fs.writeFileSync('generated/seed.txt','worker output\\n')"],
         {cwd:f.a,env:xllm.buildSidecarEnv('minimal'),windowsHide:true,stdio:'ignore'});
       assert.equal(await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);}),0);
-      return {status:'done',summary:'fixture implemented without access to measured output',files_changed:['same.txt'],must_haves_status:[]};
+      return {status:'done',summary:'fixture implemented without access to measured output',files_changed:['same.txt','generated/seed.txt'],must_haves_status:[]};
     };
     await assert.rejects(side.runUnitSidecar(request),{code:'execution-verification-failed'});
     const receipt=side.artifactAttemptFiles(request).receiptFile, original=fs.readFileSync(receipt), record=JSON.parse(original);
-    assert.equal(record.delivery_capture.artifacts[0].result.missing[0].path,'alpha::measured.json');
-    const anchor=repair.observePremeasuredOutput({request,output:'measured.json',assertAuthority:()=>true,
+    assert.equal(record.delivery_capture.artifacts[0].result.missing[0].path,'alpha::generated/measured.json');
+    const anchor=repair.observePremeasuredOutput({request,output:'generated/measured.json',assertAuthority:()=>true,
       attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original)});
     fs.copyFileSync(staged,target,fs.constants.COPYFILE_EXCL);
     const reconcile=()=>activity.createOwnerReconciliation({request,hostRuntime:'codex',assertAuthority:()=>true,attestStoppedWriter:()=>true,
@@ -168,7 +168,7 @@ async function svnPremeasuredOutput(){
       attestChanges:challenge=>({challenge_sha256:roots.digest(challenge),changes:challenge.changes.map(row=>{
         assert.equal(row.path,leasePath);return {...row,kind:'same-unit-lease-clock',reference:'fixture lease'};})})});
     const ownerReconciliation=reconcile();
-    const proof={path:'measured.json',source:fs.realpathSync.native(staged),sha256:contentSha,contextSha256:contextSha,anchor,
+    const proof={path:'generated/measured.json',source:fs.realpathSync.native(staged),sha256:contentSha,contextSha256:contextSha,anchor,
       attest:facts=>({observed:facts.source_sha256===contentSha,facts_sha256:roots.digest(facts),reference:'fixture pre-edit output'})};
     const options={request,bindings:request.verification.bindings,reference:'fixture completes measured output',assertAuthority:()=>true,
       attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original),readPendingQuestions:()=>[],ownerReconciliation,premeasuredOutput:proof};

@@ -188,11 +188,25 @@ function reconcilePremeasuredOutput({ request, contract, parent, state, checked,
   if (entries.length !== 1 || entries[0].hash !== proof.sha256
       || roots.digest([{ ...current, pre_dirty: current.pre_dirty.filter(row => !samePath(row)) }]) !== roots.digest(saved))
     fail('verification-measured-output-unapproved-delta');
+  // Whole-checkout SVN status reports the first unversioned directory, not
+  // each leaf under it. Such leaves have a synthesized 'normal' census row.
+  function isUnversioned(measured, entry) {
+    if (entry.status.item === 'unversioned') return true;
+    if (entry.status.item !== 'normal') return false;
+    for (let parent = path.posix.dirname(entry.path); parent !== '.'; parent = path.posix.dirname(parent)) {
+      const ancestor = measured.entries.find(row => row.path === parent);
+      if (ancestor?.kind !== 'dir' || ancestor.status.props !== 'none') return false;
+      if (ancestor.status.item === 'unversioned') return true;
+      if (ancestor.status.item !== 'normal') return false;
+    }
+    return false;
+  }
   function assertUnversioned(measured) {
     const entry = measured?.entries.find(samePath);
-    if (entry?.kind !== 'file' || entry.hash !== proof.sha256 || entry.status?.item !== 'unversioned'
-        || entry.status.props !== 'none' || measured.baseline.inventory.some(samePath)
-        || measured.baseline.fingerprint !== checkpoint.baselineSha256
+    if (entry?.kind !== 'file' || entry.hash !== proof.sha256 || entry.status.props !== 'none'
+        || measured.baseline.inventory.some(samePath) || !isUnversioned(measured, entry))
+      fail('verification-measured-output-not-unversioned');
+    if (measured.baseline.fingerprint !== checkpoint.baselineSha256
         || hash(JSON.stringify(measured.entries.filter(row => !samePath(row)))) !== checkpoint.entriesSha256)
       fail('verification-measured-output-unapproved-delta');
   }
