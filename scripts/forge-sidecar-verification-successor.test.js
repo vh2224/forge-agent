@@ -3,8 +3,9 @@ const assert=require('node:assert/strict'),fs=require('fs'),path=require('path')
 const side=require('./forge-unit-sidecar'),successor=require('./forge-sidecar-verification-successor');
 const roots=require('./forge-code-roots'),xllm=require('./forge-xllm');
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
-async function svnTestDependency(){
+async function svnTestDependency({shared=false,historical=false}={}){
   const lab=require('./forge-code-roots.test'), f=lab.fixture('svn'), previous={...process.env}, run=xllm.runExecute;
+  if(shared) { f.owner=f.a; f.contract=roots.validateContract({ ...f.contract, owner:f.owner }); }
   const repair=require('./forge-sidecar-verification-repair'), activity=require('./forge-protected-owner-activity');
   try {
     const home=path.join(f.dir,'home');fs.mkdirSync(home);
@@ -35,8 +36,26 @@ async function svnTestDependency(){
       assert.equal(await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);}),0);
       return {status:'done',summary:'fixture implementation',files_changed:['same.txt'],must_haves_status:[]};
     };
-    await assert.rejects(side.runUnitSidecar(request),{code:'execution-verification-failed'});
-    const receipt=side.artifactAttemptFiles(request).receiptFile, original=fs.readFileSync(receipt), record=JSON.parse(original);
+    const receipt=side.artifactAttemptFiles(request).receiptFile;
+    const eventPath='.gsd/forge/events.jsonl';
+    let beforeEvents;
+    await assert.rejects(side.runUnitSidecar(request,{onVerificationCheck:()=>{
+      beforeEvents=JSON.parse(fs.readFileSync(receipt)).milestone_delivery.protected_roots[0].snapshot[eventPath];
+    }}),{code:'execution-verification-failed'});
+    const record=JSON.parse(fs.readFileSync(receipt));
+    if(shared){
+      const delivery=record.milestone_delivery, recovery=record.recovery_baseline;
+      const current=hash(fs.readFileSync(path.join(f.owner,eventPath)));
+      assert.notEqual(beforeEvents,current,'the failed command must append actual owner events');
+      assert.equal(delivery.protected_owner[eventPath],current);
+      assert.equal(recovery.protected_roots[0].snapshot[eventPath],current);
+      if(!historical)assert.equal(delivery.protected_roots[0].snapshot[eventPath],current,'checkpoint must advance the shared code view');
+      else {
+        delivery.protected_roots[0].snapshot[eventPath]=beforeEvents;
+        fs.writeFileSync(receipt,JSON.stringify(record,null,2)+'\n');
+      }
+    }
+    const original=fs.readFileSync(receipt);
     assert.equal(record.delivery_capture.passed,false);
     assert.match(record.delivery_capture.gate.roots[0].result.checks[0].stderr,/preexisting test harness mismatch/);
     fs.writeFileSync(target,after);
@@ -58,6 +77,16 @@ async function svnTestDependency(){
     lab.command('svn',['propset','fixture-check','unexpected',relative],f.a);
     assert.throws(()=>repair.create({...options,ownerReconciliation:reconcileOwner()}),/content-only|unapproved-delta/);
     lab.command('svn',['propdel','fixture-check',relative],f.a);
+    if(historical) {
+      const corrupt=structuredClone(record);
+      corrupt.milestone_delivery.protected_roots[0].snapshot[eventPath]='1'.repeat(64);
+      const badBytes=Buffer.from(JSON.stringify(corrupt,null,2)+'\n');
+      fs.writeFileSync(receipt,badBytes);
+      try {
+        assert.throws(()=>repair.create({...options,ownerReconciliation:reconcileOwner(),
+          attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(badBytes)}),/shared-owner-checkpoint-unbound/);
+      } finally { fs.writeFileSync(receipt,original); }
+    }
     const handle=repair.create(options),view=successor.read(handle,request);
     assert.equal((await side.runUnitSidecar(request,{verificationSuccessor:handle,ownerReconciliation})).status,'done');
     const ready=JSON.parse(fs.readFileSync(view.receiptFile));
@@ -70,6 +99,12 @@ async function svnTestDependency(){
 }
 async function main(){
   if(process.argv.includes('--svn-test-dependency-only'))return svnTestDependency();
+  if(process.argv.includes('--svn-shared-test-dependency-only')){
+    await svnTestDependency({shared:true,historical:true});
+    return svnTestDependency({shared:true});
+  }
+  await svnTestDependency({shared:true,historical:true});
+  await svnTestDependency({shared:true});
   const f=await require('./forge-native-recovery-delivery.test').fixture();
   const original=xllm.runExecute,previousThread=process.env.CODEX_THREAD_ID;
   try{

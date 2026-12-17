@@ -98,6 +98,36 @@ function reconcileSvnTestDependency({ request, contract, parent, state, checked,
       return current.codeState;
     } };
 }
+// Older receipts advanced the owner's journal but missed the code view
+// when both were the same physical root. Only that journal entry can move.
+function retainedDeliveryRoots(parent, owner) {
+  const delivery = parent.milestone_delivery;
+  const baseline = parent.recovery_baseline;
+  const eventsPath = '.gsd/forge/events.jsonl';
+  return delivery.protected_roots.map(row => {
+    if (roots.key(row.path) !== roots.key(owner)) return row;
+    const before = row.snapshot[eventsPath];
+    const after = delivery.protected_owner[eventsPath];
+    if (before === after) return row;
+    const retained = baseline.protected_roots.find(entry =>
+      entry.root_id === row.root_id && roots.key(entry.path) === roots.key(owner));
+    const snapshot = { ...row.snapshot, [eventsPath]: after };
+    if (!SHA.test(before ?? '') || !SHA.test(after ?? '') || baseline.protected_owner[eventsPath] !== after
+        || !retained || roots.digest(retained.snapshot) !== roots.digest(snapshot))
+      fail('verification-repair-shared-owner-checkpoint-unbound');
+
+    const { limits } = require('./forge-managed-surfaces').getDeclaration().surfaces.find(surface => surface.id === 'owner-events');
+    const journal = bytes(path.join(owner, eventsPath), limits.max_bytes);
+    if (hash(journal) !== after) fail('verification-repair-shared-owner-checkpoint-unbound');
+    const prefix = crypto.createHash('sha256');
+    for (let start = 0, end = journal.indexOf(10); end >= 0; end = journal.indexOf(10, start)) {
+      prefix.update(journal.subarray(start, end + 1));
+      if (prefix.copy().digest('hex') === before) return { ...row, snapshot };
+      start = end + 1;
+    }
+    fail('verification-repair-shared-owner-checkpoint-unbound');
+  });
+}
 function construct({ request, bindings, reference, assertAuthority, attestStoppedWriter, readPendingQuestions, policyCorrection, testDependencyCorrection } = {}) {
   if (![assertAuthority, attestStoppedWriter, readPendingQuestions].every(fn => typeof fn === 'function')
       || typeof reference !== 'string' || !reference.trim() || reference.length > 512 || /[\r\n]/.test(reference)) fail('verification-repair-live-adapter-required');
@@ -256,10 +286,13 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
   const prefix = path.join(path.dirname(r.resultFile), 'forge-verification-repair-' + crypto.randomBytes(24).toString('hex'));
   const receiptFile = prefix + '.receipt.json', resultFile = prefix + '.result.json';
   for (const file of [receiptFile, resultFile]) for (const root of [owner, ...contract.code_roots.map(row => row.path)]) require('./forge-xllm').validateResultFileTarget(file, root);
+  const milestoneDelivery = parent.milestone_delivery ? {
+    ...parent.milestone_delivery, protected_roots: retainedDeliveryRoots(parent, owner),
+    ...(dependency ? { code_state: codeState } : {}),
+  } : { plan_sha256: hash(originalPlan), verified_files: verifiedFiles,
+    protected_owner: baseline.protected_owner, protected_roots: baseline.protected_roots, code_state: codeState };
   const seed = { ...structuredClone(parent), phase: 'executed', result: structuredClone(result), verification_successor: info,
-    verification_seal: structuredClone(seal),
-    milestone_delivery: dependency ? { ...parent.milestone_delivery, code_state: codeState } : parent.milestone_delivery || { plan_sha256: hash(originalPlan), verified_files: verifiedFiles,
-      protected_owner: baseline.protected_owner, protected_roots: baseline.protected_roots, code_state: codeState } };
+    verification_seal: structuredClone(seal), milestone_delivery: milestoneDelivery };
   delete seed.delivery_capture;
   function assertRecord(record) {
     check();

@@ -4837,6 +4837,9 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
       executionApi.assertProtected(root, { ...expected, [eventPath]: eventSha256 });
       // Keep the last saved projection if receipt publication itself fails.
       const advanced = { ...protectedOwner, [eventPath]: eventSha256 };
+      const roots = require('./forge-code-roots');
+      const advanceSharedCodeRoot = row => roots.key(row.path) === roots.key(root)
+        ? { ...row, snapshot: { ...row.snapshot, [eventPath]: eventSha256 } } : row;
       const next = { ...record };
       if (record.execution) next.execution = { ...record.execution, protected_owner: advanced };
       else {
@@ -4846,6 +4849,7 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
       }
       if (record.milestone_delivery) next.milestone_delivery = {
         ...record.milestone_delivery, protected_owner: { ...record.milestone_delivery.protected_owner, [eventPath]: eventSha256 },
+        protected_roots: record.milestone_delivery.protected_roots.map(advanceSharedCodeRoot),
       };
       json(receiptFile, next);
       // Preserve shared references to the existing receipt projections.
@@ -4854,7 +4858,7 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
         record.recovery_baseline.protected_owner = advanced;
         for (const row of record.recovery_baseline.protected_roots) if (path.resolve(row.path) === path.resolve(root)) row.snapshot = advanced;
       }
-      if (record.milestone_delivery) record.milestone_delivery.protected_owner = next.milestone_delivery.protected_owner;
+      if (record.milestone_delivery) Object.assign(record.milestone_delivery, next.milestone_delivery);
     };
     if (managed) {
       for (const chunk of managedOwnerEventChunks(batch, appended)) {
