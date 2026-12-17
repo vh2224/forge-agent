@@ -4,8 +4,12 @@ const lab = require('./forge-code-roots.test'), roots = require('./forge-code-ro
 const wrapper = require('./forge-native-execution'), native = require('./forge-native-invocation');
 const crypto = require('crypto'), delivery = require('./forge-native-recovery-delivery');
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
-function fixture() {
+function fixture({ sharedOwner = false } = {}) {
   const f = lab.fixture(), oldEnv = { ...process.env };
+  if (sharedOwner) {
+    f.owner = f.a;
+    f.contract = roots.validateContract({ ...f.contract, owner: f.owner });
+  }
   const put = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
   const home = path.join(f.dir, 'home'), forge = path.join(home, 'forge');
   Object.assign(process.env, { HOME: home, USERPROFILE: home, FORGE_HOME: forge });
@@ -159,10 +163,43 @@ async function fileBackedPrompt() {
   console.log('PASS fresh Codex native file prompt supports identical preparation retry and pins bytes before launch and publication');
 }
 
+function leaseRenewalSharedOwner() {
+  const f = fixture({ sharedOwner: true });
+  try {
+    const lease = require('./forge-unit-lease');
+    const { request, nativeInvocation, assertBoundary, assertAuthority, persistDeliveryReceipt } = f.options;
+    const options = { request, nativeInvocation, assertBoundary, assertAuthority, persistDeliveryReceipt };
+    const original = delivery.prepare(options);
+    const { manifest_file: savedManifestFile } = original.start();
+    const savedManifest = original.manifest();
+    const leaseFile = lease.leaseFile(f.owner, 'execute-task/T01');
+    const originalLeaseBytes = fs.readFileSync(leaseFile);
+    const { unit, owner_token: ownerToken, generation } = JSON.parse(originalLeaseBytes);
+    for (const root of f.contract.code_roots) f.put(path.join(root.path, 'same.txt'), 'after\n');
+    assert(lease.heartbeat(f.owner, unit, ownerToken, generation, { ttlMs: 600000 }).ok);
+    const leaseRenewal = delivery.createLeaseRenewalReconciliation({ savedManifestFile, originalLeaseBytes,
+      ownerToken, generation, attestStoppedWriter: () => true, assertAuthority });
+    const resumed = delivery.prepare({ ...options, savedManifest, leaseRenewal });
+    const foreign = path.join(f.b, '.gsd/unrelated.md');
+    f.put(foreign, 'unrelated code root metadata');
+    assert.throws(() => resumed.start(), /execution-protected-metadata/);
+    fs.unlinkSync(foreign);
+    fs.rmdirSync(path.dirname(foreign));
+    resumed.start();
+    const result = f.result();
+    resumed.returned(result);
+    assert.equal(resumed.verify(result).capture.passed, true);
+    assert.equal(resumed.publish(result).phase, 'ready');
+    assert.equal(f.calls(), 0);
+    console.log('PASS native lease renewal with shared owner and primary root preserves the baseline and rejects foreign metadata');
+  } finally { f.cleanup(); }
+}
 async function main() {
+  if (process.argv.includes('--shared-owner-lease-only')) return leaseRenewalSharedOwner();
   if (process.argv.includes('--file-prompt-only')) return fileBackedPrompt();
   if (process.argv.includes('--auto-gate-only')) return autoGateCase();
   if (process.argv.includes('--bounded-inputs-only')) return boundedInputs();
+  leaseRenewalSharedOwner();
   await fileBackedPrompt();
   const positive = fixture();
   try {

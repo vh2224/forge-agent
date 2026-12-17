@@ -689,15 +689,21 @@ function assertMemberModes(request, record) {
 // Issue 498: `policyCorrection` comes only from a live verification successor
 // capability (never from the record JSON). It admits exactly the approved
 // corrected plan bytes of the original attempt's plan.
-function assertMilestoneDeliveryReplay(request, record, policyCorrection = null) {
+function assertMilestoneDeliveryReplay(request, record, policyCorrection = null, leaseRenewal) {
   if (!record.milestone_delivery) return;
   const saved = record.milestone_delivery, api = require('./forge-task-execution');
-  require('./forge-code-roots').validateContract(request.execution_contract, { revalidate: true });
+  const roots = require('./forge-code-roots');
+  roots.validateContract(request.execution_contract, { revalidate: true });
   const planSha = hash(readExecutionInput(request.planFile));
   const corrected = policyCorrection && policyCorrection.original_plan_sha256 === saved.plan_sha256
     && policyCorrection.corrected_plan_sha256 === planSha;
   if (planSha !== saved.plan_sha256 && !corrected) fail('execution-input-changed');
-  for (const entry of saved.protected_roots) api.assertProtected(entry.path, entry.snapshot);
+  for (const entry of saved.protected_roots) {
+    const expected = leaseRenewal !== undefined && roots.key(entry.path) === roots.key(request.contextRoot)
+      ? require('./forge-native-recovery-delivery').reconcileLeaseRenewalSurface(leaseRenewal, record, entry.snapshot)
+      : entry.snapshot;
+    api.assertProtected(entry.path, expected);
+  }
   if (JSON.stringify(api.replayState(request.cwd, request.execution_contract)) !== JSON.stringify(saved.code_state)) fail('execution-replay-baseline-changed');
 }
 // Reject links even when they point back into the workspace: replacing a link is
@@ -1292,7 +1298,7 @@ function materialize(request, record, publicationGuard, publicationLock, options
     assertResumedNativePlanSurface(root, locations(request), record.before, record.artifacts);
   }
   assertMilestoneDeliveryReplay(request, record, record.verification_successor && options.verificationSuccessor
-    ? require('./forge-sidecar-verification-successor').read(options.verificationSuccessor, request).info.policy_correction || null : null);
+    ? require('./forge-sidecar-verification-successor').read(options.verificationSuccessor, request).info.policy_correction || null : null, options.leaseRenewal);
   if (record.execution || record.milestone_delivery) {
     if (record.execution) require('./forge-task-execution').assertReplay(request, record);
     if (request.ownerBroker) require('./forge-artifact-reconciliation').assertBroker(request.ownerBroker)

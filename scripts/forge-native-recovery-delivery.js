@@ -728,7 +728,15 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
     if(inputs.some(row=>hash(readInput(row.file))!==row.sha256))fail('milestone-input-changed');
     if(renewal)renewal.check(publishing);
     else if (!publishing) execution.assertProtected(r.contextRoot,prepared.protected_owner);
-    for(const root of prepared.protected_roots)execution.assertProtected(root.path,root.snapshot);
+    for(const root of prepared.protected_roots){
+      let expected=root.snapshot;
+      if(renewal&&roots.key(root.path)===roots.key(r.contextRoot)){
+        // The SVN owner can also be the primary code root. Both snapshots bind the same lease preimage.
+        if(expected[renewal.relative]!==renewal.evidence.original_sha256)fail('lease-renewal-root-preimage');
+        expected={...expected,[renewal.relative]:renewal.renewed_hash};
+      }
+      execution.assertProtected(root.path,expected);
+    }
   }
   let verified=null;
   const manifest={request:wireRequest,prepared,plan_sha256:planHash,context_sha256:contextHash,inputs,verification_seal:seal};
