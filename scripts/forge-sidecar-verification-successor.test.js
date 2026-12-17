@@ -126,7 +126,7 @@ async function svnTestDependency({shared=false,historical=false}={}){
     console.log('PASS retained SVN verification with '+(multiple?'two independently repaired test dependencies':'one independently repaired test dependency')+' and unchanged worker result');
   } finally {xllm.runExecute=run;process.env=previous;f.cleanup();}
 }
-async function svnPremeasuredOutput({watcher=false}={}){
+async function svnPremeasuredOutput({watcher=false,advance=false}={}){
   const lab=require('./forge-code-roots.test'), f=lab.fixture('svn'), previous={...process.env}, execute=xllm.runExecute;
   const repair=require('./forge-sidecar-verification-repair'), activity=require('./forge-protected-owner-activity');
   try {
@@ -138,6 +138,19 @@ async function svnPremeasuredOutput({watcher=false}={}){
     const cache='services/node_modules/.cache/webpack/client_development';
     const unrelatedCache='unrelated/node_modules/.cache/webpack/client_development';
     const cachePath=path.join(f.a,cache);
+    const foreign=path.join(f.a,'foreign.txt');
+    if(advance){
+      fs.writeFileSync(foreign,'before committed advance\n');
+      fs.mkdirSync(path.join(f.a,'.gsd'),{recursive:true});
+      fs.writeFileSync(path.join(f.a,'.gsd','retained-note.txt'),'versioned metadata\n');
+      lab.command('svn',['add','--depth','empty','.gsd'],f.a);
+      lab.command('svn',['add','foreign.txt','.gsd/retained-note.txt'],f.a);
+      lab.command('svn',['commit','--depth','empty','-m','original foreign file','foreign.txt','.gsd','.gsd/retained-note.txt'],f.a);
+
+      const metadataInventory=require('./forge-vcs').svnMaterialBaseline(f.a).inventory
+        .filter(row=>row.path==='.gsd'||row.path.startsWith('.gsd/')).map(row=>row.path);
+      assert.deepEqual(metadataInventory,['.gsd','.gsd/retained-note.txt']);
+    }
     if(watcher){
       const packages=['services','unrelated'];
       for(const name of packages)fs.mkdirSync(path.join(f.a,name));
@@ -187,6 +200,18 @@ async function svnPremeasuredOutput({watcher=false}={}){
     await assert.rejects(side.runUnitSidecar(request),{code:'execution-verification-failed'});
     const receipt=side.artifactAttemptFiles(request).receiptFile, original=fs.readFileSync(receipt), record=JSON.parse(original);
     assert.equal(record.delivery_capture.artifacts[0].result.missing[0].path,'alpha::generated/measured.json');
+    let svnBaseAdvance;
+    if(advance){
+      const saved=JSON.parse(fs.readFileSync(record.recovery_baseline.state_file,'utf8')).repos[0].svn_state.baseline;
+      assert.equal(record.milestone_delivery.svn_evidence[0].baseline_sha256,saved.fingerprint);
+      fs.writeFileSync(foreign,'after committed advance\n');
+      fs.writeFileSync(path.join(f.a,'foreign-note.txt'),'new clean repository file\n');
+      lab.command('svn',['add','foreign-note.txt'],f.a);
+      lab.command('svn',['commit','-m','independent commit','foreign.txt','foreign-note.txt'],f.a);
+      const current=require('./forge-vcs').svnMaterialBaseline(f.a);
+      assert.equal(current.ok,true);
+      svnBaseAdvance={before_sha256:saved.fingerprint,after_sha256:current.fingerprint,paths:['foreign.txt','foreign-note.txt']};
+    }
     const observation={request,output:'generated/measured.json',assertAuthority:()=>true,
       attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original)};
     const contextBytes=fs.readFileSync(request.contextFile);
@@ -195,17 +220,44 @@ async function svnPremeasuredOutput({watcher=false}={}){
     try { assert.throws(()=>repair.observePremeasuredOutput(observation),/context-unbound/); }
     finally { fs.writeFileSync(request.contextFile,contextBytes); }
     if(watcher)assert.throws(()=>repair.observePremeasuredOutput({...observation,webpackPackCache:unrelatedCache}),/cache-unbound/);
+
+    const scope=advance?{...observation,svnBaseAdvance}:observation;
+
+    if(advance){
+      assert.throws(()=>repair.observePremeasuredOutput(observation),/unapproved-delta/);
+      const incomplete={...svnBaseAdvance,paths:['foreign.txt']};
+      assert.throws(()=>repair.observePremeasuredOutput({...observation,svnBaseAdvance:incomplete}),/svn-advance-unbound/);
+      assert.throws(()=>repair.observePremeasuredOutput({...scope,
+        assertAuthority:challenge=>challenge.svn_base_advance?.paths.length===1}),/proof-required/);
+      lab.command('svn',['propset','fixture-validation','before-anchor','same.txt'],f.a);
+      try { assert.throws(()=>repair.observePremeasuredOutput(scope),/svn-advance-unbound/); }
+      finally { lab.command('svn',['propdel','fixture-validation','same.txt'],f.a); }
+      const metadata='.gsd/retained-note.txt';
+      lab.command('svn',['propset','fixture-validation','versioned-metadata',metadata],f.a);
+      try { assert.throws(()=>repair.observePremeasuredOutput(scope),/svn-advance-unbound/); }
+      finally { lab.command('svn',['propdel','fixture-validation',metadata],f.a); }
+      const foreignRevision=lab.command('svn',['info','--show-item','revision','foreign.txt'],f.a).trim();
+      lab.command('svn',['propset','fixture-validation','committed-property','foreign.txt'],f.a);
+      lab.command('svn',['commit','-m','change an SVN property','foreign.txt'],f.a);
+      try {
+        const baseline=require('./forge-vcs').svnMaterialBaseline(f.a);
+        assert.equal(baseline.ok,true);
+        const withProperty={...svnBaseAdvance,after_sha256:baseline.fingerprint};
+        assert.throws(()=>repair.observePremeasuredOutput({...scope,svnBaseAdvance:withProperty}),/svn-advance-unbound/);
+      } finally { lab.command('svn',['update','-r',foreignRevision,'foreign.txt'],f.a); }
+    }
     if(watcher){
       const initialPack=path.join(cachePath,'index.pack'), prior=fs.readFileSync(initialPack);
       fs.writeFileSync(initialPack,'changed before the observed checkpoint');
-      try { assert.throws(()=>repair.observePremeasuredOutput({...observation,webpackPackCache:cache}),/unapproved-delta/); }
+      try { assert.throws(()=>repair.observePremeasuredOutput({...scope,webpackPackCache:cache}), advance?/svn-advance-unbound/:/unapproved-delta/); }
       finally { fs.writeFileSync(initialPack,prior); }
     }
-    const strictAnchor=repair.observePremeasuredOutput(observation);
-    if(watcher)assert.throws(()=>repair.observePremeasuredOutput({...observation,webpackPackCache:cache,
+    const strictAnchor=repair.observePremeasuredOutput(scope);
+    if(watcher)assert.throws(()=>repair.observePremeasuredOutput({...scope,webpackPackCache:cache,
       assertAuthority:challenge=>challenge.webpack_pack_cache===unrelatedCache}),/proof-required/);
-    const anchor=watcher?repair.observePremeasuredOutput({...observation,webpackPackCache:cache,
-      assertAuthority:challenge=>challenge.webpack_pack_cache===cache}):strictAnchor;
+    const anchor=watcher?repair.observePremeasuredOutput({...scope,webpackPackCache:cache,
+      assertAuthority:challenge=>challenge.webpack_pack_cache===cache && (!advance
+        || challenge.svn_base_advance?.after_sha256===svnBaseAdvance.after_sha256)}):strictAnchor;
     fs.copyFileSync(staged,target,fs.constants.COPYFILE_EXCL);
     const reconcile=()=>activity.createOwnerReconciliation({request,hostRuntime:'codex',assertAuthority:()=>true,attestStoppedWriter:()=>true,
       readPendingQuestions:()=>[],originalBytes:{[leasePath]:leaseBefore},
@@ -230,6 +282,14 @@ async function svnPremeasuredOutput({watcher=false}={}){
       try { assert.throws(()=>repair.create(options),/cache-unbound/); }
       finally { fs.rmdirSync(fakePack); }
     }
+    if(advance){
+      const note='foreign-note.txt';
+      const base=lab.command('svn',['info','--show-item','revision',note],f.a).trim();
+      fs.writeFileSync(path.join(f.a,note),'second committed advance\n');
+      lab.command('svn',['commit','-m','subsequent independent commit',note],f.a);
+      try { assert.throws(()=>repair.create(options),/unapproved-delta/); }
+      finally { lab.command('svn',['update','-r',base,note],f.a); }
+    }
     assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,path:'same.txt'}}),/proof-required/);
     assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,sha256:'9'.repeat(64)}}),/source-unbound/);
     assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,contextSha256:'8'.repeat(64)}}),/source-unbound/);
@@ -251,6 +311,16 @@ async function svnPremeasuredOutput({watcher=false}={}){
       assert.equal(evidence.webpack_pack_cache,cache);
       assert.notEqual(evidence.full_post_join_svn_sha256,evidence.post_join_svn_sha256);
     }
+    if(advance){
+      const evidence=followed.verification_successor.premeasured_output.svn_base_advance;
+      assert.equal(evidence.original_receipt_sha256,hash(original));
+      assert.deepEqual(evidence.changes.map(row=>row.path).sort(),svnBaseAdvance.paths.toSorted());
+      for(const row of evidence.changes)assert.equal(row.sha256,hash(fs.readFileSync(path.join(f.a,row.path))));
+      assert.equal(evidence.from,record.milestone_delivery.code_state[0].start_sha);
+      assert.equal(evidence.to,followed.milestone_delivery.code_state[0].start_sha);
+      assert.notEqual(evidence.from,evidence.to);
+      assert.deepEqual(followed.verification_seal,record.verification_seal);
+    }
     assert.deepEqual(fs.readFileSync(receipt),original);
     assert.equal(workerCalls,1);
     console.log('PASS exact missing premeasured output, unchanged executor result, and original receipt');
@@ -260,6 +330,7 @@ async function main(){
   if(process.argv.includes('--svn-test-dependency-only'))return svnTestDependency();
   if(process.argv.includes('--svn-measured-output-only'))return svnPremeasuredOutput();
   if(process.argv.includes('--svn-measured-cache-only'))return svnPremeasuredOutput({watcher:true});
+  if(process.argv.includes('--svn-measured-base-only'))return svnPremeasuredOutput({watcher:true,advance:true});
   if(process.argv.includes('--svn-shared-test-dependency-only')){
     await svnTestDependency({shared:true,historical:true});
     return svnTestDependency({shared:true});
@@ -268,6 +339,7 @@ async function main(){
   await svnTestDependency({shared:true});
   await svnPremeasuredOutput();
   await svnPremeasuredOutput({watcher:true});
+  await svnPremeasuredOutput({watcher:true,advance:true});
   const f=await require('./forge-native-recovery-delivery.test').fixture();
   const original=xllm.runExecute,previousThread=process.env.CODEX_THREAD_ID;
   try{

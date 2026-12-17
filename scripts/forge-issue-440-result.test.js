@@ -29,7 +29,7 @@ const PINS = Object.freeze({
   }),
   files: Object.freeze({
     'scripts/forge-xllm.js': '75c8167eb16d02da7e3539b18abdc7cede36aee9ee150c535304ab2b27b616e4',
-    'scripts/forge-sidecar-verification-repair.js': 'b3207ef7160fa4965803620348111e1789472caaeb972756446a83de42383b52',
+    'scripts/forge-sidecar-verification-repair.js': '13cf1d7c89ae5569d2bd5fa3e40847d7f9440dab1af974b10a2769637512c453',
   }),
 });
 // Top-level keys of the execute result per transport (receipt and published),

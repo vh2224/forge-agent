@@ -1376,3 +1376,9 @@ An executed sidecar receipt without a verification capture can use the verificat
 Native recovery treats aggregate output on either stream as corroboration. A named criterion needs a specific witness. SVN prerequisite repairs compare the complete retained source census after accounting for only the named test edits. A missing premeasured output also requires the original context hash from before launch. Once the original strict census is revalidated, the owner can observe one ignored Webpack cache tied to the artifact package or a sealed check. Only pack files in that directory may vary after the new checkpoint.
 
 The Windows fixtures exercise lease renewal before capture, aggregate-only evidence, properties on an already modified path, and context bytes changed after execution.
+
+## 2026-12-17 - Bind a retained verification to disjoint committed SVN changes
+
+The owner can reconcile a committed SVN BASE change before supplying a declared and premeasured output. The live authority check identifies the complete inventory change. The proof covers regular files outside the claim. Existing files require continuous repository history and matching properties. New files require a new repository addition in an existing parent and empty properties. Each physical file must match its BASE bytes.
+
+Verification reconstructs the original post-join census by restoring just those proven files to their previous rows. The existing protected metadata and early cache checks still apply. The new inventory is fixed at observation, and the successor checks the original result and sealed commands. The original receipt with the earlier failed capture stays available.

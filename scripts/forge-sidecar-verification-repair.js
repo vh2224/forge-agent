@@ -160,7 +160,121 @@ function webpackPackProjection(snapshot, cache) {
   };
 }
 
-function observePremeasuredOutput({ request, output, assertAuthority, attestStoppedWriter, webpackPackCache } = {}) {
+
+function validateSvnBaseAdvance(advance) {
+  if (advance === undefined) return undefined;
+  if (!SHA.test(advance?.before_sha256 ?? '') || !SHA.test(advance?.after_sha256 ?? '')
+      || !Array.isArray(advance.paths) || advance.paths.length < 1 || advance.paths.length > 64
+      || advance.paths.some(relative => typeof relative !== 'string' || !relative))
+    fail('verification-measured-output-svn-advance-unbound');
+  const paths = advance.paths.map(relative => roots.key(relative));
+  if (new Set(paths).size !== paths.length) fail('verification-measured-output-svn-advance-unbound');
+  return Object.freeze({ before_sha256: advance.before_sha256, after_sha256: advance.after_sha256,
+    paths: Object.freeze(paths.sort()) });
+}
+
+function readCommittedSvnFile(entry, absolute, previous, originalMax) {
+  const vcs = require('./forge-vcs'), { execFileSync } = require('node:child_process');
+  const options = { windowsHide: true, timeout: 20_000, maxBuffer: 2 * 1024 * 1024 };
+  try {
+    const root = new URL(entry.repository_root), url = new URL(entry.url);
+    const repoPath = decodeURIComponent(url.pathname.slice(root.pathname.replace(/\/$/, '').length));
+    const target = absolute + '@' + entry.revision;
+    const start = previous ? String(BigInt(previous.revision) + 1n) : '1';
+    const xml = execFileSync('svn', ['log', '--xml', '--verbose', '--stop-on-copy', '--non-interactive', '--no-auth-cache',
+      '-r', start + ':' + entry.revision, '--', target], { ...options, encoding: 'utf8' });
+    const paths = vcs.parseSvnEvidenceXml(xml, 'log').children.flatMap(log =>
+      (log.children.find(node => node.name === 'paths')?.children ?? [])
+        .map(node => ({ ...node.attrs, path: node.text, revision: log.attrs.revision })));
+    const hasCopy = change => change['copyfrom-path'] !== undefined || change['copyfrom-rev'] !== undefined;
+    if (paths.some(change => repoPath.startsWith(change.path.replace(/\/$/, '') + '/')
+        && (change.action !== 'M' || hasCopy(change)))) return null;
+    const changes = paths.filter(change => change.path === repoPath);
+    if (!changes.length || changes.length > 64 || (!previous && BigInt(changes[0].revision) <= originalMax)) return null;
+    if (!changes.every((change, index) => change.action === (!previous && index === 0 ? 'A' : 'M')
+        && change.kind === 'file' && !hasCopy(change))) return null;
+    if (previous) {
+      const previousUrl = execFileSync('svn', ['info', '--show-item', 'url', '--non-interactive', '--no-auth-cache',
+        '-r', previous.revision, '--', target], { ...options, encoding: 'utf8' }).trim();
+      if (previousUrl !== previous.url) return null;
+    }
+    const baseBytes = execFileSync('svn', ['cat', '-r', 'BASE', '--', target], { ...options, maxBuffer: 16 * 1024 * 1024 });
+    return { sha256: hash(baseBytes), history: changes.map(change => ({ revision: change.revision, action: change.action })) };
+  } catch { return null; }
+}
+
+function reconcileCommittedSvnBase({ advance, canonical, parent, contract, observed, receipt }) {
+  const reason = 'verification-measured-output-svn-advance-unbound';
+  const vcs = require('./forge-vcs'), recovery = require('./forge-attempt-recovery');
+  const [root] = contract.code_roots, newBase = observed.svnState.baseline;
+  const baseline = parent.recovery_baseline;
+  if (contract.code_roots.length !== 1 || !baseline) fail(reason);
+  recovery.validateStateTarget(baseline.state_file, canonical, contract);
+  const stored = JSON.parse(bytes(baseline.state_file, recovery.RECOVERY_STATE_MAX_BYTES));
+  const { reconciliation, ...original } = stored;
+  const plan = bytes(canonical.planFile);
+  const oldSnapshot = original.repos?.find(item => item.root_id === root.id)?.svn_state;
+  const oldBase = oldSnapshot?.baseline;
+  if (reconciliation || original.attempt !== canonical.dispatchId || roots.digest(original) !== baseline.state_sha256
+      || roots.digest(original.execution_contract) !== roots.digest(contract) || hash(plan) !== baseline.input.sha256
+      || !vcs.validateSvnStrictSnapshot(oldSnapshot) || oldSnapshot.coverage.scope !== 'all-local-descendants'
+      || oldBase.fingerprint !== advance.before_sha256 || newBase.fingerprint !== advance.after_sha256
+      || oldBase.code_dir !== newBase.code_dir || roots.digest(oldBase.local_nodes) !== roots.digest(newBase.local_nodes)
+      || oldBase.svnversion.replace(/[\d:]/g, '') !== newBase.svnversion.replace(/[\d:]/g, ''))
+    fail(reason);
+  const from = parent.milestone_delivery?.code_state?.[0]?.start_sha, to = observed.codeState[0]?.start_sha;
+  const observedCode = observed.codeState.map(row => ({ ...row, start_sha: from }));
+  if (!from || !to || from === to || roots.digest(observedCode) !== roots.digest(parent.milestone_delivery?.code_state))
+    fail(reason);
+  const old = new Map(oldBase.inventory.map(row => [row.path, row]));
+  const current = new Map(newBase.inventory.map(row => [row.path, row]));
+  const oldEntries = new Map(oldSnapshot.entries.map(row => [row.path, row]));
+  const entries = new Map(observed.svnState.entries.map(row => [row.path, row]));
+  const { writes } = roots.validatePlan(plan.toString('utf8'), contract);
+  const claim = roots.claimGroups(canonical.claim).find(group => group.identity_sha256 === root.identity_sha256
+    && roots.key(group.path) === roots.key(root.path));
+  if (!claim) fail(reason);
+  const reserved = [...writes.map(row => row.path), ...claim.paths];
+  const { pathsOverlap } = require('./forge-parallelism');
+  const originalMax = BigInt(oldBase.svnversion.replace(/[SP]/g, '').split(':').at(-1));
+  const emptyProperties = hash('[]');
+  const remaining = new Set(advance.paths), projections = new Map(), changes = [];
+  for (const relative of new Set([...old.keys(), ...current.keys()])) {
+    const before = old.get(relative), after = current.get(relative);
+    if (JSON.stringify(before) === JSON.stringify(after)) continue;
+    const entry = entries.get(relative), prior = oldEntries.get(relative);
+    const clean = entry?.kind === 'file' && entry.status.item === 'normal' && ['none', 'normal'].includes(entry.status.props);
+    if (!remaining.delete(relative) || !relative || vcs.isSvnProtectedMetadata(relative) || !clean
+        || after?.kind !== 'file' || reserved.some(target => pathsOverlap(target, relative))) fail(reason);
+    if (before) {
+      if (prior?.kind !== 'file' || prior.status.item !== 'normal'
+          || prior.properties_hash !== entry.properties_hash || BigInt(after.revision) <= BigInt(before.revision)
+          || roots.digest({ ...before, revision: after.revision }) !== roots.digest(after)) fail(reason);
+    } else {
+      const dir = path.posix.dirname(relative);
+      const parentNode = old.get(dir === '.' ? '' : dir);
+      const parentUrl = parentNode?.url.replace(/\/$/, '');
+      const afterUrl = after.url.slice(0, after.url.lastIndexOf('/'));
+      if (prior || !parentUrl || afterUrl !== parentUrl || entry.properties_hash !== emptyProperties
+          || BigInt(after.revision) <= originalMax
+          || roots.key(decodeURIComponent(after.url.slice(afterUrl.length + 1))) !== path.posix.basename(relative)) fail(reason);
+    }
+    const committed = readCommittedSvnFile(after, path.resolve(root.path, relative), before, originalMax);
+    if (committed?.sha256 !== entry.hash) fail(reason);
+    projections.set(relative, prior ?? null);
+    changes.push({ path: relative, before: before?.revision ?? null, after: after.revision,
+      sha256: committed.sha256, history: committed.history });
+  }
+  if (remaining.size || !changes.length) fail(reason);
+  // Restore only the proven BASE changes before matching the original post-join census.
+  const reconstructed = observed.svnState.entries
+    .map(entry => projections.has(entry.path) ? projections.get(entry.path) : entry).filter(Boolean);
+  assertRetainedSvnEvidence(parent, root, { ...observed.svnState, baseline: oldBase }, reconstructed, reason);
+  return { before_sha256: oldBase.fingerprint, after_sha256: newBase.fingerprint, from, to, changes,
+    original_receipt_sha256: hash(receipt) };
+}
+
+function observePremeasuredOutput({ request, output, assertAuthority, attestStoppedWriter, webpackPackCache, svnBaseAdvance } = {}) {
   if (typeof assertAuthority !== 'function' || typeof attestStoppedWriter !== 'function')
     fail('verification-measured-output-proof-required');
   const canonical = require('./forge-attempt-recovery').canonicalRequest(request);
@@ -170,6 +284,7 @@ function observePremeasuredOutput({ request, output, assertAuthority, attestStop
   const target = roots.resolvePath(contract, { root_id: contract.primary_root_id, path: output });
   const root = contract.code_roots.find(row => row.id === target.root_id);
   const parentFile = side.artifactAttemptFiles(canonical).receiptFile, receipt = bytes(parentFile), parent = JSON.parse(receipt);
+  const baseAdvance = validateSvnBaseAdvance(svnBaseAdvance);
   let cache = null;
   if (webpackPackCache !== undefined) {
     const location = roots.resolvePath(contract, { root_id: target.root_id, path: webpackPackCache });
@@ -188,7 +303,7 @@ function observePremeasuredOutput({ request, output, assertAuthority, attestStop
   }
   const challenge = Object.freeze({ owner: contract.owner, unit: 'execute-task/' + canonical.taskId,
     dispatch_id: canonical.dispatchId, request_sha256: roots.digest(canonical), parent_receipt_sha256: hash(receipt),
-    ...(cache ? { webpack_pack_cache: cache } : {}) });
+    ...(cache ? { webpack_pack_cache: cache } : {}), ...(baseAdvance ? { svn_base_advance: baseAdvance } : {}) });
   const missing = parent.delivery_capture?.artifacts?.find(row => row.root_id === target.root_id)?.result?.missing;
   if (parent.phase !== 'executed' || parent.dispatch_id !== canonical.dispatchId || parent.delivery_capture?.passed !== false
       || !missing?.some(row => row.path === roots.qualified(target) && row.reason === 'expected_output_missing')
@@ -201,18 +316,24 @@ function observePremeasuredOutput({ request, output, assertAuthority, attestStop
   }
   assertLive();
   const observed = captureTestDependency(contract);
-  if (!require('./forge-vcs').validateSvnStrictSnapshot(observed.svnState)
-      || fs.existsSync(target.absolute) || roots.digest(observed.codeState) !== roots.digest(parent.milestone_delivery?.code_state))
+  if (!require('./forge-vcs').validateSvnStrictSnapshot(observed.svnState) || fs.existsSync(target.absolute))
     fail('verification-measured-output-unapproved-delta');
-  assertRetainedSvnEvidence(parent, contract.code_roots[0], observed.svnState, undefined,
-    'verification-measured-output-unapproved-delta');
+
+  let advance;
+  if (baseAdvance) {
+    advance = reconcileCommittedSvnBase({ advance: baseAdvance, canonical, parent, contract, observed, receipt });
+  } else {
+    if (roots.digest(observed.codeState) !== roots.digest(parent.milestone_delivery?.code_state))
+      fail('verification-measured-output-unapproved-delta');
+    assertRetainedSvnEvidence(parent, root, observed.svnState, undefined, 'verification-measured-output-unapproved-delta');
+  }
   assertLive();
   const cap = Object.freeze({});
   const pack = cache && webpackPackProjection(observed.svnState, cache);
   measuredOutputAnchors.set(cap, { challenge, path: roots.qualified(target),
     entriesSha256: pack ? hash(JSON.stringify(observed.svnState.entries.filter(row => !pack(row)))) : observed.svnState.coverage.fingerprint,
     baselineSha256: observed.svnState.baseline.fingerprint,
-    ...(cache ? { cache, fullEntriesSha256: observed.svnState.coverage.fingerprint } : {}) });
+    ...(cache ? { cache, fullEntriesSha256: observed.svnState.coverage.fingerprint } : {}), ...(advance ? { advance } : {}) });
   return cap;
 }
 
@@ -254,8 +375,10 @@ function reconcilePremeasuredOutput({ request, contract, parent, state, checked,
       || prepared.svn_state.entries.some(samePath) || prepared.svn_state.baseline.inventory.some(samePath))
     fail('verification-measured-output-existing-before');
   const entries = current.pre_dirty.filter(samePath);
+  const retainedStart = checkpoint.advance?.from ?? current.start_sha;
   if (entries.length !== 1 || entries[0].hash !== proof.sha256
-      || roots.digest([{ ...current, pre_dirty: current.pre_dirty.filter(row => !samePath(row)) }]) !== roots.digest(saved))
+      || checkpoint.advance && current.start_sha !== checkpoint.advance.to
+      || roots.digest([{ ...current, start_sha: retainedStart, pre_dirty: current.pre_dirty.filter(row => !samePath(row)) }]) !== roots.digest(saved))
     fail('verification-measured-output-unapproved-delta');
   // Whole-checkout SVN status reports the first unversioned directory, not
   // each leaf under it. Such leaves have a synthesized 'normal' census row.
@@ -283,10 +406,12 @@ function reconcilePremeasuredOutput({ request, contract, parent, state, checked,
   assertUnversioned(svnState);
   const facts = Object.freeze({ dispatch_id: request.dispatchId, root_id: root.id, path: target.path,
     source_sha256: proof.sha256, context_sha256: hash(context), post_join_svn_sha256: checkpoint.entriesSha256,
-    ...(checkpoint.cache ? { webpack_pack_cache: checkpoint.cache, full_post_join_svn_sha256: checkpoint.fullEntriesSha256 } : {}) });
+    ...(checkpoint.cache ? { webpack_pack_cache: checkpoint.cache, full_post_join_svn_sha256: checkpoint.fullEntriesSha256 } : {}),
+    ...(checkpoint.advance ? { svn_base_advance: structuredClone(checkpoint.advance) } : {}) });
+  const factsSha256 = roots.digest(facts);
   function observe() {
-    const value = proof.attest(facts);
-    if (value?.observed !== true || value.facts_sha256 !== roots.digest(facts) || typeof value.reference !== 'string'
+    const value = proof.attest(structuredClone(facts));
+    if (value?.observed !== true || value.facts_sha256 !== factsSha256 || typeof value.reference !== 'string'
         || !value.reference.trim() || value.reference.length > 512 || /[\r\n]/.test(value.reference))
       fail('verification-measured-output-attestation-required');
     if (sourceDigest() !== proof.sha256 || hash(bytes(target.absolute)) !== proof.sha256)
@@ -295,7 +420,8 @@ function reconcilePremeasuredOutput({ request, contract, parent, state, checked,
   }
   const reference = observe();
   return { evidence: { ...facts, reference }, snapshots: state.repos.map(row => row === prepared
-    ? { ...row, pre_dirty: [...row.pre_dirty, entries[0]] } : row), readCodeState() {
+    ? { ...row, ...(checkpoint.advance ? { start_sha: checkpoint.advance.to, svn_state: svnState } : {}),
+      pre_dirty: [...row.pre_dirty, entries[0]] } : row), readCodeState() {
       if (observe() !== reference) fail('verification-measured-output-attestation-changed');
       const current = captureTestDependency(contract);
       assertUnversioned(current.svnState);
