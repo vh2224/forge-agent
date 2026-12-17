@@ -108,9 +108,62 @@ async function autoGateCase() {
       console.log('PASS fresh native auto-defer: no inferred approval, real opaque exact-scope host adapter reattested through publication');
     } finally { f.cleanup(); }
 }
+async function fileBackedPrompt() {
+  const f = fixture();
+  try {
+    f.request.nativePromptFile = f.request.resultFile + '.prompt.txt';
+    await assert.rejects(wrapper.run({ ...f.options, assertAuthority: () => {
+      f.options.assertAuthority();
+      if (fs.existsSync(f.request.nativePromptFile)) throw Error('fixture preparation stopped');
+    } }), /fixture preparation stopped/);
+    assert(!fs.existsSync(f.request.resultFile + '.manifest.json'));
+    const savedPrompt = fs.readFileSync(f.request.nativePromptFile);
+    const original = f.options.invokeNative;
+    const result = await wrapper.run({ ...f.options, invokeNative: async (args, ...rest) => {
+      const text = fs.readFileSync(f.request.nativePromptFile, 'utf8');
+      assert(args.message.includes(JSON.stringify(f.request.nativePromptFile)));
+      assert(args.message.includes(sha(text)));
+      assert(!args.message.includes('NATIVE_CONTEXT_EVIDENCE:'));
+      return original({ ...args, message: text }, ...rest);
+    } });
+    assert.equal(result.published, true);
+    assert.equal(f.calls(), 1);
+    assert(fs.readFileSync(f.request.nativePromptFile).equals(savedPrompt));
+  } finally { f.cleanup(); }
+
+  const tampered = fixture();
+  try {
+    tampered.request.nativePromptFile = tampered.request.resultFile + '.prompt.txt';
+    const invocationOptions = { ...tampered.options.invocationOptions, assertInvocation(stage) {
+      if (stage === 'packaged') fs.appendFileSync(tampered.request.nativePromptFile, '\nforeign prompt');
+    } };
+    const refused = await wrapper.run({ ...tampered.options, invocationOptions });
+    assert.equal(refused.published, false);
+    assert.equal(refused.outcome.reason_code, 'native-prompt-file-changed');
+    assert.equal(refused.outcome.provider_called, false);
+    assert.equal(tampered.calls(), 0);
+  } finally { tampered.cleanup(); }
+  const afterReadback = fixture();
+  try {
+    afterReadback.request.nativePromptFile = afterReadback.request.resultFile + '.prompt.txt';
+    const invocationOptions = { ...afterReadback.options.invocationOptions, assertInvocation(stage) {
+      if (stage === 'after-readback') fs.appendFileSync(afterReadback.request.nativePromptFile, '\nforeign prompt');
+    } };
+    const original = afterReadback.options.invokeNative;
+    await assert.rejects(wrapper.run({ ...afterReadback.options, invocationOptions,
+      invokeNative: async (args, ...rest) => original({ ...args, message: fs.readFileSync(afterReadback.request.nativePromptFile, 'utf8') }, ...rest),
+    }), error => error.code === 'native-prompt-file-changed' && error.provider_called === true);
+    assert.equal(afterReadback.calls(), 1);
+    assert.equal(afterReadback.receipts.length, 0);
+  } finally { afterReadback.cleanup(); }
+  console.log('PASS fresh Codex native file prompt supports identical preparation retry and pins bytes before launch and publication');
+}
+
 async function main() {
+  if (process.argv.includes('--file-prompt-only')) return fileBackedPrompt();
   if (process.argv.includes('--auto-gate-only')) return autoGateCase();
   if (process.argv.includes('--bounded-inputs-only')) return boundedInputs();
+  await fileBackedPrompt();
   const positive = fixture();
   try {
     positive.request.workflowId = 'M902';
