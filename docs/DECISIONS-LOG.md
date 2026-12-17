@@ -1382,3 +1382,9 @@ The Windows fixtures exercise lease renewal before capture, aggregate-only evide
 The owner can reconcile a committed SVN BASE change before supplying a declared and premeasured output. The live authority check identifies the complete inventory change. The proof covers regular files outside the claim. Existing files require continuous repository history and matching properties. New files require a new repository addition in an existing parent and empty properties. Each physical file must match its BASE bytes.
 
 Verification reconstructs the original post-join census by restoring just those proven files to their previous rows. The existing protected metadata and early cache checks still apply. The new inventory is fixed at observation, and the successor checks the original result and sealed commands. The original receipt with the earlier failed capture stays available.
+
+## 2026-12-17 - Retain resumed native plan returns through lease renewal (#671)
+
+A resumed native plan can return successfully after the selected lease expires. The publisher first holds the admitted return in a private, size-bounded record linked to the exact started receipt. The native handoff or the owner’s independently observed legacy return must authorize that write. Host invocation and readback guards remain part of admission.
+
+The original lease identity and publisher binding must be current before moving to ready or publishing. A retained ready result is checked against the private return before materialization. A replay of the same bytes can finish without a second callback after the owner renews the original generation. The fixture also refuses unauthenticated retention and a changed ready checksum.
