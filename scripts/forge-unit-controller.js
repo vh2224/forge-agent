@@ -1271,12 +1271,12 @@ function publisherRecordFile(cwd, beginKey, kind = 'published') {
   if (!stat.isDirectory() || stat.isSymbolicLink()) missingResumedPublication();
   return path.join(fs.realpathSync.native(root), `resumed-publication-${sha(beginKey)}-${kind}.json`);
 }
-function readPublisherRecord(file) {
+function readPublisherRecord(file, maxBytes = 256 * 1024) {
   let stat;
   try { stat = fs.lstatSync(file); }
   catch (cause) { if (cause.code === 'ENOENT') return null; throw cause; }
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) missingResumedPublication();
-  const source = require('./forge-autonomy-sources').readBoundedStableFile(file, 256 * 1024);
+  const source = require('./forge-autonomy-sources').readBoundedStableFile(file, maxBytes);
   if (source.error || source.stat.nlink !== 1) missingResumedPublication();
   let value;
   try { value = JSON.parse(source.buffer); } catch { missingResumedPublication(); }
@@ -1360,17 +1360,52 @@ function readResumedPublisher(cwd, input) {
     return binding;
   });
 }
-function assertResumedPublisher(cwd, binding) {
+function inspectResumedPublisher(cwd, binding, requireActiveLease = true) {
   const begin = lookupRecord(cwd, 'transaction', binding?.begin_key);
   if (!begin?.resumed_pause?.publication_required || begin.action !== 'begin' || begin.phase !== 'committed'
       || sha(binding) !== sha(publisherBinding(cwd, begin, binding.dispatch_id, binding.source, binding.fingerprint))) missingResumedPublication();
   const lease = forgeLease.readLease(forgeLease.leaseFile(cwd, begin.unit.key)).record;
   if (!lease || lease.request_id !== begin.idempotency_key || lease.generation !== begin.lease_generation
-      || ownerDigest(lease.owner_token) !== begin.owner_digest || forgeLease.observe(cwd, begin.unit.key).reason !== 'lease-active') missingResumedPublication();
+      || ownerDigest(lease.owner_token) !== begin.owner_digest
+      || requireActiveLease && forgeLease.observe(cwd, begin.unit.key).reason !== 'lease-active') missingResumedPublication();
   const start = readPublisherRecord(publisherRecordFile(cwd, binding.begin_key, 'started'));
   const done = readPublisherRecord(publisherRecordFile(cwd, binding.begin_key));
   if (!start || sha(start.binding) !== sha(binding) || done && sha(done.binding) !== sha(binding)) missingResumedPublication();
   return { begin, start, done };
+}
+function assertResumedPublisher(cwd, binding) {
+  return inspectResumedPublisher(cwd, binding);
+}
+const MAX_RESUMED_PLAN_RETURN_BYTES = 16 * 1024 * 1024;
+function retainResumedNativePlanReturn(cwd, binding, returned, authority) {
+  require('./forge-unit-sidecar').consumeResumedNativePlanRetention(authority, cwd, binding, returned);
+  return require('./forge-owner-transport-window').withMutation(cwd, () => {
+    const { begin, done } = inspectResumedPublisher(cwd, binding, false);
+    if (done || begin.unit.type !== 'plan-slice' || binding.source !== 'artifact-receipt'
+        || !/^[a-f0-9]{64}$/.test(returned?.receipt_sha256) || !/^[a-f0-9]{64}$/.test(returned?.result_sha256)
+        || sha(returned.result) !== returned.result_sha256) missingResumedPublication();
+    const file = publisherRecordFile(cwd, begin.idempotency_key, 'native-plan-return');
+    const saved = readPublisherRecord(file, MAX_RESUMED_PLAN_RETURN_BYTES);
+    const record = { binding, returned };
+    if (saved && sha(saved) !== sha(record)) missingResumedPublication();
+    if (!saved) {
+      const bytes = Buffer.byteLength(JSON.stringify({ ...record, storage_checksum: sha(record) }, null, 2)) + 1;
+      if (bytes > MAX_RESUMED_PLAN_RETURN_BYTES) throw new ControllerError('plan-native-return-too-large');
+      writeAtomic(file, record, false, undefined, true);
+    }
+    return returned;
+  });
+}
+function readResumedNativePlanReturn(cwd, binding, startedReceiptSha256) {
+  const { begin } = assertResumedPublisher(cwd, binding);
+  if (begin.unit.type !== 'plan-slice' || binding.source !== 'artifact-receipt') missingResumedPublication();
+  const saved = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key, 'native-plan-return'), MAX_RESUMED_PLAN_RETURN_BYTES);
+  if (!saved) return null;
+  const returned = saved.returned;
+  if (sha(saved.binding) !== sha(binding) || !/^[a-f0-9]{64}$/.test(returned?.receipt_sha256)
+      || startedReceiptSha256 !== undefined && returned.receipt_sha256 !== startedReceiptSha256
+      || sha(returned.result) !== returned.result_sha256) missingResumedPublication();
+  return saved.returned;
 }
 function readResumedArtifactHashes(cwd, begin) {
   const { sidecar, locations, observed } = observeResumedPublication(cwd, begin.milestone, begin.unit, begin.after.state.active_slice);
@@ -4958,6 +4993,8 @@ Object.defineProperties(module.exports, {
   validateResumedPublisher: { value: validateResumedPublisher, enumerable: false },
   readResumedPublisher: { value: readResumedPublisher, enumerable: false },
   assertResumedPublisher: { value: assertResumedPublisher, enumerable: false },
+  retainResumedNativePlanReturn: { value: retainResumedNativePlanReturn, enumerable: false },
+  readResumedNativePlanReturn: { value: readResumedNativePlanReturn, enumerable: false },
   sealResumedPublisher: { value: sealResumedPublisher, enumerable: false },
 });
 

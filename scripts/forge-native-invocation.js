@@ -776,6 +776,7 @@ module.exports = {
   observeClaudeAgentBinding,
   buildNativeInvocation,
   preflightNativeBinding,
+  resumedPlanResult,
   invokeNative,
   notInvokedWitness,
   codexTaskName,
