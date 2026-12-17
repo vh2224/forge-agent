@@ -11,13 +11,18 @@ async function svnTestDependency({shared=false,historical=false}={}){
     const home=path.join(f.dir,'home');fs.mkdirSync(home);
     Object.assign(process.env,{HOME:home,USERPROFILE:home,FORGE_HOME:path.resolve(__dirname,'..')});
     const relative='pkg/src/__tests__/dependency.test.cjs', target=path.join(f.a,relative);
+    const secondRelative='pkg/src/__tests__/vue-harness.test.cjs', secondTarget=path.join(f.a,secondRelative);
+    const secondBefore="throw Error('preexisting delayed diagnostic');\n";
+    const secondAfter="require('assert').equal(2+2,4);\n";
+    const multiple=shared&&historical;
     const before="throw Error('preexisting test harness mismatch');\n";
     const after="require('assert').equal(require('fs').readFileSync('../same.txt','utf8'),'after\\n');\n";
     fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,before);
-    fs.writeFileSync(path.join(f.a,'pkg/package.json'),JSON.stringify({name:'fixture',scripts:{test:'node'}}));
+    if(multiple)fs.writeFileSync(secondTarget,secondBefore);
+    fs.writeFileSync(path.join(f.a,'pkg/package.json'),JSON.stringify({name:'fixture',scripts:{test:multiple?'node --test':'node'}}));
     lab.command('svn',['add','pkg'],f.a);lab.command('svn',['commit','-m','fixture prerequisite'],f.a);lab.command('svn',['update'],f.a);
     const request=require('./forge-issues-429-432.test').activityRequest(f,'codex');
-    const command='npm --prefix pkg test -- src/__tests__/dependency.test.cjs';
+    const command='npm --prefix pkg test -- src/__tests__/dependency.test.cjs'+(multiple?' src/__tests__/vue-harness.test.cjs':'');
     fs.writeFileSync(request.planFile,fs.readFileSync(request.planFile,'utf8')
       .replace('must_haves:', 'verify:\n  - '+JSON.stringify(command)+'\nmust_haves:'));
     request.roadmapFile=path.join(f.owner,'.gsd/milestones/M001/M001-ROADMAP.md');
@@ -57,10 +62,17 @@ async function svnTestDependency({shared=false,historical=false}={}){
     }
     const original=fs.readFileSync(receipt);
     assert.equal(record.delivery_capture.passed,false);
-    assert.match(record.delivery_capture.gate.roots[0].result.checks[0].stderr,/preexisting test harness mismatch/);
+    const failed=record.delivery_capture.gate.roots[0].result.checks[0];
+    assert.match(failed.stdout+'\n'+failed.stderr,/preexisting test harness mismatch/);
+    if(multiple) {
+      assert.match(failed.stdout+'\n'+failed.stderr,/preexisting delayed diagnostic/);
+      fs.writeFileSync(secondTarget,secondAfter);
+    }
     fs.writeFileSync(target,after);
     const correction={path:relative,check_index:0,before_sha256:hash(before),after_sha256:hash(after),
       attest:facts=>({observed:true,facts_sha256:roots.digest(facts),reference:'fixture independently repaired its test harness'})};
+    const secondCorrection={...correction,path:secondRelative,before_sha256:hash(secondBefore),after_sha256:hash(secondAfter)};
+    const corrections=multiple?[correction,secondCorrection]:correction;
     const reconcileOwner=()=>activity.createOwnerReconciliation({request,hostRuntime:'codex',
       assertAuthority:()=>true,attestStoppedWriter:()=>true,readPendingQuestions:()=>[],originalBytes:{[leasePath]:leaseBefore},
       attestChanges:challenge=>({challenge_sha256:roots.digest(challenge),changes:challenge.changes.map(row=>{
@@ -69,9 +81,14 @@ async function svnTestDependency({shared=false,historical=false}={}){
     const ownerReconciliation=reconcileOwner();
     const options={request,bindings:request.verification.bindings,reference:'fixture verified test dependency',
       assertAuthority:()=>true,attestStoppedWriter:challenge=>challenge?.dispatch_id===request.dispatchId
-        &&challenge.parent_receipt_sha256===hash(original),readPendingQuestions:()=>[],testDependencyCorrection:correction,ownerReconciliation};
+        &&challenge.parent_receipt_sha256===hash(original),readPendingQuestions:()=>[],testDependencyCorrection:corrections,ownerReconciliation};
     assert.throws(()=>repair.create({...options,testDependencyCorrection:undefined}),/execution-outside-claim/);
-    assert.throws(()=>repair.create({...options,testDependencyCorrection:{...correction,attest:()=>null}}),/attestation-required/);
+    const unattested={...correction,attest:()=>null};
+    assert.throws(()=>repair.create({...options,testDependencyCorrection:multiple?[unattested,secondCorrection]:unattested}),/attestation-required/);
+    if(multiple) {
+      assert.throws(()=>repair.create({...options,testDependencyCorrection:correction}),/unapproved-delta/);
+      assert.throws(()=>repair.create({...options,testDependencyCorrection:[correction,correction]}),/dependency-scope/);
+    }
     const unrelated=path.join(f.a,'unrelated.txt');fs.writeFileSync(unrelated,'extra');
     assert.throws(()=>repair.create({...options,ownerReconciliation:reconcileOwner()}),/unapproved-delta/);fs.unlinkSync(unrelated);
     lab.command('svn',['propset','fixture-check','unexpected',relative],f.a);
@@ -92,9 +109,10 @@ async function svnTestDependency({shared=false,historical=false}={}){
     const ready=JSON.parse(fs.readFileSync(view.receiptFile));
     assert.equal(ready.delivery_capture.passed,true);assert.deepEqual(ready.result,record.result);
     assert.deepEqual(ready.milestone_delivery.verified_files,record.milestone_delivery.verified_files);
-    assert.equal(ready.verification_successor.test_dependency_correction.path,relative);
+    if(multiple) assert.deepEqual(ready.verification_successor.test_dependency_corrections.map(row=>row.path),[relative,secondRelative]);
+    else assert.equal(ready.verification_successor.test_dependency_correction.path,relative);
     assert.deepEqual(fs.readFileSync(receipt),original);assert.equal(calls,1);
-    console.log('PASS retained SVN verification with one independently repaired test dependency and unchanged worker result');
+    console.log('PASS retained SVN verification with '+(multiple?'two independently repaired test dependencies':'one independently repaired test dependency')+' and unchanged worker result');
   } finally {xllm.runExecute=run;process.env=previous;f.cleanup();}
 }
 async function main(){
