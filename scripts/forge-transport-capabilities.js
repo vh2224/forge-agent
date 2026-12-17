@@ -32,6 +32,7 @@ function capability(engine, unitType, delivery = {}) {
   }
   const mode = standalone ? 'artifacts' : UNIT_MODES[unitType];
   const validScope = (!delivery.scope && delivery.phase === undefined)
+    || delivery.scope === 'milestone' && unitType === 'execute-task' && delivery.phase === 'execute'
     || delivery.scope === 'standalone-task' && (standalone || standaloneExecute || standaloneFix);
   const supported = ['claude', 'codex'].includes(engine) && !!mode && validScope;
   return {

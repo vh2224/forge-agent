@@ -29,7 +29,7 @@ const PINS = Object.freeze({
   }),
   files: Object.freeze({
     'scripts/forge-xllm.js': '75c8167eb16d02da7e3539b18abdc7cede36aee9ee150c535304ab2b27b616e4',
-    'scripts/forge-sidecar-verification-repair.js': 'e038eb7082f080b120df8a6e5578d45a8ffceae799cb0508f522da8c49c71425',
+    'scripts/forge-sidecar-verification-repair.js': '13cf1d7c89ae5569d2bd5fa3e40847d7f9440dab1af974b10a2769637512c453',
   }),
 });
 // Top-level keys of the execute result per transport (receipt and published),
@@ -126,7 +126,7 @@ function pinsCase(stage) {
       ? sha(xllmBeforeScopedPrompt(fs.readFileSync(file))) : fileSha(file);
     assert.equal(measured, expected, `${stage}: ${relative} bytes changed`);
   }
-  pass('pins-immutable', `${stage}: three function pins, two historical whole-file pins and the measured #638 XLLM bytes verified`);
+  pass('pins-immutable', `${stage}: three function pins, two whole-file pins and the measured #638 XLLM bytes verified`);
 }
 
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }

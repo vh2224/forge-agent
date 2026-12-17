@@ -134,14 +134,46 @@ async function runFresh(options) {
   const { content: procedureContent, ...procedureMetadata } = procedure;
   if (!packaged.includes(procedureContent)) fail('procedure-composition-inconsistent');
   const prompt = promptApi.composeProcedurePrompt(packaged, procedure, procedureMetadata);
-  const effectiveInvocation = { ...invocationOptions, prompt, promptContext: prompt };
+  let transportPrompt = prompt;
+  let assertPromptFile = () => {};
+  if (request.nativePromptFile !== undefined) {
+    if (typeof request.nativePromptFile !== 'string' || request.route.host_runtime !== 'codex' || options.nativeHostAdmission !== undefined
+        || roots.key(path.resolve(request.nativePromptFile)) !== roots.key(path.resolve(request.resultFile + '.prompt.txt'))) fail('fresh-native-prompt-path-invalid');
+    const { validateResultFileTarget } = require('./forge-xllm');
+    const file = validateResultFileTarget(request.nativePromptFile, request.contextRoot);
+    const validateTarget = () => {
+      for (const root of [request.contextRoot, ...request.execution_contract.code_roots.map(row => row.path)]) {
+        if (roots.key(validateResultFileTarget(file, root)) !== roots.key(file)) fail('native-prompt-file-changed');
+      }
+    };
+    validateTarget();
+    const bytes = Buffer.from(prompt, 'utf8');
+    if (fs.existsSync(file)) {
+      if (!delivery.readInput(file).equals(bytes)) fail('native-prompt-file-conflict');
+    } else writeNativeSpool(options, request, file, bytes);
+    const identify = () => {
+      const { dev, ino, birthtimeMs } = fs.lstatSync(file);
+      return { dev, ino, birthtimeMs };
+    };
+    const originalIdentity = roots.digest(identify());
+    assertPromptFile = () => {
+      validateTarget();
+      if (roots.digest(identify()) !== originalIdentity || !delivery.readInput(file).equals(bytes)) fail('native-prompt-file-changed');
+    };
+    assertPromptFile();
+    transportPrompt = 'Read the complete authorized execution prompt from file: ' + JSON.stringify(file)
+      + '. Verify SHA-256 ' + roots.digest(bytes) + ', then follow its full contents. Do not omit any section. Return the required execution JSON.';
+  }
+  const effectiveInvocation = { ...invocationOptions, prompt: transportPrompt, promptContext: prompt };
   const binding = native.buildNativeInvocation(effectiveInvocation);
   if (!binding.ok) fail(binding.reason_code);
-  const session = prepare({ ...options, request, nativeInvocation: binding });
+  const session = prepare({ ...options, request, nativeInvocation: binding,
+    ...(request.nativePromptFile === undefined ? {} : { assertBoundary() { options.assertBoundary(); assertPromptFile(); } }) });
   const manifest = session.manifest();
   if (manifest.inputs.some(row => inputPins.get(row.file) !== row.sha256)) fail('fresh-native-packaged-input-changed');
   const assertUnchanged = current => {
     if (roots.digest(liveRequest) !== roots.digest(request)) fail('fresh-native-request-changed');
+    assertPromptFile();
     options.assertAuthority(); options.assertBoundary();
     require('./forge-unit-sidecar').validateRecoveryRequest(request,
       { nativeInvocation: current, linkedEntryOptions: options.linkedEntryOptions });

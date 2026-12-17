@@ -111,6 +111,68 @@ const requestIdentity=(request,linkedEntryOptions)=>{
 };
 const leaseRenewals=new WeakMap();
 const documentaryContinuations=new WeakMap();
+const retainedVerificationOutputs=new WeakMap();
+// Keep the original response and both captured streams intact. Only the live
+// owner can reconcile a named witness reported on the wrong output stream.
+function createRetainedVerificationOutput({request,returnedReceiptFile,captureFile,
+  assertAuthority,attestStoppedWriter,attestCapture}={}) {
+  if(request?.scope!=='milestone'||request.phase!=='execute'||request.linked_begin_key
+    ||request.pending_questions?.length||[assertAuthority,attestStoppedWriter,attestCapture].some(fn=>typeof fn!=='function'))
+    fail('retained-verification-output-live-authority-required');
+  const roots=api('forge-code-roots'),side=api('forge-unit-sidecar');
+  request=structuredClone(request);
+  const manifestFile=request.resultFile+'.manifest.json';
+  for(const file of [manifestFile,returnedReceiptFile,captureFile]){
+    for(const root of [request.contextRoot,...request.execution_contract.code_roots.map(row=>row.path)])
+      api('forge-xllm').validateResultFileTarget(file,root);
+  }
+  const files=[manifestFile,returnedReceiptFile,captureFile];
+  const read=()=>files.map(file=>publicationRead(file,16*1024*1024));
+  const [manifestBytes,receiptBytes,captureBytes]=read();
+  const [manifest,receipt,saved]=[manifestBytes,receiptBytes,captureBytes].map(bytes=>JSON.parse(bytes));
+  const facts={dispatch_id:request.dispatchId,manifest_sha256:hash(manifestBytes),
+    receipt_sha256:hash(receiptBytes),capture_sha256:hash(captureBytes),result_sha256:roots.digest(receipt.result)};
+  if(path.resolve(returnedReceiptFile)!==path.resolve(request.resultFile+'.receipt.json.'+facts.receipt_sha256+'.json')
+    ||path.resolve(captureFile)!==path.join(path.dirname(path.resolve(request.resultFile)),'forge-verification-'+facts.capture_sha256+'.json')
+    ||roots.digest(manifest.request)!==roots.digest(request)||receipt.kind!=='milestone-native-continuation'||receipt.phase!=='executed'
+    ||receipt.fingerprint!==side.artifactFingerprint(request)||receipt.recovery_identity_sha256!==roots.digest(requestIdentity(request))
+    ||!resultContract.validate(receipt.result).ok||receipt.result.status!=='done'||receipt.dispatch_id!==facts.dispatch_id
+    ||receipt.manifest_sha256!==facts.manifest_sha256||saved.manifest_sha256!==facts.manifest_sha256
+    ||saved.result_sha256!==facts.result_sha256||saved.dispatch_id!==facts.dispatch_id
+    ||saved.schema_version!==1||saved.kind!=='native-verification-capture'||saved.capture?.passed!==true
+    ||saved.verification_continuation||saved.artifact_advisory_review||!Array.isArray(receipt.code_state))
+    fail('retained-verification-output-binding');
+  const capture=saved.capture, sealed=manifest.verification_seal?.roots, observed=capture.gate?.roots;
+  if(!Array.isArray(sealed)||!Array.isArray(observed)||sealed.length!==observed.length||!sealed.every(row=>{
+    const checks=observed.find(root=>root.root_id===row.root_id)?.result?.checks;
+    return Array.isArray(checks)&&checks.length===row.commands.length&&checks.every((check,i)=>check.command===row.commands[i]&&check.exitCode===0);
+  }))fail('retained-verification-output-command-binding');
+  const stderr=new Map();
+  for(const item of receipt.result.must_haves_status.filter(row=>row.kind!=='artifact'))for(const evidence of item.evidence){
+    const checks=observed.find(root=>root.root_id===evidence.root_id)?.result.checks;
+    const check=checks?.find(row=>row.command===evidence.check);
+    if(isObservedTestLine(check,evidence.stdout_line))continue;
+    const output=check?.stderr;
+    if(typeof output!=='string'||/^\[\.\.\.\d+ bytes elided\.\.\.\]$/m.test(output))
+      fail('retained-verification-output-unobserved');
+    const rows=output.split(/\r?\n/).filter(line=>line===evidence.stdout_line||line==='      '+evidence.stdout_line);
+    if(rows.length!==1)fail('retained-verification-output-unobserved');
+    stderr.set(roots.digest(evidence),{...evidence,stream:'stderr',observed_line:rows[0],summary:isGlobalEvidenceLine(evidence.stdout_line)});
+  }
+  if(!stderr.size)fail('retained-verification-output-no-correction');
+  const check=()=>{
+    assertAuthority();
+    if(attestStoppedWriter()!==true||attestCapture(structuredClone(facts))!==true)fail('retained-verification-output-attestation');
+    const current=read();
+    if(current.some((bytes,i)=>hash(bytes)!==[facts.manifest_sha256,facts.receipt_sha256,facts.capture_sha256][i]))
+      fail('retained-verification-output-changed');
+  };
+  check();
+  const handle=Object.freeze({});
+  retainedVerificationOutputs.set(handle,{facts,manifest_digest:roots.digest(manifest),request_digest:roots.digest(request),
+    check,capture,stderr,code_state:receipt.code_state,evidence:{...facts,stderr:[...stderr.values()]}});
+  return handle;
+}
 // Creates authority, never deserializes it. The new preparation owns its claim
 // and protected metadata; the old manifest and executed partial remain evidence.
 function createDocumentaryContinuation({originalManifestFile,originalResultFile,originalReceiptFile,
@@ -392,8 +454,11 @@ function advisoryArtifactBindings(item,criterion_id,match,qualified,artifactEnve
   bindings.push({criterion_id,root_id:item.root_id,coverage:'structural',source:{kind:'artifact',row_index,property:'exists'},advisory_disposition:structuredClone(advisory_disposition)});
   return bindings;
 }
-function criterionBindings(result,capture,unitKey,{inventory,contract,documentary,coveragePolicy,artifactAdvisoryReview}={}){
+function criterionBindings(result,capture,unitKey,{inventory,contract,documentary,coveragePolicy,artifactAdvisoryReview,retainedVerificationOutput}={}){
   const bindings=[];
+  const retainedOutput=retainedVerificationOutputs.get(retainedVerificationOutput);
+  if(retainedVerificationOutput!==undefined&&(!retainedOutput||hash(JSON.stringify(result))!==retainedOutput.facts.result_sha256
+    ||hash(JSON.stringify(capture))!==hash(JSON.stringify(retainedOutput.capture))))fail('retained-verification-output-binding');
   const artifactReview=artifactAdvisoryReview===undefined?null:api('forge-native-artifact-advisory').read(artifactAdvisoryReview);
   if(artifactReview&&api('forge-code-roots').digest(result)!==artifactReview.result_digest)fail('artifact-advisory-result-changed');
   if(!capture?.passed||!result.must_haves_status?.length)fail('criterion-evidence-required');
@@ -429,12 +494,21 @@ function criterionBindings(result,capture,unitKey,{inventory,contract,documentar
     if(reviewed?.length){for(const row of reviewed)bindings.push({criterion_id,root_id:row.root_id,coverage:'documentary',source:{kind:'artifact',property:'documentary'}});
       if(!policy||!policy.requirements.some(row=>row.coverage==='behavioral'))continue;}
     if(!item.evidence?.length)fail('criterion-observed-evidence-required');
+    const before=bindings.length;
     for(const evidence of item.evidence){
       const envelope=capture.gate.roots.find(root=>root.root_id===evidence.root_id);
       const index=envelope?.result.checks.findIndex(check=>check.command===evidence.check)??-1;
-      if(index<0||!isObservedTestLine(envelope.result.checks[index],evidence.stdout_line))fail('criterion-unobserved-evidence');
-      bindings.push({criterion_id,root_id:evidence.root_id,coverage:'behavioral',source:{kind:'verification',check_index:index},observed_test_lines:[evidence.stdout_line],evidence_limit:'Named assertion observed in actual local verification output; no remote CI or UAT claim.'});
+      const stderr=retainedOutput?.stderr.get(api('forge-code-roots').digest(evidence));
+      if(index<0||!isObservedTestLine(envelope.result.checks[index],evidence.stdout_line)&&!stderr)fail('criterion-unobserved-evidence');
+      // An aggregate footer may corroborate a command's success, but cannot
+      // alone bind a criterion when recovering a witness from another stream.
+      if(retainedOutput&&isGlobalEvidenceLine(evidence.stdout_line))continue;
+      bindings.push({criterion_id,root_id:evidence.root_id,coverage:'behavioral',source:{kind:'verification',check_index:index},
+        observed_test_lines:[stderr?.observed_line||evidence.stdout_line],evidence_limit:stderr
+          ?'Named output observed on stderr of the retained successful local check.'
+          :'Named assertion observed in actual local verification output; no remote CI or UAT claim.'});
     }
+    if(bindings.length===before)fail('criterion-observed-evidence-required');
   }
   if(seen.size!==expected.size||[...expected.keys()].some(id=>!seen.has(id)))fail('criterion-coverage-incomplete');
   for(const policy of coveragePolicy?.criteria||[]){
@@ -631,7 +705,7 @@ function svnCensusReferences(snapshots,resultFile){
 function assertSvnCensusReferences(references){
   for(const ref of references)api('forge-native-host-bridge').readNativeSvnCensusEvidence(ref.file,ref);
 }
-function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linkedEntryOptions,savedManifest,persistDeliveryReceipt,leaseRenewal,documentaryContinuation,coveragePolicy,supplementalCoverage,verificationContinuation,artifactAdvisoryReview,onPhase,onCheck,nativeHostAdmission}={}){
+function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linkedEntryOptions,savedManifest,persistDeliveryReceipt,leaseRenewal,documentaryContinuation,coveragePolicy,supplementalCoverage,verificationContinuation,artifactAdvisoryReview,retainedVerificationOutput,onPhase,onCheck,nativeHostAdmission}={}){
   if(typeof assertBoundary!=='function'||typeof assertAuthority!=='function')fail('live-controller-boundary-required');
   if(nativeHostAdmission!==undefined)api('forge-native-host-bridge').assertNativeAdmission(nativeHostAdmission,request);
   let r=structuredClone(request);
@@ -649,6 +723,11 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   if(documentary){if(savedManifest)documentary.assertRestored();else documentary.assertReconciled();}
   const renewal=leaseRenewal===undefined?null:leaseRenewals.get(leaseRenewal);
   if(leaseRenewal!==undefined&&(!renewal||!savedManifest||renewal.manifest_digest!==roots.digest(savedManifest)))fail('lease-renewal-capability-required');
+  const retainedOutput=retainedVerificationOutput===undefined?null:retainedVerificationOutputs.get(retainedVerificationOutput);
+  if(retainedVerificationOutput!==undefined&&(!retainedOutput||!savedManifest||documentary||coveragePolicy||supplementalCoverage
+    ||verificationContinuation||artifactAdvisoryReview||nativeHostAdmission!==undefined
+    ||retainedOutput.request_digest!==roots.digest(wireRequest)||retainedOutput.manifest_digest!==roots.digest(savedManifest)))
+    fail('retained-verification-output-capability-required');
   side.validateRecoveryRequest(r,{nativeInvocation,linkedEntryOptions});
   if(r.linked_begin_key)r=api('forge-attempt-recovery').bindLinkedRequest(wireRequest,linkedEntryOptions);
   const preparedRecoveryIdentity=roots.digest(requestIdentity(r,linkedEntryOptions));
@@ -711,6 +790,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
   if(policy&&documentary)fail('documentary-policy-continuation-conflict');
   let initialReview=null;
   function guard(publishing=false){
+    if(retainedOutput)retainedOutput.check();
     if(verificationExtra)verificationExtra.check();
     if(verificationExtra&&roots.digest(manifest)!==verificationExtra.manifest_digest)fail('verification-continuation-manifest-changed');
     if(artifactReview){artifactReview.check();if(roots.digest(manifest)!==artifactReview.manifest_digest)fail('artifact-advisory-manifest-changed');}
@@ -728,7 +808,15 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
     if(inputs.some(row=>hash(readInput(row.file))!==row.sha256))fail('milestone-input-changed');
     if(renewal)renewal.check(publishing);
     else if (!publishing) execution.assertProtected(r.contextRoot,prepared.protected_owner);
-    for(const root of prepared.protected_roots)execution.assertProtected(root.path,root.snapshot);
+    for(const root of prepared.protected_roots){
+      let expected=root.snapshot;
+      if(renewal&&roots.key(root.path)===roots.key(r.contextRoot)){
+        // The SVN owner can also be the primary code root. Both snapshots bind the same lease preimage.
+        if(expected[renewal.relative]!==renewal.evidence.original_sha256)fail('lease-renewal-root-preimage');
+        expected={...expected,[renewal.relative]:renewal.renewed_hash};
+      }
+      execution.assertProtected(root.path,expected);
+    }
   }
   let verified=null;
   const manifest={request:wireRequest,prepared,plan_sha256:planHash,context_sha256:contextHash,inputs,verification_seal:seal};
@@ -941,6 +1029,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
     },
     returned(result){
       open();
+      if(retainedOutput)fail('retained-verification-output-replay-only');
       if(verificationExtra)fail('verification-continuation-replay-only');
       if(artifactReview)fail('artifact-advisory-replay-only');
       if(supplement)fail('supplemental-replay-only');
@@ -954,13 +1043,16 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
     },
     verify(result){
       open();guard();if(!resultContract.validate(result).ok||result.status!=='done')fail('native-result-not-done');
+      if(retainedOutput&&(roots.digest(result)!==retainedOutput.facts.result_sha256
+        ||roots.digest(execution.replayState(r.cwd,r.execution_contract))!==roots.digest(retainedOutput.code_state)))
+        fail('retained-verification-output-state-changed');
       if(verificationExtra&&roots.digest(result)!==verificationExtra.result_digest)fail('verification-continuation-result-changed');
       if(artifactReview&&roots.digest(result)!==artifactReview.result_digest)fail('artifact-advisory-result-changed');
       if(policy&&(!initialReview||roots.digest(result)!==roots.digest(initialReview.derived)))fail('documentary-review-required');
       if(documentary&&roots.digest(result)!==roots.digest(documentary.derived))fail('documentary-result-changed');
       const delta=execution.verifyResult(r.cwd,prepared,result),loc=side.locations(r),resourceEvents=[];
       phase('verifying');
-      const capture=verify.captureRootDelivery(r.execution_contract,plan,{...r.verification,unit:loc.rules[loc.delivery.input].unit,
+      const capture=retainedOutput?structuredClone(retainedOutput.capture):verify.captureRootDelivery(r.execution_contract,plan,{...r.verification,unit:loc.rules[loc.delivery.input].unit,
         evidenceRequests:evidenceRequests(result),
         ...(artifactReview?{retainReviewedTestLines:artifactReview.retainReviewedTestLines}:{}),
         verificationSeal:verificationExtra?.evidence.verification_seal||seal,verificationIdentity,resourceEventSink:line=>resourceEvents.push(line),
@@ -988,7 +1080,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
       }
       const unit=loc.rules[loc.delivery.input].unit;
       const inventory=api('forge-delivery').inventoryPlan(plan,r.planFile,unit);
-      const bindings=criterionBindings(result,capture,api('forge-delivery').unitKey(unit),{inventory,contract:r.execution_contract,documentary:(documentary||initialReview)?.evidence,coveragePolicy:policy,...(artifactReview?{artifactAdvisoryReview}:{})});
+      const bindings=criterionBindings(result,capture,api('forge-delivery').unitKey(unit),{inventory,contract:r.execution_contract,documentary:(documentary||initialReview)?.evidence,coveragePolicy:policy,...(artifactReview?{artifactAdvisoryReview}:{}),retainedVerificationOutput});
       // Canonical delivery validates coverage, criterion identity and actual captures.
       const publicationRequest={...r,verification:{...(r.verification||{}),bindings}};
       const artifacts=side.executeDeliveryArtifacts(publicationRequest,loc,result,r.contextRoot,r.cwd,capture);
@@ -1012,6 +1104,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
       // Issue 282: owner marker last, CAS on the prepared preimage, never recaptured.
       if(markerPath){const marker=side.createTaskMarker(r,r.contextRoot,prepared.protected_owner[markerPath]);if(marker)artifacts.push(marker);}
       const record={kind:'native-execute-task',phase:'ready',dispatch_id:r.dispatchId,result,artifacts,route:r.route,response_sha256:hash(JSON.stringify(result)),
+        ...(retainedOutput?{verification_output_reconciliation:structuredClone(retainedOutput.evidence)}:{}),
         ...(verificationExtra?{verification_continuation:structuredClone(verificationExtra.evidence)}:{}),
         ...(artifactReview?{artifact_advisory_review:structuredClone(artifactReview.evidence)}:{}),
         ...(supplement?{supplemental_coverage:structuredClone(supplement.evidence)}:{}),
@@ -1030,6 +1123,7 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
     replayReady(record){
       if(nativeHostAdmission!==undefined)api('forge-native-host-bridge').assertNativeAdmission(nativeHostAdmission,request).assertTerminalAdmission();
       open();guardPublication();
+      if(retainedOutput||record.verification_output_reconciliation)fail('retained-verification-output-ready-replay-unsupported');
       if(Boolean(record.verification_continuation)!==Boolean(verificationExtra)
         ||verificationExtra&&roots.digest(record.verification_continuation)!==roots.digest(verificationExtra.evidence))fail('verification-continuation-replay-authority-required');
       if(verificationExtra){
@@ -1191,4 +1285,4 @@ async function replay({request,recovery,runtime,nativeOptions}) {
   const verified=successor(()=>session.verify(effectiveResult)),published=successor(()=>session.publish(effectiveResult));
   return {action:'replay',provider_called:false,result:{verified,published}};
 }
-module.exports={prepare,replay,readSnapshotSvnState,SVN_STATE_MAX_BYTES,getPublicationWitness,assertOriginalPublicationWitness,getPublicationAttemptWitness,assertOriginalPublicationAttemptWitness,requireExplicitVerify,criterionBindings,resultContract,packagePrompt,readInput,INPUT_MAX_BYTES,createLeaseRenewalReconciliation,reconcileLeaseRenewalSurface,createDocumentaryContinuation,createVerificationContinuation,isGlobalEvidenceLine,isObservedTestLine};
+module.exports={prepare,replay,readSnapshotSvnState,SVN_STATE_MAX_BYTES,getPublicationWitness,assertOriginalPublicationWitness,getPublicationAttemptWitness,assertOriginalPublicationAttemptWitness,requireExplicitVerify,criterionBindings,resultContract,packagePrompt,readInput,INPUT_MAX_BYTES,createLeaseRenewalReconciliation,reconcileLeaseRenewalSurface,createDocumentaryContinuation,createVerificationContinuation,isGlobalEvidenceLine,isObservedTestLine,createRetainedVerificationOutput};

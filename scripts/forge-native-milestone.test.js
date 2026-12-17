@@ -4,8 +4,12 @@ const lab = require('./forge-code-roots.test'), roots = require('./forge-code-ro
 const wrapper = require('./forge-native-execution'), native = require('./forge-native-invocation');
 const crypto = require('crypto'), delivery = require('./forge-native-recovery-delivery');
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
-function fixture() {
+function fixture({ sharedOwner = false, secondTruth = false } = {}) {
   const f = lab.fixture(), oldEnv = { ...process.env };
+  if (sharedOwner) {
+    f.owner = f.a;
+    f.contract = roots.validateContract({ ...f.contract, owner: f.owner });
+  }
   const put = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
   const home = path.join(f.dir, 'home'), forge = path.join(home, 'forge');
   Object.assign(process.env, { HOME: home, USERPROFILE: home, FORGE_HOME: forge });
@@ -16,7 +20,9 @@ function fixture() {
   put(path.join(f.owner, '.gsd/forge-prefs.jsonc'), JSON.stringify({ tier_models: { standard: ['gpt-5.6-sol'] }, effort: { 'execute-task': 'high' } }));
   const base = path.join(f.owner, '.gsd/milestones/M901/slices/S01');
   const planFile = path.join(base, 'tasks/T01/T01-PLAN.md');
-  const plan = lab.plan(f.contract).replace('id: T-roots', 'id: T01').replace('effort: medium', 'effort: high')
+  const basePlan = lab.plan(f.contract);
+  const planWithTruths = secondTruth ? basePlan.replace('  artifacts:\n', "    - 'Both roots expose a named regression witness.'\n  artifacts:\n") : basePlan;
+  const plan = planWithTruths.replace('id: T-roots', 'id: T01').replace('effort: medium', 'effort: high')
     .replace('must_haves:', 'verify:\n  - node check.cjs\nmust_haves:');
   put(planFile, plan); put(path.join(base, 'S01-PLAN.md'), '# Slice\n- [ ] **T01** — fixture\n');
   const roadmapFile = path.join(f.owner, '.gsd/milestones/M901/M901-ROADMAP.md');
@@ -108,9 +114,162 @@ async function autoGateCase() {
       console.log('PASS fresh native auto-defer: no inferred approval, real opaque exact-scope host adapter reattested through publication');
     } finally { f.cleanup(); }
 }
+async function fileBackedPrompt() {
+  const f = fixture();
+  try {
+    f.request.nativePromptFile = f.request.resultFile + '.prompt.txt';
+    await assert.rejects(wrapper.run({ ...f.options, assertAuthority: () => {
+      f.options.assertAuthority();
+      if (fs.existsSync(f.request.nativePromptFile)) throw Error('fixture preparation stopped');
+    } }), /fixture preparation stopped/);
+    assert(!fs.existsSync(f.request.resultFile + '.manifest.json'));
+    const savedPrompt = fs.readFileSync(f.request.nativePromptFile);
+    const original = f.options.invokeNative;
+    const result = await wrapper.run({ ...f.options, invokeNative: async (args, ...rest) => {
+      const text = fs.readFileSync(f.request.nativePromptFile, 'utf8');
+      assert(args.message.includes(JSON.stringify(f.request.nativePromptFile)));
+      assert(args.message.includes(sha(text)));
+      assert(!args.message.includes('NATIVE_CONTEXT_EVIDENCE:'));
+      return original({ ...args, message: text }, ...rest);
+    } });
+    assert.equal(result.published, true);
+    assert.equal(f.calls(), 1);
+    assert(fs.readFileSync(f.request.nativePromptFile).equals(savedPrompt));
+  } finally { f.cleanup(); }
+
+  const tampered = fixture();
+  try {
+    tampered.request.nativePromptFile = tampered.request.resultFile + '.prompt.txt';
+    const invocationOptions = { ...tampered.options.invocationOptions, assertInvocation(stage) {
+      if (stage === 'packaged') fs.appendFileSync(tampered.request.nativePromptFile, '\nforeign prompt');
+    } };
+    const refused = await wrapper.run({ ...tampered.options, invocationOptions });
+    assert.equal(refused.published, false);
+    assert.equal(refused.outcome.reason_code, 'native-prompt-file-changed');
+    assert.equal(refused.outcome.provider_called, false);
+    assert.equal(tampered.calls(), 0);
+  } finally { tampered.cleanup(); }
+  const afterReadback = fixture();
+  try {
+    afterReadback.request.nativePromptFile = afterReadback.request.resultFile + '.prompt.txt';
+    const invocationOptions = { ...afterReadback.options.invocationOptions, assertInvocation(stage) {
+      if (stage === 'after-readback') fs.appendFileSync(afterReadback.request.nativePromptFile, '\nforeign prompt');
+    } };
+    const original = afterReadback.options.invokeNative;
+    await assert.rejects(wrapper.run({ ...afterReadback.options, invocationOptions,
+      invokeNative: async (args, ...rest) => original({ ...args, message: fs.readFileSync(afterReadback.request.nativePromptFile, 'utf8') }, ...rest),
+    }), error => error.code === 'native-prompt-file-changed' && error.provider_called === true);
+    assert.equal(afterReadback.calls(), 1);
+    assert.equal(afterReadback.receipts.length, 0);
+  } finally { afterReadback.cleanup(); }
+  console.log('PASS fresh Codex native file prompt supports identical preparation retry and pins bytes before launch and publication');
+}
+
+function leaseRenewalSharedOwner() {
+  const f = fixture({ sharedOwner: true });
+  try {
+    const lease = require('./forge-unit-lease');
+    const { request, nativeInvocation, assertBoundary, assertAuthority, persistDeliveryReceipt } = f.options;
+    const options = { request, nativeInvocation, assertBoundary, assertAuthority, persistDeliveryReceipt };
+    const original = delivery.prepare(options);
+    const { manifest_file: savedManifestFile } = original.start();
+    const savedManifest = original.manifest();
+    const leaseFile = lease.leaseFile(f.owner, 'execute-task/T01');
+    const originalLeaseBytes = fs.readFileSync(leaseFile);
+    const { unit, owner_token: ownerToken, generation } = JSON.parse(originalLeaseBytes);
+    for (const root of f.contract.code_roots) f.put(path.join(root.path, 'same.txt'), 'after\n');
+    assert(lease.heartbeat(f.owner, unit, ownerToken, generation, { ttlMs: 600000 }).ok);
+    const leaseRenewal = delivery.createLeaseRenewalReconciliation({ savedManifestFile, originalLeaseBytes,
+      ownerToken, generation, attestStoppedWriter: () => true, assertAuthority });
+    const resumed = delivery.prepare({ ...options, savedManifest, leaseRenewal });
+    const foreign = path.join(f.b, '.gsd/unrelated.md');
+    f.put(foreign, 'unrelated code root metadata');
+    assert.throws(() => resumed.start(), /execution-protected-metadata/);
+    fs.unlinkSync(foreign);
+    fs.rmdirSync(path.dirname(foreign));
+    resumed.start();
+    const result = f.result();
+    resumed.returned(result);
+    assert.equal(resumed.verify(result).capture.passed, true);
+    assert.equal(resumed.publish(result).phase, 'ready');
+    assert.equal(f.calls(), 0);
+    console.log('PASS native lease renewal with shared owner and primary root preserves the baseline and rejects foreign metadata');
+  } finally { f.cleanup(); }
+}
+async function retainedStderrVerification({ aggregateOnly = false } = {}) {
+  const f=fixture({ secondTruth: aggregateOnly });
+  try {
+    const {request,assertAuthority,assertBoundary,persistDeliveryReceipt,invokeNative}=f.options;
+    for(const root of f.contract.code_roots){
+      const summary=aggregateOnly ? "console.log('all tests passed');console.error('2 tests passed');" : '';
+      f.put(path.join(root.path,'check.cjs'),
+        "require('assert').equal(require('fs').readFileSync('same.txt','utf8'),'after\\n');console.error('      PASS claimed root content');"+summary);
+    }
+    await assert.rejects(wrapper.run({...f.options,invokeNative:async (...args)=>{
+      const result=await invokeNative(...args);
+      if(aggregateOnly){
+        const criterion=result.must_haves_status.find(row=>row.kind==='truth'&&row.index===0);
+        criterion.evidence=criterion.evidence.flatMap(row=>[
+          {...row,stdout_line:'all tests passed'},{...row,stdout_line:'2 tests passed'},
+        ]);
+      }
+      return result;
+    }}),{code:'criterion-unobserved-evidence'});
+    assert.equal(f.calls(),1);
+    const dir=path.dirname(request.resultFile),manifest=JSON.parse(fs.readFileSync(request.resultFile+'.manifest.json','utf8'));
+    assert.equal(f.receipts.length,1);
+    const returnedReceiptFile=f.receipts[0].file,receipt=JSON.parse(fs.readFileSync(returnedReceiptFile,'utf8'));
+    const captureFile=path.join(dir,fs.readdirSync(dir).find(name=>name.startsWith('forge-verification-')));
+    const original=fs.readFileSync(captureFile),capture=JSON.parse(original);
+    assert.equal(capture.capture.passed,true);
+    const options={request,returnedReceiptFile,captureFile,assertAuthority,attestStoppedWriter:()=>true,
+      attestCapture:facts=>facts.capture_sha256===sha(original)&&facts.receipt_sha256===f.receipts[0].sha256};
+    assert.throws(()=>delivery.createRetainedVerificationOutput({...options,attestCapture:()=>false}),/output-attestation/);
+    const retainedVerificationOutput=delivery.createRetainedVerificationOutput(options);
+    const invocation=native.buildNativeInvocation(f.options.invocationOptions);
+    const resume={request,nativeInvocation:invocation,savedManifest:manifest,assertAuthority,assertBoundary,persistDeliveryReceipt};
+    assert.throws(()=>delivery.prepare({...resume,retainedVerificationOutput:{}}),/output-capability-required/);
+    const session=delivery.prepare({...resume,retainedVerificationOutput,
+      onCheck:()=>assert.fail('retained verification should not execute a check again')});
+    session.start();
+    assert.throws(()=>session.returned(receipt.result),/output-replay-only/);
+    const changed=Buffer.concat([original,Buffer.from(' ')]);fs.writeFileSync(captureFile,changed);
+    assert.throws(()=>session.verify(receipt.result),/output-changed/);
+    fs.writeFileSync(captureFile,original);
+    if(aggregateOnly){
+      assert.throws(()=>session.verify(receipt.result),{code:'criterion-observed-evidence-required'});
+      assert.throws(()=>session.publish(receipt.result),{code:'verified-result-required'});
+      assert.equal(f.receipts.length,1);
+      assert.deepEqual(fs.readFileSync(captureFile),original);
+      assert.equal(f.calls(),1);
+      console.log('PASS retained native verification requires named proof when both streams contain aggregates');
+      return;
+    }
+    session.verify(receipt.result);
+    const ready=session.publish(receipt.result);
+    assert.equal(ready.phase,'ready');
+    assert.equal(ready.verification_output_reconciliation.capture_sha256,sha(original));
+    assert(ready.verification_output_reconciliation.stderr.every(row=>row.observed_line==='      PASS claimed root content'));
+    assert.deepEqual(ready.result,receipt.result);
+    assert.deepEqual(fs.readFileSync(captureFile),original);
+    assert.throws(()=>session.replayReady(ready),/output-ready-replay-unsupported/);
+    assert.equal(f.calls(),1);
+    console.log('PASS retained native stderr evidence with exact successful captures and no new invocation');
+  } finally { f.cleanup(); }
+}
 async function main() {
+  if (process.argv.includes('--retained-stderr-only')) {
+    await retainedStderrVerification();
+    return retainedStderrVerification({ aggregateOnly: true });
+  }
+  if (process.argv.includes('--shared-owner-lease-only')) return leaseRenewalSharedOwner();
+  if (process.argv.includes('--file-prompt-only')) return fileBackedPrompt();
   if (process.argv.includes('--auto-gate-only')) return autoGateCase();
   if (process.argv.includes('--bounded-inputs-only')) return boundedInputs();
+  leaseRenewalSharedOwner();
+  await retainedStderrVerification();
+  await retainedStderrVerification({ aggregateOnly: true });
+  await fileBackedPrompt();
   const positive = fixture();
   try {
     positive.request.workflowId = 'M902';

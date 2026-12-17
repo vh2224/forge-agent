@@ -549,7 +549,46 @@ async function replayRefusalEventCase(){await support.fixture(async f=>{
   console.log('PASS replay-refusal-event admits only the canonical refusal line of this unit and dispatch under operator approval');
 });}
 
+async function assertReconciledReadyTransition() {
+  await support.fixture(async f => {
+    const h = support.historical(f);
+    const { failure: ignoredFailure, ...parent } = h.parent;
+    const executed = { ...parent, phase: 'executed', delivery_capture: { passed: true } };
+    const write = value => put(h.parentFile, JSON.stringify(value, null, 2) + '\n');
+    write(executed);
+    const leases = require('./forge-unit-lease');
+    const unit = 'execute-task/T01';
+    const leaseFile = leases.leaseFile(f.owner, unit);
+    const lease = leases.readLease(leaseFile).record;
+    assert(leases.heartbeat(f.owner, unit, lease.owner_token, lease.generation, { ttlMs: 60000 }).ok);
+    const recovery = activity.createOwnerReconciliation({
+      ...support.repairOptions(h), originalBytes: h.originalBytes,
+      attestChanges: challenge => ({
+        challenge_sha256: roots.digest(challenge),
+        changes: challenge.changes.map(row => ({ ...row, kind: 'same-unit-lease-clock', reference: 'synthetic clock renewal' })),
+      }),
+    });
+    const ready = { ...executed, phase: 'ready', artifacts: [{ path: '.gsd/synthetic.md', content: 'fixture only' }] };
+    assert.equal(activity.persistReconciledReady(h.request, h.parentFile, executed, ready, () => assert.fail('unscoped callback')), false);
+    activity.withOwnerReconciliationRead(recovery, h.request, () => {
+      assert.equal(activity.persistReconciledReady(h.request, h.parentFile, executed, ready,
+        () => assert.fail('read-only reconciliation')), false);
+    });
+    await activity.withReconciliationHandoff(h.request, { ownerReconciliation: recovery }, async () => {
+      assert.equal(activity.persistReconciledReady(h.request, h.parentFile + '.successor', executed, ready,
+        () => assert.fail('different receipt channel')), false);
+      assert.throws(() => activity.persistReconciledReady(h.request, h.parentFile, executed, { ...ready, dispatch_id: 'foreign' },
+        () => assert.fail('foreign callback')), /ready-transition-invalid/);
+      assert.equal(activity.persistReconciledReady(h.request, h.parentFile, executed, ready, () => write(ready)), true);
+      execution.assertProtected(f.owner, h.parent.recovery_baseline.protected_owner);
+      assert.deepEqual(JSON.parse(fs.readFileSync(h.parentFile, 'utf8')), ready);
+    });
+    console.log('PASS reconciled ready write recognizes only the exact verified receipt advancement');
+  });
+}
+
 async function main(){
+  await assertReconciledReadyTransition();
   await poolReapSuffixCases();await approvalLabelCases();await hookAppendBudgetCases();await classifiedHookBudgetCase();await replayRefusalEventCase();
   await fixture(async x=>{
     await nativeProfileForgeryNegatives(x);
@@ -612,4 +651,4 @@ async function main(){
   await historicalCarrierNegatives();
   await assertHostCoordinationReconciliation();
 }
-module.exports={main,assertFixtureNativeCoordination,assertGenuineNativeActivityPhase,assertHostCoordinationReconciliation};if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});
+module.exports={main,assertReconciledReadyTransition,assertFixtureNativeCoordination,assertGenuineNativeActivityPhase,assertHostCoordinationReconciliation};if(require.main===module)main().catch(error=>{console.error(error);process.exitCode=1;});

@@ -67,6 +67,16 @@ test('capability() keeps the expected supported/mode/reason_code for every UNIT_
   }
 });
 
+test('explicit milestone execution reaches the same transport as legacy execution', () => {
+  const delivery = { scope: 'milestone', phase: 'execute' };
+  for (const engine of ['claude', 'codex', 'agy']) {
+    assert.deepEqual(capability(engine, 'execute-task', delivery), capability(engine, 'execute-task'));
+  }
+  assert.equal(capability('claude', 'execute-task', { scope: 'milestone', phase: 'plan' }).supported, false);
+  assert.equal(capability('claude', 'plan-slice', delivery).supported, false);
+  assert.equal(capability('claude', 'execute-task', { scope: 'unknown', phase: 'execute' }).supported, false);
+});
+
 test('the frozen Codex read-only inventory has exactly one row per milestone artifact unit and standalone phase', () => {
   const expectedKeys = [...ARTIFACT_UNITS.map(unitType => `milestone:${unitType}`),
     ...Object.keys(PHASE_CONTRACTS).map(phase => `standalone-task:${phase}`)].sort();

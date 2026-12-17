@@ -542,6 +542,11 @@ function captureMilestoneBaseline(request, receipt, options = {}) {
   const stateFile = `${request.resultFile}.reset-state.json`;
   require('./forge-attempt-recovery').validateStateTarget(stateFile, request, contract);
   if (fs.existsSync(stateFile)) fail('recovery-baseline-already-exists');
+  // Bind only the context bytes actually supplied to this single-root sidecar.
+  const contextInput = options.contextBytes === undefined ? null : {
+    path: path.resolve(request.contextFile), sha256: hash(options.contextBytes),
+  };
+  if (contextInput && !readExecutionInput(contextInput.path).equals(options.contextBytes)) fail('execution-input-changed');
   const state = require('./forge-surgical-reset').initState(stateFile, { cwd: request.cwd,
     attempt: request.dispatchId, executionContract: contract });
   const input = { path: checked.planFile, sha256: roots.digest(fs.readFileSync(checked.planFile)) };
@@ -554,6 +559,7 @@ function captureMilestoneBaseline(request, receipt, options = {}) {
   // broker's S0 and every sibling's signed append), never by a private snapshot of a shared owner.
   return { schema_version: 1, state_file: stateFile, state_sha256: baselineDigest(state),
     execution_contract: contract, fingerprint: receipt.fingerprint, dispatch_id: receipt.dispatch_id, input,
+    ...(contextInput ? { context_input: contextInput } : {}),
     protected_owner: options.member !== undefined ? null : execution.protectedSnapshot(contract.owner),
     protected_roots: contract.code_roots.map(root => ({ root_id: root.id, path: root.path, snapshot: execution.protectedSnapshot(root.path) })),
     ...(live ? { managed_surfaces: { declaration: live.declaration, declaration_sha256: live.declaration_sha256 } } : {}) };
@@ -689,15 +695,21 @@ function assertMemberModes(request, record) {
 // Issue 498: `policyCorrection` comes only from a live verification successor
 // capability (never from the record JSON). It admits exactly the approved
 // corrected plan bytes of the original attempt's plan.
-function assertMilestoneDeliveryReplay(request, record, policyCorrection = null) {
+function assertMilestoneDeliveryReplay(request, record, policyCorrection = null, leaseRenewal) {
   if (!record.milestone_delivery) return;
   const saved = record.milestone_delivery, api = require('./forge-task-execution');
-  require('./forge-code-roots').validateContract(request.execution_contract, { revalidate: true });
+  const roots = require('./forge-code-roots');
+  roots.validateContract(request.execution_contract, { revalidate: true });
   const planSha = hash(readExecutionInput(request.planFile));
   const corrected = policyCorrection && policyCorrection.original_plan_sha256 === saved.plan_sha256
     && policyCorrection.corrected_plan_sha256 === planSha;
   if (planSha !== saved.plan_sha256 && !corrected) fail('execution-input-changed');
-  for (const entry of saved.protected_roots) api.assertProtected(entry.path, entry.snapshot);
+  for (const entry of saved.protected_roots) {
+    const expected = leaseRenewal !== undefined && roots.key(entry.path) === roots.key(request.contextRoot)
+      ? require('./forge-native-recovery-delivery').reconcileLeaseRenewalSurface(leaseRenewal, record, entry.snapshot)
+      : entry.snapshot;
+    api.assertProtected(entry.path, expected);
+  }
   if (JSON.stringify(api.replayState(request.cwd, request.execution_contract)) !== JSON.stringify(saved.code_state)) fail('execution-replay-baseline-changed');
 }
 // Reject links even when they point back into the workspace: replacing a link is
@@ -1292,7 +1304,7 @@ function materialize(request, record, publicationGuard, publicationLock, options
     assertResumedNativePlanSurface(root, locations(request), record.before, record.artifacts);
   }
   assertMilestoneDeliveryReplay(request, record, record.verification_successor && options.verificationSuccessor
-    ? require('./forge-sidecar-verification-successor').read(options.verificationSuccessor, request).info.policy_correction || null : null);
+    ? require('./forge-sidecar-verification-successor').read(options.verificationSuccessor, request).info.policy_correction || null : null, options.leaseRenewal);
   if (record.execution || record.milestone_delivery) {
     if (record.execution) require('./forge-task-execution').assertReplay(request, record);
     if (request.ownerBroker) require('./forge-artifact-reconciliation').assertBroker(request.ownerBroker)
@@ -2927,7 +2939,10 @@ async function completeExecutionCore(context, record, deferredEvents = null) {
     const marker = createTaskMarker(r, root, record.before?.[taskMarkerPath(r)], member ? context.markerChain : undefined);
     if (marker) ready.artifacts.push(marker);
   }
-  if (persist) json(context.receiptFile, ready);
+  if (persist) {
+    const publish = () => json(context.receiptFile, ready);
+    if (!require('./forge-protected-owner-activity').persistReconciledReady(r, context.receiptFile, record, ready, publish)) publish();
+  }
   if (context.verificationSuccessor) verificationSuccessorReady.set(ready, {
     cap: context.successorCapability, record: require('./forge-code-roots').digest(ready),
     request: require('./forge-code-roots').digest(r),
@@ -3843,15 +3858,21 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   const execution = executionApi ? executionApi.prepare({ ...r, ...(nativeBinding ? { nativeInvocation: nativeBinding } : {}) }, root, cwd) : null;
   const partialContinuation = runtime.partialContinuation === undefined ? null
     : require('./forge-execution-continuation').apply(runtime.partialContinuation, r, execution);
-  let executeProcedure, executeQuestions;
+  let executeProcedure, executeQuestions, executeContextBytes;
   if (transport.mode === 'execute') {
     executeProcedure = require('./forge-procedure-context').loadProcedureContext({ cwd,
       phase: r.scope === 'standalone-task' ? 'execute-loose-task' : 'execute-task',
       forgeHome: process.env.FORGE_HOME || path.resolve(__dirname, '..') });
     if (r.prompt || r.promptFile) require('./forge-prompt').composeProcedurePrompt(r.prompt
       || fs.readFileSync(r.promptFile, 'utf8'), executeProcedure, r.procedure_context);
-    if (r.contextFile) require('./forge-prompt').separateProcedurePrompt(fs.readFileSync(r.contextFile, 'utf8'),
-      executeProcedure, r.procedure_context);
+    if (r.contextFile) {
+      const codeRoots = r.execution_contract?.code_roots;
+      const pinsContext = r.scope === 'milestone' && r.route.worker_mode === 'sidecar' && !member && !r.ownerBroker
+        && codeRoots?.length === 1 && codeRoots[0].vcs === 'svn';
+      if (pinsContext) executeContextBytes = readExecutionInput(r.contextFile);
+      const contextText = executeContextBytes?.toString('utf8') ?? fs.readFileSync(r.contextFile, 'utf8');
+      require('./forge-prompt').separateProcedurePrompt(contextText, executeProcedure, r.procedure_context);
+    }
     if (r.scope === 'milestone' && r.unitType === 'execute-task') {
       executeQuestions = executionQuestionContext({ cwd: root,
         milestoneId: r.milestoneId, sliceId: r.sliceId, taskId: r.taskId, workflowId: r.workflowId });
@@ -3894,7 +3915,7 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   // A protected owner window that cannot cover the sealed checks would refuse
   // after the worker returned; refuse it now, before any receipt or provider call.
   if (verificationSeal && transport.mode === 'execute' && !verificationSuccessor) {
-    try { require('./forge-protected-owner-activity').assertVerificationWindowFits(verificationSeal); }
+    try { require('./forge-protected-owner-activity').assertVerificationWindowFits(verificationSeal, r.execution_contract); }
     catch (refusal) { refusal.provider_called = false; throw refusal; }
   }
   // Resolve permissions before creating a receipt or entering a transport.
@@ -4168,7 +4189,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     // snapshot is not the caller's durable recovery authority.
     if (transport.mode === 'execute') {
       const saved = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
-      const baseline = captureMilestoneBaseline(r, saved, { nativeInvocation: nativeBinding, ...(member ? { member } : {}),
+      const baseline = captureMilestoneBaseline(r, saved, { nativeInvocation: nativeBinding, contextBytes: executeContextBytes,
+        ...(member ? { member } : {}),
         ...(verificationSuccessor || runtime.assertRecoveryReady ? { ownOwnerChannel: true } : {}) });
       const eventsOrigin = retainInterruptedRequest ? { owner: root,
         sha256: baseline.protected_owner['.gsd/forge/events.jsonl'] ?? null } : null;
@@ -4332,6 +4354,9 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
         // Save the validated response before checks/publication. A failing gate
         // must replay delivery, never infer again or capture a new writer baseline.
         const isResidual = member && ['partial','blocked'].includes(result.status);
+        const svnEvidence = [];
+        const replayOptions = !member && !r.ownerBroker && r.execution_contract.code_roots.length === 1
+          ? { onSvnEvidence: row => svnEvidence.push(row) } : undefined;
         const residual = isResidual ? {result_status:result.status,reason_code:typeof result.reason_code==='string'?result.reason_code:'worker-'+result.status,
           reason:typeof result.reason==='string'?result.reason:(result.must_haves_status || []).find(item=>item.reason)?.reason || null,
           pending_questions:result.pending_questions || [],provider_called:true} : null;
@@ -4345,7 +4370,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
             ...(member ? { verified_modes: captureMemberModes(r, verifiedFiles) } : {}),
             protected_owner: member ? null : api.protectedSnapshot(root),
             protected_roots: saved.recovery_baseline.protected_roots,
-            code_state: api.replayState(cwd, r.execution_contract) },
+            code_state: api.replayState(cwd, r.execution_contract, replayOptions),
+            ...(svnEvidence.length ? { svn_evidence: svnEvidence } : {}) },
           result: { ...result, dispatch_id: dispatchId, workflow_id: r.workflowId,
             host_runtime: route.host_runtime, worker_engine: options.engine } };
         json(receiptFile, executed);
@@ -4374,7 +4400,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
             require('./forge-code-roots').key(fs.realpathSync.native(code.path)) !==
             require('./forge-code-roots').key(fs.realpathSync.native(cwd))).map(code => code.path) : r.writableRoots,
         executionContext: execution || (r.execution_contract
-          ? { execution_contract: r.execution_contract, budgets: r.budgets || {} } : undefined),
+          ? { execution_contract: r.execution_contract, budgets: r.budgets || {},
+              ...(executeContextBytes ? { contextText: executeContextBytes.toString('utf8') } : {}) } : undefined),
         procedureContext: { procedureText, procedure_context } });
       return await finishExecute(result);
     } else if (transport.mode === 'plan') {
@@ -4828,6 +4855,9 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
       executionApi.assertProtected(root, { ...expected, [eventPath]: eventSha256 });
       // Keep the last saved projection if receipt publication itself fails.
       const advanced = { ...protectedOwner, [eventPath]: eventSha256 };
+      const roots = require('./forge-code-roots');
+      const advanceSharedCodeRoot = row => roots.key(row.path) === roots.key(root)
+        ? { ...row, snapshot: { ...row.snapshot, [eventPath]: eventSha256 } } : row;
       const next = { ...record };
       if (record.execution) next.execution = { ...record.execution, protected_owner: advanced };
       else {
@@ -4837,6 +4867,8 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
       }
       if (record.milestone_delivery) next.milestone_delivery = {
         ...record.milestone_delivery, protected_owner: { ...record.milestone_delivery.protected_owner, [eventPath]: eventSha256 },
+        ...(Array.isArray(record.milestone_delivery.protected_roots)
+          ? { protected_roots: record.milestone_delivery.protected_roots.map(advanceSharedCodeRoot) } : {}),
       };
       json(receiptFile, next);
       // Preserve shared references to the existing receipt projections.
@@ -4845,7 +4877,7 @@ function appendProtectedOwnerEvents(root, receiptFile, record, lines) {
         record.recovery_baseline.protected_owner = advanced;
         for (const row of record.recovery_baseline.protected_roots) if (path.resolve(row.path) === path.resolve(root)) row.snapshot = advanced;
       }
-      if (record.milestone_delivery) record.milestone_delivery.protected_owner = next.milestone_delivery.protected_owner;
+      if (record.milestone_delivery) Object.assign(record.milestone_delivery, next.milestone_delivery);
     };
     if (managed) {
       for (const chunk of managedOwnerEventChunks(batch, appended)) {

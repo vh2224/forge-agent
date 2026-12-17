@@ -1234,6 +1234,7 @@ module.exports = {
   parseSvnBaseline,
   captureAttemptSnapshot,
   captureSvnCoordinationSnapshot,
+  svnSnapshotPreference,
   captureMultiAttemptSnapshot,
   hashObject,
   captureSnapshot,
