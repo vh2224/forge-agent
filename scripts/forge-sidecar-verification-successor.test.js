@@ -3,7 +3,73 @@ const assert=require('node:assert/strict'),fs=require('fs'),path=require('path')
 const side=require('./forge-unit-sidecar'),successor=require('./forge-sidecar-verification-successor');
 const roots=require('./forge-code-roots'),xllm=require('./forge-xllm');
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
+async function svnTestDependency(){
+  const lab=require('./forge-code-roots.test'), f=lab.fixture('svn'), previous={...process.env}, run=xllm.runExecute;
+  const repair=require('./forge-sidecar-verification-repair'), activity=require('./forge-protected-owner-activity');
+  try {
+    const home=path.join(f.dir,'home');fs.mkdirSync(home);
+    Object.assign(process.env,{HOME:home,USERPROFILE:home,FORGE_HOME:path.resolve(__dirname,'..')});
+    const relative='pkg/src/__tests__/dependency.test.cjs', target=path.join(f.a,relative);
+    const before="throw Error('preexisting test harness mismatch');\n";
+    const after="require('assert').equal(require('fs').readFileSync('../same.txt','utf8'),'after\\n');\n";
+    fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,before);
+    fs.writeFileSync(path.join(f.a,'pkg/package.json'),JSON.stringify({name:'fixture',scripts:{test:'node'}}));
+    lab.command('svn',['add','pkg'],f.a);lab.command('svn',['commit','-m','fixture prerequisite'],f.a);lab.command('svn',['update'],f.a);
+    const request=require('./forge-issues-429-432.test').activityRequest(f,'codex');
+    const command='npm --prefix pkg test -- src/__tests__/dependency.test.cjs';
+    fs.writeFileSync(request.planFile,fs.readFileSync(request.planFile,'utf8')
+      .replace('must_haves:', 'verify:\n  - '+JSON.stringify(command)+'\nmust_haves:'));
+    request.roadmapFile=path.join(f.owner,'.gsd/milestones/M001/M001-ROADMAP.md');
+    fs.writeFileSync(request.roadmapFile,'# Roadmap\n- [ ] **S01: Fixture** `depends:[]`\n');
+    request.route=require('./forge-dispatch-resolve').resolveDispatch({cwd:f.owner,unitType:'execute-task',scope:'milestone',phase:'execute',
+      milestoneId:'M001',unitId:'T01',hostRuntime:'codex',planPath:request.planFile,roadmapPath:request.roadmapFile});
+    delete request.verification.preferenceCommands;
+    let calls=0, leaseBefore;
+    const leaseFile=require('./forge-unit-lease').leaseFile(f.owner,'execute-task/T01');
+    const leasePath=path.relative(f.owner,leaseFile).replace(/\\/g,'/');
+    xllm.runExecute=async options=>{
+      calls++;options.onBeforeSpawn?.();
+      leaseBefore=fs.readFileSync(leaseFile);
+      const child=activity.currentScope().spawn(process.execPath,['-e',"require('fs').writeFileSync('same.txt','after\\n')"],
+        {cwd:options.cwd,env:xllm.buildSidecarEnv('minimal'),windowsHide:true,stdio:'ignore'});
+      assert.equal(await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);}),0);
+      return {status:'done',summary:'fixture implementation',files_changed:['same.txt'],must_haves_status:[]};
+    };
+    await assert.rejects(side.runUnitSidecar(request),{code:'execution-verification-failed'});
+    const receipt=side.artifactAttemptFiles(request).receiptFile, original=fs.readFileSync(receipt), record=JSON.parse(original);
+    assert.equal(record.delivery_capture.passed,false);
+    assert.match(record.delivery_capture.gate.roots[0].result.checks[0].stderr,/preexisting test harness mismatch/);
+    fs.writeFileSync(target,after);
+    const correction={path:relative,check_index:0,before_sha256:hash(before),after_sha256:hash(after),
+      attest:facts=>({observed:true,facts_sha256:roots.digest(facts),reference:'fixture independently repaired its test harness'})};
+    const reconcileOwner=()=>activity.createOwnerReconciliation({request,hostRuntime:'codex',
+      assertAuthority:()=>true,attestStoppedWriter:()=>true,readPendingQuestions:()=>[],originalBytes:{[leasePath]:leaseBefore},
+      attestChanges:challenge=>({challenge_sha256:roots.digest(challenge),changes:challenge.changes.map(row=>{
+        assert.equal(row.path,leasePath);return {...row,kind:'same-unit-lease-clock',reference:'fixture captured lease'};
+      })})});
+    const ownerReconciliation=reconcileOwner();
+    const options={request,bindings:request.verification.bindings,reference:'fixture verified test dependency',
+      assertAuthority:()=>true,attestStoppedWriter:challenge=>challenge?.dispatch_id===request.dispatchId
+        &&challenge.parent_receipt_sha256===hash(original),readPendingQuestions:()=>[],testDependencyCorrection:correction,ownerReconciliation};
+    assert.throws(()=>repair.create({...options,testDependencyCorrection:undefined}),/execution-outside-claim/);
+    assert.throws(()=>repair.create({...options,testDependencyCorrection:{...correction,attest:()=>null}}),/attestation-required/);
+    const unrelated=path.join(f.a,'unrelated.txt');fs.writeFileSync(unrelated,'extra');
+    assert.throws(()=>repair.create({...options,ownerReconciliation:reconcileOwner()}),/unapproved-delta/);fs.unlinkSync(unrelated);
+    lab.command('svn',['propset','fixture-check','unexpected',relative],f.a);
+    assert.throws(()=>repair.create({...options,ownerReconciliation:reconcileOwner()}),/content-only|unapproved-delta/);
+    lab.command('svn',['propdel','fixture-check',relative],f.a);
+    const handle=repair.create(options),view=successor.read(handle,request);
+    assert.equal((await side.runUnitSidecar(request,{verificationSuccessor:handle,ownerReconciliation})).status,'done');
+    const ready=JSON.parse(fs.readFileSync(view.receiptFile));
+    assert.equal(ready.delivery_capture.passed,true);assert.deepEqual(ready.result,record.result);
+    assert.deepEqual(ready.milestone_delivery.verified_files,record.milestone_delivery.verified_files);
+    assert.equal(ready.verification_successor.test_dependency_correction.path,relative);
+    assert.deepEqual(fs.readFileSync(receipt),original);assert.equal(calls,1);
+    console.log('PASS retained SVN verification with one independently repaired test dependency and unchanged worker result');
+  } finally {xllm.runExecute=run;process.env=previous;f.cleanup();}
+}
 async function main(){
+  if(process.argv.includes('--svn-test-dependency-only'))return svnTestDependency();
   const f=await require('./forge-native-recovery-delivery.test').fixture();
   const original=xllm.runExecute,previousThread=process.env.CODEX_THREAD_ID;
   try{
@@ -189,5 +255,6 @@ async function main(){
     assert.equal(roots.digest(r.verification),roots.digest(originalVerification));
   }finally{if(previousThread===undefined)delete process.env.CODEX_THREAD_ID;else process.env.CODEX_THREAD_ID=previousThread;xllm.runExecute=original;f.cleanup();}
   await require('./forge-sidecar-raw-request-recovery-cases.cjs').main();
+  await svnTestDependency();
 }
 module.exports={main};if(require.main===module)main().catch(e=>{console.error(e);process.exitCode=1;});

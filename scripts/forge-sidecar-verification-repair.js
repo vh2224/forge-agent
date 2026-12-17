@@ -7,6 +7,7 @@ const fs = require('fs'), path = require('path'), crypto = require('crypto');
 const roots = require('./forge-code-roots'), execution = require('./forge-task-execution');
 const records = new WeakMap(), hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code, provider_called: false }); };
+const SHA = /^[a-f0-9]{64}$/;
 function bytes(file, limit = 16 * 1024 * 1024) {
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > limit) fail('verification-repair-file-invalid');
@@ -23,10 +24,86 @@ function create(options = {}) {
     ownerReconciliation, request, () => construct(options));
   return construct(options);
 }
-function construct({ request, bindings, reference, assertAuthority, attestStoppedWriter, readPendingQuestions, policyCorrection } = {}) {
+// A separate, reviewed repair of a test prerequisite can be part of a new
+// verification without becoming a write attributed to the original executor.
+// The only admitted delta is a tracked test explicitly named by the failed
+// npm check. Product files, the original receipt and the sealed checks stay pinned.
+function captureTestDependency(contract) {
+  if (contract.code_roots.length !== 1 || contract.code_roots[0].vcs !== 'svn') fail('verification-test-dependency-scope');
+  const [root] = contract.code_roots;
+  const snapshot = require('./forge-surgical-reset').captureAttemptSnapshot(root.path);
+  return { svnState: snapshot.svn_state, codeState: [{ root_id: root.id, identity_sha256: root.identity_sha256,
+    start_sha: snapshot.start_sha, pre_dirty: snapshot.pre_dirty, vcs: snapshot.vcs }] };
+}
+function reconcileSvnTestDependency({ request, contract, parent, state, checked, correction, observed }) {
+  if (typeof correction?.attest !== 'function' || !SHA.test(correction.before_sha256 ?? '')
+      || !SHA.test(correction.after_sha256 ?? '') || correction.before_sha256 === correction.after_sha256
+      || !Number.isInteger(correction.check_index) || correction.check_index < 0 || contract.code_roots.length !== 1)
+    fail('verification-test-dependency-proof-required');
+  const [root] = contract.code_roots;
+  const target = roots.resolvePath(contract, { root_id: root.id, path: correction.path });
+  const testName = /(?:^|\/)__tests__\/[A-Za-z0-9_./-]+\.test\.[cm]?[jt]sx?$/;
+  if (root.vcs !== 'svn' || !testName.test(target.path) || checked.writes.some(claim => roots.covers(claim, target)))
+    fail('verification-test-dependency-scope');
+  const saved = parent.milestone_delivery?.code_state, original = saved?.find(row => row.root_id === root.id);
+  const prepared = state.repos.find(row => row.root_id === root.id);
+  const { codeState, svnState } = observed, [current] = codeState;
+  const key = roots.key(target.absolute);
+  const samePath = row => roots.key(path.resolve(root.path, row.path)) === key;
+  if (!original || !prepared || original.pre_dirty.some(samePath)
+      || prepared.pre_dirty.some(samePath)) fail('verification-test-dependency-not-clean-before');
+  const failed = parent.delivery_capture?.gate?.roots?.find(row => row.root_id === root.id)?.result?.checks?.[correction.check_index];
+  const sealed = parent.verification_seal.roots.find(row => row.root_id === root.id)?.commands?.[correction.check_index];
+  const npm = /^npm --prefix ([A-Za-z0-9_@./-]+) test -- ([A-Za-z0-9_@./ -]+)$/.exec(sealed ?? '');
+  if (parent.phase !== 'executed' || parent.delivery_capture?.passed !== false || !failed || failed.command !== sealed || failed.skipped
+      || !Number.isInteger(failed.exitCode) || failed.exitCode === 0 || !npm
+      || !npm[2].split(' ').some(arg => path.posix.join(npm[1], arg) === target.path))
+    fail('verification-test-dependency-not-failing-check');
+  const entries = current.pre_dirty.filter(samePath);
+  if (entries.length !== 1 || entries[0].hash !== correction.after_sha256
+      || roots.digest([{ ...current, pre_dirty: current.pre_dirty.filter(row => !samePath(row)) }]) !== roots.digest(saved))
+    fail('verification-test-dependency-unapproved-delta');
+  if (!require('./forge-vcs').validateSvnStrictSnapshot(prepared.svn_state)) fail('verification-test-dependency-svn-census');
+  const prior = prepared.svn_state.entries.find(samePath), priorInventory = prepared.svn_state.baseline.inventory.find(samePath);
+  if (prior?.kind !== 'file' || prior.status?.item !== 'normal' || !priorInventory || prior.hash !== correction.before_sha256)
+    fail('verification-test-dependency-not-clean-before');
+  const expected = { ...prior, hash: correction.after_sha256, status: { ...prior.status, item: 'modified' } };
+  const assertSvn = measured => {
+    if (!measured || roots.digest(measured.entries.find(samePath)) !== roots.digest(expected)
+        || roots.digest(measured.baseline.inventory.find(samePath)) !== roots.digest(priorInventory))
+      fail('verification-test-dependency-content-only');
+  };
+  assertSvn(svnState);
+  const readBase = () => require('child_process').execFileSync('svn', ['cat', '-r', 'BASE', '--', `${target.absolute}@`],
+    { cwd: root.path, windowsHide: true, timeout: 15_000, maxBuffer: 16 * 1024 * 1024 });
+  if (hash(readBase()) !== correction.before_sha256 || hash(bytes(target.absolute)) !== correction.after_sha256)
+    fail('verification-test-dependency-file-changed');
+  const facts = Object.freeze({ dispatch_id: request.dispatchId, root_id: root.id, path: target.path,
+    before_sha256: correction.before_sha256, after_sha256: correction.after_sha256,
+    check_index: correction.check_index, command_sha256: hash(sealed), failed_exit_code: failed.exitCode });
+  const observe = () => {
+    const proof = correction.attest(facts);
+    if (proof?.observed !== true || proof.facts_sha256 !== roots.digest(facts) || typeof proof.reference !== 'string'
+        || !proof.reference.trim() || proof.reference.length > 512 || /[\r\n]/.test(proof.reference))
+      fail('verification-test-dependency-attestation-required');
+    if (hash(bytes(target.absolute)) !== facts.after_sha256) fail('verification-test-dependency-file-changed');
+    return proof.reference;
+  };
+  const reference = observe();
+  return { evidence: { ...facts, reference }, snapshots: state.repos.map(row => row === prepared
+    ? { ...row, pre_dirty: [...row.pre_dirty, entries[0]] } : row), readCodeState() {
+      if (observe() !== reference) fail('verification-test-dependency-attestation-changed');
+      const current = captureTestDependency(contract);
+      assertSvn(current.svnState);
+      return current.codeState;
+    } };
+}
+function construct({ request, bindings, reference, assertAuthority, attestStoppedWriter, readPendingQuestions, policyCorrection, testDependencyCorrection } = {}) {
   if (![assertAuthority, attestStoppedWriter, readPendingQuestions].every(fn => typeof fn === 'function')
       || typeof reference !== 'string' || !reference.trim() || reference.length > 512 || /[\r\n]/.test(reference)) fail('verification-repair-live-adapter-required');
   const correction = policyCorrection !== undefined;
+  if (testDependencyCorrection !== undefined && correction)
+    fail('verification-test-dependency-proof-required');
   if (correction && (!Buffer.isBuffer(policyCorrection?.originalPlanBytes) || typeof policyCorrection.approveCorrection !== 'function'
       || typeof policyCorrection.attestFailure !== 'function')) fail('verification-repair-correction-proof-required');
   const r = require('./forge-attempt-recovery').canonicalRequest(structuredClone(request));
@@ -36,6 +113,11 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
   side.validateRecoveryRequest(r);
   const owner = fs.realpathSync.native(r.contextRoot), contract = roots.validateContract(r.execution_contract, { owner, revalidate: true });
   const parentFile = side.artifactAttemptFiles(r).receiptFile, parentBytes = bytes(parentFile), parent = JSON.parse(parentBytes);
+  if (testDependencyCorrection !== undefined) {
+    const observation = Object.freeze({ owner, unit: `execute-task/${r.taskId}`, dispatch_id: r.dispatchId,
+      request_sha256: roots.digest(r), parent_receipt_sha256: hash(parentBytes) });
+    if (assertAuthority(observation) !== true || attestStoppedWriter(observation) !== true) fail('verification-test-dependency-proof-required');
+  }
   const recoveryId = roots.digest(require('./forge-attempt-recovery').requestIdentity(r));
   const historicalRequest = side.requestMatchingReceipt(parent.fingerprint, r);
   if (!['failed', 'executed'].includes(parent.phase) || parent.dispatch_id !== r.dispatchId || !historicalRequest
@@ -88,10 +170,13 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
     execution.assertProtected(root.path, original.snapshot);
   }
   const checked = roots.validatePlan(planText, contract);
-  const verifiedFiles = execution.verifyResult(r.cwd, { execution_contract: contract, claims: checked.writes, snapshots: state.repos }, result);
-  const codeState = execution.replayState(r.cwd, contract);
+  const observedDependency = testDependencyCorrection === undefined ? null : captureTestDependency(contract);
+  const dependency = observedDependency === null ? null : reconcileSvnTestDependency({ request: r, contract, parent,
+    state, checked, correction: testDependencyCorrection, observed: observedDependency });
+  const verifiedFiles = execution.verifyResult(r.cwd, { execution_contract: contract, claims: checked.writes, snapshots: dependency?.snapshots ?? state.repos }, result);
+  const codeState = observedDependency?.codeState ?? execution.replayState(r.cwd, contract);
   if (parent.milestone_delivery && (parent.milestone_delivery.plan_sha256 !== hash(originalPlan)
-      || roots.digest(parent.milestone_delivery.code_state) !== roots.digest(codeState)
+      || !dependency && roots.digest(parent.milestone_delivery.code_state) !== roots.digest(codeState)
       || roots.digest(parent.milestone_delivery.verified_files) !== roots.digest(verifiedFiles))) fail('verification-repair-code-changed');
   if (correction) {
     // The failure is the actual capture of an earlier repair of this same parent
@@ -142,7 +227,7 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
     if (!bytes(parentFile).equals(parentBytes) || !bytes(baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES).equals(stateBytes)
         || outputBytes === null && fs.existsSync(r.resultFile) || outputBytes !== null && (!fs.existsSync(r.resultFile) || !bytes(r.resultFile).equals(outputBytes))
         || responseFile && !bytes(responseFile).equals(responseBytes) || inputFiles.some(row => hash(bytes(row.file)) !== row.sha256)
-        || roots.digest(execution.replayState(r.cwd, contract)) !== roots.digest(codeState)
+        || roots.digest(dependency ? dependency.readCodeState() : execution.replayState(r.cwd, contract)) !== roots.digest(codeState)
         || failedRepair && !bytes(failedRepair.file).equals(failedRepair.bytes)) fail('verification-repair-source-changed');
     if (parent.retained_request) require('./forge-request-retention').assertForReceipt(historicalRequest, parent);
   }
@@ -166,13 +251,14 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
   }
   const info = { schema_version: 1, kind: 'owner-criterion-verification-repair', reference, ...challenge,
     verification_seal_sha256: seal.sha256, provider_called: false, worker_budget_unchanged: true,
+    ...(dependency ? { test_dependency_correction: dependency.evidence } : {}),
     ...(correctionEvidence ? { original_verification_seal_sha256: parent.verification_seal.sha256, policy_correction: correctionEvidence } : {}) };
   const prefix = path.join(path.dirname(r.resultFile), 'forge-verification-repair-' + crypto.randomBytes(24).toString('hex'));
   const receiptFile = prefix + '.receipt.json', resultFile = prefix + '.result.json';
   for (const file of [receiptFile, resultFile]) for (const root of [owner, ...contract.code_roots.map(row => row.path)]) require('./forge-xllm').validateResultFileTarget(file, root);
   const seed = { ...structuredClone(parent), phase: 'executed', result: structuredClone(result), verification_successor: info,
     verification_seal: structuredClone(seal),
-    milestone_delivery: parent.milestone_delivery || { plan_sha256: hash(originalPlan), verified_files: verifiedFiles,
+    milestone_delivery: dependency ? { ...parent.milestone_delivery, code_state: codeState } : parent.milestone_delivery || { plan_sha256: hash(originalPlan), verified_files: verifiedFiles,
       protected_owner: baseline.protected_owner, protected_roots: baseline.protected_roots, code_state: codeState } };
   delete seed.delivery_capture;
   function assertRecord(record) {
