@@ -509,6 +509,71 @@ async function resumedNativePlans() {
   assert.strictEqual(partialReceipt.result.status, 'partial');
   assert.strictEqual(partialReceipt.pending_questions[0].status, 'pending');
   assert.deepStrictEqual(partialReceipt.artifacts, []);
+
+  for (const legacy of [false, true]) {
+    const expired = resumedNativeFixture('codex', legacy ? 'legacy-lease-expiry' : 'retained-lease-expiry');
+    const leases = require('./forge-unit-lease');
+    const key = `plan-slice/${S}`, token = expired.loopRequest.owner_token;
+    const generation = expired.request.resumedPublication.generation;
+    const task = fs.readFileSync(taskFile(expired.dir, 'T01'), 'utf8') + '\nRetained change.\n';
+    const terminal = expired.terminal({ changes: { T01: task } });
+    const beforeExpiry = hashes(planTargets(expired.dir));
+    let calls = 0;
+    const missed = await invokeNative(expired.invocation, () => {
+      calls++;
+      assert(leases.heartbeat(expired.dir, key, token, generation, { now: Date.now() - 60000, ttlMs: 1 }).ok);
+      return terminal;
+    });
+    assert.strictEqual(missed.reason_code, 'execution-resume-delivery-required');
+    assert.strictEqual(missed.provider_called, true);
+    const held = receiptOf(expired.request);
+    assert.strictEqual(held.phase, 'started');
+    assert.deepStrictEqual(hashes(planTargets(expired.dir)), beforeExpiry);
+    assert(leases.heartbeat(expired.dir, key, token, generation, { ttlMs: 120000 }).ok);
+    const receipt_bytes = fs.readFileSync(expired.request.resultFile + '.receipt.json');
+    const receipt_sha256 = crypto.createHash('sha256').update(receipt_bytes).digest('hex');
+    const retained = controller.readResumedNativePlanReturn(expired.dir, held.resumed_publication_binding, receipt_sha256);
+    assert(retained.result_sha256, 'the controller retains a returned plan independently of the started receipt');
+    assert.throws(() => controller.readResumedNativePlanReturn(expired.dir, held.resumed_publication_binding, '0'.repeat(64)),
+      error => error.code === 'execution-resume-delivery-required');
+    const beginSha = crypto.createHash('sha256').update(held.resumed_publication_binding.begin_key).digest('hex');
+    const control = require('./forge-owner-transport-window').controlRoot(expired.dir);
+    const retainedFile = path.join(control, `resumed-publication-${beginSha}-native-plan-return.json`);
+    if (process.platform !== 'win32') assert.strictEqual(fs.statSync(retainedFile).mode & 0o777, 0o600);
+    if (legacy) {
+      // Simulate the pre-retention release in this fixture only. The real
+      // native callback above provides the separate expected host observation.
+      fs.unlinkSync(retainedFile);
+      const launch = { dispatch_id: expired.request.dispatchId, receipt_sha256,
+        request_fingerprint: held.fingerprint, host_identity: 'synthetic-joined-host', arguments_sha256: 'a'.repeat(64) };
+      const observed = { dispatch_id: launch.dispatch_id, host_identity: launch.host_identity, arguments_sha256: launch.arguments_sha256,
+        result_sha256: retained.result_sha256, joined: true, provider_called: true };
+      await assert.rejects(unit.recoverResumedNativePlanReturn(expired.request, terminal,
+        { attestObservedReturn: () => ({ joined: true, provider_called: true }) }),
+      error => error.code === 'plan-native-recovery-authority-required');
+      for (const changed of [{ host_identity: 'another-host' }, { dispatch_id: 'another-dispatch' }, { result_sha256: 'b'.repeat(64) }]) {
+        await assert.rejects(unit.recoverResumedNativePlanReturn(expired.request, terminal,
+          { attestObservedReturn: () => ({ launch, terminal: { ...observed, ...changed } }) }),
+        error => error.code === 'plan-native-recovery-authority-required');
+      }
+      const recovered = await unit.recoverResumedNativePlanReturn(expired.request, terminal, {
+        attestObservedReturn(observation) {
+          assert(!Object.hasOwn(observation, 'result_sha256'));
+          return { launch, terminal: observed };
+        },
+      });
+      assert.strictEqual(recovered.status, 'done');
+      assert.strictEqual(receiptOf(expired.request).native_plan_host_observation.host_identity, 'synthetic-joined-host');
+    } else {
+      const replay = await invokeNative(expired.invocation, () => assert.fail('a retained plan must not call the host'));
+      assert.strictEqual(replay.replayed, true, JSON.stringify(replay));
+      assert.strictEqual(replay.provider_called, false);
+    }
+    assert.strictEqual(calls, 1);
+    assert.strictEqual(fs.readFileSync(taskFile(expired.dir, 'T01'), 'utf8'), task);
+    const complete = expired.loop.advance(expired.resumed.snapshot, 'complete', { ...expired.loopRequest, result: { status: 'done' } });
+    assert.strictEqual(complete.outcome, 'completed', JSON.stringify(complete));
+  }
 }
 
 async function main() {
