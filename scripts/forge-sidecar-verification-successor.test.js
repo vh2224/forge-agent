@@ -115,14 +115,94 @@ async function svnTestDependency({shared=false,historical=false}={}){
     console.log('PASS retained SVN verification with '+(multiple?'two independently repaired test dependencies':'one independently repaired test dependency')+' and unchanged worker result');
   } finally {xllm.runExecute=run;process.env=previous;f.cleanup();}
 }
+async function svnPremeasuredOutput(){
+  const lab=require('./forge-code-roots.test'), f=lab.fixture('svn'), previous={...process.env}, execute=xllm.runExecute;
+  const repair=require('./forge-sidecar-verification-repair'), activity=require('./forge-protected-owner-activity');
+  try {
+    f.owner=f.a;f.contract=roots.validateContract({...f.contract,owner:f.owner});
+    const home=path.join(f.dir,'home');fs.mkdirSync(home);
+    Object.assign(process.env,{HOME:home,USERPROFILE:home,FORGE_HOME:path.resolve(__dirname,'..')});
+    const request=require('./forge-issues-429-432.test').activityRequest(f,'codex');
+    const target=path.join(f.a,'measured.json'), staged=path.join(f.dir,'measured-before-worker.json');
+    const contents='{"diagnostics":[]}\n', contentSha=hash(contents);
+    fs.writeFileSync(staged,contents);
+    const before=new Date(Date.now()-10000);fs.utimesSync(staged,before,before);
+    request.contextFile=path.join(f.dir,'context.md');
+    fs.writeFileSync(request.contextFile,'Owner measured input before edits: '+staged+'. SHA-256 '+contentSha+'.\n');
+    const contextSha=hash(fs.readFileSync(request.contextFile));
+    const plan=fs.readFileSync(request.planFile,'utf8')
+      .replace('writes:\n',"writes:\n  - 'alpha::measured.json'\n")
+      .replace('expected_output:\n',"expected_output:\n  - 'alpha::measured.json'\n")
+      .replace("  artifacts:\n","  artifacts:\n    - path: 'alpha::measured.json'\n      provides: 'Premeasured output'\n      min_lines: 1\n");
+    const check="node -e \"process.exit(require('node:fs').existsSync('measured.json')?0:2)\"";
+    fs.writeFileSync(request.planFile,plan.replace('must_haves:','verify:\n  - '+JSON.stringify(check)+'\nmust_haves:'));
+    request.roadmapFile=path.join(f.owner,'.gsd/milestones/M001/M001-ROADMAP.md');
+    fs.writeFileSync(request.roadmapFile,'# Roadmap\n- [ ] **S01: Fixture** `depends:[]`\n');
+    request.route=require('./forge-dispatch-resolve').resolveDispatch({cwd:f.owner,unitType:'execute-task',scope:'milestone',phase:'execute',
+      milestoneId:'M001',unitId:'T01',hostRuntime:'codex',planPath:request.planFile,roadmapPath:request.roadmapFile});
+    delete request.verification.preferenceCommands;
+    request.verification.bindings.push({root_id:'alpha',criterion:{kind:'artifact',index:1},aspect:'declared-property',coverage:'structural',
+      source:{kind:'artifact',row_index:1,property:'substantive'}});
+    const claim=require('./forge-claim-gate').recordAndEvaluate({cwd:f.owner,runId:request.runId,unit:'execute-task/T01',source:'plan-writes',
+      codeDir:f.a,executionContract:request.execution_contract,paths:roots.validatePlan(fs.readFileSync(request.planFile,'utf8'),request.execution_contract).writes,
+      readyAlternatives:0,wait:false});
+    assert.equal(claim.decision,'proceed');
+    request.claim=require('./forge-runs').get(f.owner,request.runId).write_claim;
+    const leasePath=path.relative(f.owner,require('./forge-unit-lease').leaseFile(f.owner,'execute-task/T01')).replace(/\\/g,'/');
+    let workerCalls=0,leaseBefore;
+    xllm.runExecute=async options=>{
+      workerCalls++;options.onBeforeSpawn?.();leaseBefore=fs.readFileSync(path.join(f.owner,leasePath));
+      const child=activity.currentScope().spawn(process.execPath,['-e',"require('fs').writeFileSync('same.txt','after\\n')"],
+        {cwd:f.a,env:xllm.buildSidecarEnv('minimal'),windowsHide:true,stdio:'ignore'});
+      assert.equal(await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',resolve);}),0);
+      return {status:'done',summary:'fixture implemented without access to measured output',files_changed:['same.txt'],must_haves_status:[]};
+    };
+    await assert.rejects(side.runUnitSidecar(request),{code:'execution-verification-failed'});
+    const receipt=side.artifactAttemptFiles(request).receiptFile, original=fs.readFileSync(receipt), record=JSON.parse(original);
+    assert.equal(record.delivery_capture.artifacts[0].result.missing[0].path,'alpha::measured.json');
+    const anchor=repair.observePremeasuredOutput({request,output:'measured.json',assertAuthority:()=>true,
+      attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original)});
+    fs.copyFileSync(staged,target,fs.constants.COPYFILE_EXCL);
+    const reconcile=()=>activity.createOwnerReconciliation({request,hostRuntime:'codex',assertAuthority:()=>true,attestStoppedWriter:()=>true,
+      readPendingQuestions:()=>[],originalBytes:{[leasePath]:leaseBefore},
+      attestChanges:challenge=>({challenge_sha256:roots.digest(challenge),changes:challenge.changes.map(row=>{
+        assert.equal(row.path,leasePath);return {...row,kind:'same-unit-lease-clock',reference:'fixture lease'};})})});
+    const ownerReconciliation=reconcile();
+    const proof={path:'measured.json',source:fs.realpathSync.native(staged),sha256:contentSha,contextSha256:contextSha,anchor,
+      attest:facts=>({observed:facts.source_sha256===contentSha,facts_sha256:roots.digest(facts),reference:'fixture pre-edit output'})};
+    const options={request,bindings:request.verification.bindings,reference:'fixture completes measured output',assertAuthority:()=>true,
+      attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original),readPendingQuestions:()=>[],ownerReconciliation,premeasuredOutput:proof};
+    assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,path:'same.txt'}}),/proof-required/);
+    assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,sha256:'9'.repeat(64)}}),/source-unbound/);
+    assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,contextSha256:'8'.repeat(64)}}),/source-unbound/);
+    assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,attest:()=>null}}),/attestation-required/);
+    const unrelated=path.join(f.a,'other.txt');fs.writeFileSync(unrelated,'foreign');
+    assert.throws(()=>repair.create({...options,ownerReconciliation:reconcile()}),/unapproved-delta/);fs.unlinkSync(unrelated);
+    lab.command('svn',['propset','fixture-validation','changed','same.txt'],f.a);
+    try { assert.throws(()=>repair.create({...options,ownerReconciliation:reconcile()}),/unapproved-delta/); }
+    finally { lab.command('svn',['propdel','fixture-validation','same.txt'],f.a); }
+    const cap=repair.create(options), kept=successor.read(cap,request);
+    assert.equal((await side.runUnitSidecar(request,{verificationSuccessor:cap,ownerReconciliation})).status,'done');
+    const followed=JSON.parse(fs.readFileSync(kept.receiptFile,'utf8'));
+    assert.equal(followed.delivery_capture.passed,true);
+    assert.deepEqual(followed.result,record.result);
+    assert.deepEqual(followed.milestone_delivery.verified_files,record.milestone_delivery.verified_files);
+    assert.equal(followed.verification_successor.premeasured_output.source_sha256,contentSha);
+    assert.deepEqual(fs.readFileSync(receipt),original);
+    assert.equal(workerCalls,1);
+    console.log('PASS exact missing premeasured output, unchanged executor result, and original receipt');
+  } finally {xllm.runExecute=execute;process.env=previous;f.cleanup();}
+}
 async function main(){
   if(process.argv.includes('--svn-test-dependency-only'))return svnTestDependency();
+  if(process.argv.includes('--svn-measured-output-only'))return svnPremeasuredOutput();
   if(process.argv.includes('--svn-shared-test-dependency-only')){
     await svnTestDependency({shared:true,historical:true});
     return svnTestDependency({shared:true});
   }
   await svnTestDependency({shared:true,historical:true});
   await svnTestDependency({shared:true});
+  await svnPremeasuredOutput();
   const f=await require('./forge-native-recovery-delivery.test').fixture();
   const original=xllm.runExecute,previousThread=process.env.CODEX_THREAD_ID;
   try{

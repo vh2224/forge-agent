@@ -5,7 +5,8 @@
 // complete delta and protected surfaces have been independently revalidated.
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
 const roots = require('./forge-code-roots'), execution = require('./forge-task-execution');
-const records = new WeakMap(), hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const records = new WeakMap(), measuredOutputAnchors = new WeakMap();
+const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code, provider_called: false }); };
 const SHA = /^[a-f0-9]{64}$/;
 function bytes(file, limit = 16 * 1024 * 1024) {
@@ -112,6 +113,110 @@ function reconcileSvnTestDependencies({ request, contract, parent, state, checke
       return current.codeState;
     } };
 }
+// Take a strict snapshot after the original writer and gate stop and before
+// the owner copies the exact measured output.
+function observePremeasuredOutput({ request, output, assertAuthority, attestStoppedWriter } = {}) {
+  if (typeof assertAuthority !== 'function' || typeof attestStoppedWriter !== 'function')
+    fail('verification-measured-output-proof-required');
+  const canonical = require('./forge-attempt-recovery').canonicalRequest(request);
+  const side = require('./forge-unit-sidecar');
+  side.validateRecoveryRequest(canonical);
+  const contract = roots.validateContract(canonical.execution_contract, { owner: canonical.contextRoot, revalidate: true });
+  const target = roots.resolvePath(contract, { root_id: contract.primary_root_id, path: output });
+  const parentFile = side.artifactAttemptFiles(canonical).receiptFile, receipt = bytes(parentFile), parent = JSON.parse(receipt);
+  const challenge = Object.freeze({ owner: contract.owner, unit: 'execute-task/' + canonical.taskId,
+    dispatch_id: canonical.dispatchId, request_sha256: roots.digest(canonical), parent_receipt_sha256: hash(receipt) });
+  const missing = parent.delivery_capture?.artifacts?.find(row => row.root_id === target.root_id)?.result?.missing;
+  if (parent.phase !== 'executed' || parent.dispatch_id !== canonical.dispatchId || parent.delivery_capture?.passed !== false
+      || !missing?.some(row => row.path === roots.qualified(target) && row.reason === 'expected_output_missing')
+      || !side.requestMatchingReceipt(parent.fingerprint, canonical) || fs.existsSync(target.absolute))
+    fail('verification-measured-output-not-declared-missing');
+  function assertLive() {
+    if (assertAuthority(challenge) !== true || attestStoppedWriter(challenge) !== true || !bytes(parentFile).equals(receipt))
+      fail('verification-measured-output-proof-required');
+  }
+  assertLive();
+  const observed = captureTestDependency(contract);
+  if (!require('./forge-vcs').validateSvnStrictSnapshot(observed.svnState)
+      || fs.existsSync(target.absolute) || roots.digest(observed.codeState) !== roots.digest(parent.milestone_delivery?.code_state))
+    fail('verification-measured-output-unapproved-delta');
+  assertLive();
+  const cap = Object.freeze({});
+  measuredOutputAnchors.set(cap, { challenge, path: roots.qualified(target),
+    entriesSha256: observed.svnState.coverage.fingerprint, baselineSha256: observed.svnState.baseline.fingerprint });
+  return cap;
+}
+
+// A pre-measured output can be supplied by the owner without attributing it
+// to the stopped executor. The original request must identify its exact bytes.
+function reconcilePremeasuredOutput({ request, contract, parent, state, checked, proof, observed }) {
+  if (typeof proof?.attest !== 'function' || typeof proof.source !== 'string' || !path.isAbsolute(proof.source)
+      || !SHA.test(proof.sha256 ?? '') || !SHA.test(proof.contextSha256 ?? '') || contract.code_roots.length !== 1 || !request.contextFile)
+    fail('verification-measured-output-proof-required');
+  const [root] = contract.code_roots, target = roots.resolvePath(contract, { root_id: root.id, path: proof.path });
+  const qualified = roots.qualified(target), checkpoint = measuredOutputAnchors.get(proof.anchor);
+  if (!checkpoint || checkpoint.path !== qualified || checkpoint.challenge.request_sha256 !== roots.digest(request)
+      || checkpoint.challenge.parent_receipt_sha256 !== proof.parentSha256) fail('verification-measured-output-proof-required');
+  const exact = entry => roots.qualified(entry) === qualified;
+  const capture = parent.delivery_capture?.artifacts?.find(row => row.root_id === root.id)?.result;
+  if (parent.phase !== 'executed' || parent.delivery_capture?.passed !== false
+      || !checked.outputs.some(exact) || !checked.artifacts.some(exact) || !checked.writes.some(claim => roots.covers(claim, target))
+      || !capture?.missing?.some(row => row.path === qualified && row.reason === 'expected_output_missing')
+      || !capture.rows?.some(row => row.path === qualified && row.exists === false))
+    fail('verification-measured-output-not-declared-missing');
+  const validateTarget = require('./forge-xllm').validateResultFileTarget;
+  validateTarget(proof.source, contract.owner);
+  validateTarget(proof.source, root.path);
+  const source = fs.realpathSync.native(proof.source);
+  const sourceDigest = () => hash(bytes(source));
+  const context = bytes(request.contextFile), sourceInContext = source.replace(/\\/g, '/');
+  const contextText = context.toString('utf8').replace(/\\/g, '/');
+  if (!Number.isFinite(Date.parse(parent.started_at)) || fs.statSync(source).mtimeMs > Date.parse(parent.started_at)
+      || hash(context) !== proof.contextSha256 || contextText.split(sourceInContext + '. SHA-256 ' + proof.sha256 + '.').length !== 2
+      || sourceDigest() !== proof.sha256 || hash(bytes(target.absolute)) !== proof.sha256)
+    fail('verification-measured-output-source-unbound');
+
+  const prepared = state.repos.find(row => row.root_id === root.id);
+  const saved = parent.milestone_delivery?.code_state, original = saved?.find(row => row.root_id === root.id);
+  const { codeState, svnState } = observed, [current] = codeState;
+  const samePath = row => roots.key(path.resolve(root.path, row.path)) === roots.key(target.absolute);
+  if (!original || !prepared || original.pre_dirty.some(samePath) || prepared.pre_dirty.some(samePath)
+      || !require('./forge-vcs').validateSvnStrictSnapshot(prepared.svn_state)
+      || prepared.svn_state.entries.some(samePath) || prepared.svn_state.baseline.inventory.some(samePath))
+    fail('verification-measured-output-existing-before');
+  const entries = current.pre_dirty.filter(samePath);
+  if (entries.length !== 1 || entries[0].hash !== proof.sha256
+      || roots.digest([{ ...current, pre_dirty: current.pre_dirty.filter(row => !samePath(row)) }]) !== roots.digest(saved))
+    fail('verification-measured-output-unapproved-delta');
+  function assertUnversioned(measured) {
+    const entry = measured?.entries.find(samePath);
+    if (entry?.kind !== 'file' || entry.hash !== proof.sha256 || entry.status?.item !== 'unversioned'
+        || entry.status.props !== 'none' || measured.baseline.inventory.some(samePath)
+        || measured.baseline.fingerprint !== checkpoint.baselineSha256
+        || hash(JSON.stringify(measured.entries.filter(row => !samePath(row)))) !== checkpoint.entriesSha256)
+      fail('verification-measured-output-unapproved-delta');
+  }
+  assertUnversioned(svnState);
+  const facts = Object.freeze({ dispatch_id: request.dispatchId, root_id: root.id, path: target.path,
+    source_sha256: proof.sha256, context_sha256: hash(context), post_join_svn_sha256: checkpoint.entriesSha256 });
+  function observe() {
+    const value = proof.attest(facts);
+    if (value?.observed !== true || value.facts_sha256 !== roots.digest(facts) || typeof value.reference !== 'string'
+        || !value.reference.trim() || value.reference.length > 512 || /[\r\n]/.test(value.reference))
+      fail('verification-measured-output-attestation-required');
+    if (sourceDigest() !== proof.sha256 || hash(bytes(target.absolute)) !== proof.sha256)
+      fail('verification-measured-output-source-unbound');
+    return value.reference;
+  }
+  const reference = observe();
+  return { evidence: { ...facts, reference }, snapshots: state.repos.map(row => row === prepared
+    ? { ...row, pre_dirty: [...row.pre_dirty, entries[0]] } : row), readCodeState() {
+      if (observe() !== reference) fail('verification-measured-output-attestation-changed');
+      const current = captureTestDependency(contract);
+      assertUnversioned(current.svnState);
+      return current.codeState;
+    } };
+}
 // Older receipts advanced the owner's journal but missed the code view
 // when both were the same physical root. Only that journal entry can move.
 function retainedDeliveryRoots(parent, owner) {
@@ -142,12 +247,12 @@ function retainedDeliveryRoots(parent, owner) {
     fail('verification-repair-shared-owner-checkpoint-unbound');
   });
 }
-function construct({ request, bindings, reference, assertAuthority, attestStoppedWriter, readPendingQuestions, policyCorrection, testDependencyCorrection } = {}) {
+function construct({ request, bindings, reference, assertAuthority, attestStoppedWriter, readPendingQuestions, policyCorrection, testDependencyCorrection, premeasuredOutput } = {}) {
   if (![assertAuthority, attestStoppedWriter, readPendingQuestions].every(fn => typeof fn === 'function')
       || typeof reference !== 'string' || !reference.trim() || reference.length > 512 || /[\r\n]/.test(reference)) fail('verification-repair-live-adapter-required');
   const correction = policyCorrection !== undefined;
-  if (testDependencyCorrection !== undefined && correction)
-    fail('verification-test-dependency-proof-required');
+  if (testDependencyCorrection !== undefined && correction) fail('verification-test-dependency-proof-required');
+  if (premeasuredOutput !== undefined && (correction || testDependencyCorrection !== undefined)) fail('verification-measured-output-proof-required');
   if (correction && (!Buffer.isBuffer(policyCorrection?.originalPlanBytes) || typeof policyCorrection.approveCorrection !== 'function'
       || typeof policyCorrection.attestFailure !== 'function')) fail('verification-repair-correction-proof-required');
   const r = require('./forge-attempt-recovery').canonicalRequest(structuredClone(request));
@@ -157,7 +262,7 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
   side.validateRecoveryRequest(r);
   const owner = fs.realpathSync.native(r.contextRoot), contract = roots.validateContract(r.execution_contract, { owner, revalidate: true });
   const parentFile = side.artifactAttemptFiles(r).receiptFile, parentBytes = bytes(parentFile), parent = JSON.parse(parentBytes);
-  if (testDependencyCorrection !== undefined) {
+  if (testDependencyCorrection !== undefined || premeasuredOutput !== undefined) {
     const observation = Object.freeze({ owner, unit: `execute-task/${r.taskId}`, dispatch_id: r.dispatchId,
       request_sha256: roots.digest(r), parent_receipt_sha256: hash(parentBytes) });
     if (assertAuthority(observation) !== true || attestStoppedWriter(observation) !== true) fail('verification-test-dependency-proof-required');
@@ -214,13 +319,16 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
     execution.assertProtected(root.path, original.snapshot);
   }
   const checked = roots.validatePlan(planText, contract);
-  const observedDependency = testDependencyCorrection === undefined ? null : captureTestDependency(contract);
-  const dependency = observedDependency === null ? null : reconcileSvnTestDependencies({ request: r, contract, parent,
-    state, checked, correction: testDependencyCorrection, observed: observedDependency });
-  const verifiedFiles = execution.verifyResult(r.cwd, { execution_contract: contract, claims: checked.writes, snapshots: dependency?.snapshots ?? state.repos }, result);
-  const codeState = observedDependency?.codeState ?? execution.replayState(r.cwd, contract);
+  const observedSupplement = testDependencyCorrection === undefined && premeasuredOutput === undefined ? null : captureTestDependency(contract);
+  const dependency = testDependencyCorrection === undefined ? null : reconcileSvnTestDependencies({ request: r, contract, parent,
+    state, checked, correction: testDependencyCorrection, observed: observedSupplement });
+  const measured = premeasuredOutput === undefined ? null : reconcilePremeasuredOutput({ request: r, contract, parent,
+    state, checked, proof: { ...premeasuredOutput, parentSha256: hash(parentBytes) }, observed: observedSupplement });
+  const supplement = dependency || measured;
+  const verifiedFiles = execution.verifyResult(r.cwd, { execution_contract: contract, claims: checked.writes, snapshots: supplement?.snapshots ?? state.repos }, result);
+  const codeState = observedSupplement?.codeState ?? execution.replayState(r.cwd, contract);
   if (parent.milestone_delivery && (parent.milestone_delivery.plan_sha256 !== hash(originalPlan)
-      || !dependency && roots.digest(parent.milestone_delivery.code_state) !== roots.digest(codeState)
+      || !supplement && roots.digest(parent.milestone_delivery.code_state) !== roots.digest(codeState)
       || roots.digest(parent.milestone_delivery.verified_files) !== roots.digest(verifiedFiles))) fail('verification-repair-code-changed');
   if (correction) {
     // The failure is the actual capture of an earlier repair of this same parent
@@ -271,7 +379,7 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
     if (!bytes(parentFile).equals(parentBytes) || !bytes(baseline.state_file, require('./forge-attempt-recovery').RECOVERY_STATE_MAX_BYTES).equals(stateBytes)
         || outputBytes === null && fs.existsSync(r.resultFile) || outputBytes !== null && (!fs.existsSync(r.resultFile) || !bytes(r.resultFile).equals(outputBytes))
         || responseFile && !bytes(responseFile).equals(responseBytes) || inputFiles.some(row => hash(bytes(row.file)) !== row.sha256)
-        || roots.digest(dependency ? dependency.readCodeState() : execution.replayState(r.cwd, contract)) !== roots.digest(codeState)
+        || roots.digest(supplement ? supplement.readCodeState() : execution.replayState(r.cwd, contract)) !== roots.digest(codeState)
         || failedRepair && !bytes(failedRepair.file).equals(failedRepair.bytes)) fail('verification-repair-source-changed');
     if (parent.retained_request) require('./forge-request-retention').assertForReceipt(historicalRequest, parent);
   }
@@ -297,13 +405,14 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
     verification_seal_sha256: seal.sha256, provider_called: false, worker_budget_unchanged: true,
     ...(dependency?.evidence.length === 1 ? { test_dependency_correction: dependency.evidence[0] }
       : dependency ? { test_dependency_corrections: dependency.evidence } : {}),
+    ...(measured ? { premeasured_output: measured.evidence } : {}),
     ...(correctionEvidence ? { original_verification_seal_sha256: parent.verification_seal.sha256, policy_correction: correctionEvidence } : {}) };
   const prefix = path.join(path.dirname(r.resultFile), 'forge-verification-repair-' + crypto.randomBytes(24).toString('hex'));
   const receiptFile = prefix + '.receipt.json', resultFile = prefix + '.result.json';
   for (const file of [receiptFile, resultFile]) for (const root of [owner, ...contract.code_roots.map(row => row.path)]) require('./forge-xllm').validateResultFileTarget(file, root);
   const milestoneDelivery = parent.milestone_delivery ? {
     ...parent.milestone_delivery, protected_roots: retainedDeliveryRoots(parent, owner),
-    ...(dependency ? { code_state: codeState } : {}),
+    ...(supplement ? { code_state: codeState } : {}),
   } : { plan_sha256: hash(originalPlan), verified_files: verifiedFiles,
     protected_owner: baseline.protected_owner, protected_roots: baseline.protected_roots, code_state: codeState };
   const seed = { ...structuredClone(parent), phase: 'executed', result: structuredClone(result), verification_successor: info,
@@ -331,4 +440,4 @@ function read(handle, request) {
       held.used = true; fs.writeFileSync(held.receiptFile, JSON.stringify(held.seed, null, 2) + '\n', { flag: 'wx', mode: 0o600 }); },
   };
 }
-module.exports = { create, read };
+module.exports = { create, read, observePremeasuredOutput };
