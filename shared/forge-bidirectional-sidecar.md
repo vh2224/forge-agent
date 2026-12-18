@@ -659,6 +659,14 @@ must match at admission and launch. One publisher owns that BEGIN. Its exact
 ready receipt and current artifact readback supply the evidence for the usual
 controller complete command and snapshot.
 
+Use the same physical system temporary directory for the resumed BEGIN, its
+publisher and controller completion. Forge refuses a different directory before
+dispatch with `execution-resume-publisher-custody-changed`. An older BEGIN can
+verify its authenticated publisher evidence in the original directory. If it
+lacks both a custody binding and existing publisher evidence, Forge refuses to
+start a new publisher with `execution-resume-publisher-custody-unbound` until
+the owner reconciles that BEGIN.
+
 Fallback remains a parent decision under the canonical retry policy: recover
 the failed attempt, resolve the next explicitly permitted chain member and emit
 `worker-engine-fallback` before dispatch. This adapter never falls back. Missing
@@ -693,15 +701,41 @@ attribution), a `resultFile` outside both roots and the operator's
 divergent one (`review-fix-claim-mismatch`), refuses claim targets that resolve
 through links or outside CODE_DIR, snapshots the REVIEW.md files and the
 surgical-reset state, then writes the `started` receipt and runs
-`forge-xllm.runFix` (the execute safety core). A failure after the snapshot is
-reset surgically (pre-dirty overlap → nothing reset, `operator-required`) and
-the items are deferred. Success writes a `ready` receipt (`kind: review-fix`,
+`forge-xllm.runFix` (the execute safety core). Failure defers the items. The
+adapter surgically resets eligible attempts and refuses reset on overlap with
+pre-existing changes. Success writes a `ready` receipt (`kind: review-fix`,
 identity, verified-file hashes) **before** any commit or REVIEW.md write; the
 parent then commits only in git with `auto_commit:true` (exactly the verified
 paths, `Forge-Dispatch-Id` trailer, reconciliation checked against paths and
 hashes) and publishes per-R# lines idempotently. Replay of `ready` never calls a
 provider; a concurrent change of the verified files or of the REVIEW.md refuses
 publication (`review-fix-concurrent-change` / `review-fix-review-conflict`).
+
+For a returned partial or blocked fix in a single SVN checkout, the adapter
+records `partial_patch.status: unsupported-svn-tree-preserved` and
+`reset.reason_code: partial-patch-svn-unsupported-preserved`. The partial patch
+archive supports Git only. The SVN working copy stays in place with
+`recovery: operator-required`.
+
+When the original attempt has a sealed SVN baseline and a retained response,
+`owner_verification.disposition: verify-preserved-svn-changes` identifies a
+pending verification step for the owner. Confirm the original writer and its
+children have stopped, and that the original claim generation is still held
+over the physical checkout. Verify the original reset-state and returned-response
+files against `review_fix_prelaunch.reset_sha256` and `returned_response.sha256`
+in the failed receipt. Compare the checkout to the original `state.svn_state`
+using `forge-vcs.postChanges(cwd, state.svn_state, { vcs: 'svn', strict: true })`.
+Require a successful comparison at the original coverage and verify that every
+reported change is within the held claim. The comparison covers the paths in
+the original SVN snapshot. Inspect the affected files and properties, then run
+only the independently authorized verification commands in that checkout. Record
+actual check results separately from the failed attempt and retain its receipt
+and evidence. If any binding or observation fails, preserve the working copy and
+leave the verification pending.
+The disposition carries no authorization for replay, reset, commit, or delivery.
+An older SVN receipt with `partial-patch-unavailable-preserved` can follow this
+procedure when the same original evidence is available.
+
 **Limits:** the per-root sandbox is not a per-file fence — scope is guaranteed
 by pre-spawn checks plus post-run detection and surgical reset, not by
 preventing transient writes. agy (and any unknown engine) keeps

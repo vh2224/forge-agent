@@ -1,6 +1,7 @@
 'use strict';
 // Genuine canonical owner family plus explicitly labeled private DATA call-count checks; DATA grants no LIVE capability.
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),crypto=require('node:crypto');
+const PORTUGUESE_SECURITY_SCOPE='Obrigar criptografia para a assinatura e bloquear a confirmação quando indisponível.';
 function createOwnerFixture({root=null,legacy=false,workflow='M901',mode='step',securityScope=false,primaryVcs='git'}={}){
  if(root){root=fs.realpathSync.native(root);for(const key of ['HOME','USERPROFILE','CODEX_HOME','CLAUDE_CONFIG_DIR']){const rel=path.relative(root,path.resolve(process.env[key]||''));if(!rel||rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel))throw Error('fixture homes must be isolated before Forge imports');}}
  const controller=require('./forge-unit-controller'),runs=require('./forge-runs'),claims=require('./forge-write-claim'),lab=require('./forge-code-roots.test');
@@ -13,7 +14,8 @@ function createOwnerFixture({root=null,legacy=false,workflow='M901',mode='step',
  f={dir,owner,a,b,contract,cleanup(){assert.equal(path.dirname(fs.realpathSync.native(dir)),root);assert(!fs.lstatSync(dir).isSymbolicLink());assert.equal(fs.readFileSync(path.join(dir,'OWNED'),'utf8'),mark);fs.rmSync(dir,{recursive:true,force:true});}};
  }
  const milestone='M901',slice='S01',task='T01',base=path.join(f.owner,'.gsd/milestones',milestone,'slices',slice),planFile=path.join(base,'tasks',task,task+'-PLAN.md');
- const plan=lab.plan(f.contract).replace('id: T-roots','id: T01').replace('effort: medium','effort: high').replace('must_haves:',"verify:\n  - node check.cjs\nmust_haves:")+(securityScope?'\nFixture security scope: sessionToken.\n':'');
+ let plan=lab.plan(f.contract).replace('id: T-roots','id: T01').replace('effort: medium','effort: high').replace('must_haves:',"verify:\n  - node check.cjs\nmust_haves:");
+ if(securityScope)plan=plan.replace('id: T01\n','id: T01\ndomain: security\n')+'\n'+PORTUGUESE_SECURITY_SCOPE+'\n';
  put(planFile,plan);put(planFile.replace('-PLAN.md','-PLAN-GATE.md'),'status: approved\nplan_sha256: '+crypto.createHash('sha256').update(plan).digest('hex')+'\n');
  const securityFile=planFile.replace('-PLAN.md','-SECURITY.md'),securitySpec=fs.readFileSync(path.join(__dirname,'../shared/forge-dispatch.md'),'utf8'),
    securityScan=require('./forge-native-host-request').scanSecurityPlan(plan,securitySpec);
@@ -288,10 +290,27 @@ try{
   assert.deepEqual(request.assertOwnerContext(context),one,'failed pending brand/options cannot replace initial authority');
  }finally{f.cleanup();}
  const securitySpec=fs.readFileSync(path.join(source,'shared/forge-dispatch.md'),'utf8');
- assert.equal(request.scanSecurityPlan('Neutral fixture scope.',securitySpec).required,false);
- assert.equal(request.scanSecurityPlan('Fixture scope: sessionToken.',securitySpec).required,true);
+ const scanSecurity=plan=>{
+  const {required,hits,suppressed}=request.scanSecurityPlan(plan,securitySpec);
+  return {required,hits,suppressed};
+ };
+ for(const plan of [PORTUGUESE_SECURITY_SCOPE,'---\ndomain: backend\n---\n'+PORTUGUESE_SECURITY_SCOPE,
+  '---\nnotes:\n  domain: security\n---\n'+PORTUGUESE_SECURITY_SCOPE,'---\ndomain: [security]\n---\n'+PORTUGUESE_SECURITY_SCOPE,
+  '---\ndomain: security-research\n---\n'+PORTUGUESE_SECURITY_SCOPE,'---\nid: T01\n---\ndomain: security\n'+PORTUGUESE_SECURITY_SCOPE]){
+  assert.deepEqual(scanSecurity(plan),{required:false,hits:0,suppressed:0});
+ }
+ for(const declaration of ['---\ndomain: security\n---\n','\uFEFF---\r\ndomain: security # declared scope\r\n---\r\n',
+  '---\ndomain: "security"\n---\n',"---\ndomain: 'security'\n---\n"]){
+  assert.deepEqual(scanSecurity(declaration+PORTUGUESE_SECURITY_SCOPE),{required:true,hits:0,suppressed:0});
+ }
+ code('security-domain-ambiguous',()=>scanSecurity('---\ndomain: backend\ndomain: security\n---\n'+PORTUGUESE_SECURITY_SCOPE));
+ assert.deepEqual(scanSecurity('---\ndomain: backend\n---\nRequire crypto for the signature.'),{required:true,hits:1,suppressed:0});
+ assert.deepEqual(scanSecurity('Fixture scope: sessionToken.'),{required:true,hits:2,suppressed:0});
+ assert.deepEqual(scanSecurity('Record output tokens.'),{required:false,hits:1,suppressed:1});
+ assert.deepEqual(scanSecurity('---\ndomain: security\n---\nRecord output tokens.'),{required:true,hits:1,suppressed:1});
  const sensitive=fixture({securityScope:true});try{
-  assert.equal(sensitive.securityScan.required,true,'literal scope is scanned in the actual owner plan');
+  assert.equal(sensitive.securityScan.required,true,'explicit domain is scanned in the actual owner plan');
+  assert.equal(sensitive.securityScan.hits,0,'Portuguese fixture does not depend on an English keyword');
   const checklist=fs.readFileSync(sensitive.securityFile),context=request.buildOwnerContext(sensitive.input);
   assert.equal(request.assertOwnerContext(context).gates.security,'passed');
   assert.equal(request.assertOwnerContext(context).input_hashes.security,sensitive.securitySha256);

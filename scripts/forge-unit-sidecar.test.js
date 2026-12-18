@@ -1,6 +1,6 @@
 'use strict';
 // A selector runs exactly one recovery scenario; no arguments retain full coverage.
-const scenarioSelectors = ['--review-fix-admission', '--owner-event-batch', '--milestone-auto-gate', '--review-fix-recovery', '--review-fix-svn-interruption', '--delivery-publication-limits', '--recovery-contracts', '--pre-spawn-sidecar', '--pre-spawn-native', '--no-progress-event', '--owner-event-reconcile', '--ceiling-route', '--claude-session', '--claude-resume', '--liveness-heartbeat', '--memory-evidence'];
+const scenarioSelectors = ['--review-fix-admission', '--owner-event-batch', '--milestone-auto-gate', '--review-fix-recovery', '--review-fix-svn-interruption', '--review-fix-svn-partial', '--delivery-publication-limits', '--recovery-contracts', '--pre-spawn-sidecar', '--pre-spawn-native', '--no-progress-event', '--owner-event-reconcile', '--ceiling-route', '--claude-session', '--claude-resume', '--liveness-heartbeat', '--memory-evidence'];
 const scenarioArgs = process.argv.slice(2);
 if (scenarioArgs.length > 1 || (scenarioArgs.length === 1 && !scenarioSelectors.includes(scenarioArgs[0]))) {
   console.error(`Usage: node forge-unit-sidecar.test.js [${scenarioSelectors.join('|')}]`);
@@ -2117,6 +2117,7 @@ async function reviewFixRecoveryContracts(standalone=false,contractBearing=false
     assert.strictEqual(collisionReceipt.failure.reset.verified, false);
     assert.strictEqual(collisionReceipt.failure.reset.reason_code, 'partial-patch-unavailable-preserved');
     assert.strictEqual(collisionReceipt.failure.recovery, 'operator-required');
+    assert.strictEqual(collisionReceipt.failure.owner_verification, undefined);
     assert.strictEqual(fs.readFileSync(path.join(lab.a, 'same.txt'), 'utf8'), 'partial worker\n');
     assert.strictEqual(fs.readFileSync(collisionRequest.resultFile + '.partial-patch.json', 'utf8'), 'existing evidence');
     // Explicit fixture reconciliation; production leaves the authored tree intact.
@@ -2302,7 +2303,7 @@ async function reviewFixSvnScopedState() {
   } finally { xllm.runFix = originalRunFix; vcs.captureDirty = originalCapture; lab.cleanup(); }
 }
 
-async function reviewFixSvnInterruptedRecovery(profile = 'legacy') {
+async function reviewFixSvnRecovery(profile = 'legacy') {
   const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
   const recovery = require('./forge-attempt-recovery'), roots = require('./forge-code-roots'), runs = require('./forge-runs');
   const xllm = require('./forge-xllm'), originalRunFix = xllm.runFix;
@@ -2310,7 +2311,7 @@ async function reviewFixSvnInterruptedRecovery(profile = 'legacy') {
   const launched = profile.startsWith('launch-'), prelaunch = profile.startsWith('pre-launch'), whole = profile.endsWith('-whole');
   if (whole && process.platform !== 'win32') return;
   if (!require('./forge-svn-lab').hasSvnToolchain()) {
-    console.log('SKIP interrupted review-fix SVN diagnostics: svn and svnadmin are required'); return;
+    console.log('SKIP review-fix SVN dispositions: svn and svnadmin are required'); return;
   }
   const lab = require('./forge-code-roots.test').fixture('svn');
   let privateChannel, successorChannel, reservationMarker;
@@ -2336,6 +2337,52 @@ async function reviewFixSvnInterruptedRecovery(profile = 'legacy') {
     fs.writeFileSync(operatorFile, 'preexisting local work\n');
     const command = require('./forge-code-roots.test').command;
     if (profile !== 'legacy') command('svn', ['propset', 'forge:fixture', 'original', 'same.txt'], lab.a);
+    if (profile === 'partial') {
+      const receiptFile = request.resultFile + '.receipt.json';
+      let baselineBytes, launchBytes, calls = 0;
+      xllm.runFix = async options => {
+        calls += 1;
+        const started = JSON.parse(fs.readFileSync(receiptFile));
+        privateChannel = started.review_fix_prelaunch.channel_file;
+        options.onBeforeSpawn();
+        launchBytes = fs.readFileSync(privateChannel);
+        baselineBytes = fs.readFileSync(started.reset_state_file);
+        fs.writeFileSync(path.join(lab.a, 'same.txt'), 'partial worker\n');
+        command('svn', ['propset', 'forge:fixture', 'partial', 'same.txt'], lab.a);
+        return { status: 'partial', summary: 'Verification still required', items: [{ r: 'R1', outcome: 'failed',
+          note: 'Verification command requires approval' }], files_changed: [{ path: 'same.txt', status: 'M' }] };
+      };
+      await assert.rejects(sidecar.runUnitSidecar(request), { code: 'review-fix-worker-partial' });
+      const receiptBytes = fs.readFileSync(receiptFile), receipt = JSON.parse(receiptBytes);
+      const returned = fs.readFileSync(request.resultFile + '.returned.json');
+      assert.strictEqual(receipt.phase, 'failed');
+      assert.strictEqual(receipt.failure.provider_called, true);
+      assert.strictEqual(receipt.failure.recovery, 'operator-required');
+      assert.deepStrictEqual(receipt.failure.owner_verification, { disposition: 'verify-preserved-svn-changes', status: 'pending' });
+      assert.deepStrictEqual(receipt.failure.partial_patch, { schema_version: 1, status: 'unsupported-svn-tree-preserved', complete: false });
+      assert.deepStrictEqual(receipt.failure.reset, { verified: false, reason_code: 'partial-patch-svn-unsupported-preserved',
+        restored: 0, removed: 0, overlap: [] });
+      assert.deepStrictEqual(JSON.parse(fs.readFileSync(request.resultFile)), receipt.failure);
+      assert.strictEqual(receipt.returned_response.sha256, roots.digest(returned));
+      assert.strictEqual(JSON.parse(returned).result.status, 'partial');
+      assert.strictEqual(receipt.review_fix_prelaunch.reset_sha256, roots.digest(baselineBytes));
+      assert.deepStrictEqual(fs.readFileSync(receipt.reset_state_file), baselineBytes);
+      const svn = require('./forge-vcs').postChanges(lab.a, JSON.parse(baselineBytes).svn_state, { vcs: 'svn', strict: true });
+      assert.strictEqual(svn.ok, true, svn.error);
+      assert.deepStrictEqual(svn.entries.map(entry => entry.path), request.reviewFix.claimPaths);
+      assert.strictEqual(fs.readFileSync(path.join(lab.a, 'same.txt'), 'utf8'), 'partial worker\n');
+      assert.strictEqual(command('svn', ['propget', 'forge:fixture', 'same.txt'], lab.a).trim(), 'partial');
+      assert.strictEqual(fs.readFileSync(operatorFile, 'utf8'), 'preexisting local work\n');
+      assert(!fs.existsSync(request.resultFile + '.partial-patch.json'));
+      assert.deepStrictEqual(runs.get(lab.owner, runId).write_claim, claim);
+      assert.throws(() => sidecar.reconcileLegacyReviewFix(request, receipt, contract), { code: 'review-fix-recovery-reset-unverified' });
+      await assert.rejects(sidecar.runUnitSidecar(request), { code: 'review-fix-worker-partial' });
+      assert.deepStrictEqual(fs.readFileSync(receiptFile), receiptBytes);
+      assert.deepStrictEqual(fs.readFileSync(privateChannel), launchBytes);
+      assert.strictEqual(calls, 1);
+      console.log('PASS partial SVN review-fix: pending owner verification with original receipt, delta, claim and baseline preserved');
+      return;
+    }
     const runProducer = cutoff => require('node:child_process').spawnSync(process.execPath, ['-e', `
       const fs = require('node:fs');
       const request = JSON.parse(fs.readFileSync(0, 'utf8'));
@@ -2859,8 +2906,9 @@ async function runScenarios() {
     if (!selectedScenario || selectedScenario === '--review-fix-recovery') {for(const standalone of [false,true])for(const contractBearing of [false,true])await reviewFixRecoveryContracts(standalone,contractBearing);
       await reviewFixRecoveryContracts(false,true,true); await reviewFixSvnScopedState();}
     if (!selectedScenario || ['--review-fix-recovery', '--review-fix-svn-interruption'].includes(selectedScenario)) {
-      for (const profile of ['legacy', 'pre-launch', 'launch-scoped', 'launch-whole', 'pre-launch-whole']) await reviewFixSvnInterruptedRecovery(profile);
+      for (const profile of ['legacy', 'pre-launch', 'launch-scoped', 'launch-whole', 'pre-launch-whole']) await reviewFixSvnRecovery(profile);
     }
+    if (!selectedScenario || selectedScenario === '--review-fix-svn-partial') await reviewFixSvnRecovery('partial');
     if (!selectedScenario || selectedScenario === '--delivery-publication-limits') await deliveryPublicationLimits();
     if (!selectedScenario || selectedScenario === '--recovery-contracts') await recoveryContracts();
     if (!selectedScenario || selectedScenario === '--pre-spawn-sidecar') await preSpawnRecoveryContracts();

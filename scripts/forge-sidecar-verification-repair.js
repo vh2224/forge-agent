@@ -639,10 +639,11 @@ function construct({ request, bindings, reference, assertAuthority, attestStoppe
     bindings: declared, receiptFile, resultFile, seed, used: false });
   return handle;
 }
-function read(handle, request) {
+function read(handle, request, record) {
   const held = records.get(handle);
   if (!held || roots.digest(require('./forge-attempt-recovery').canonicalRequest(request)) !== held.requestHash) fail('verification-successor-capability-required');
-  held.check();
+  if (record === undefined) held.check();
+  else held.assertRecord(record);
   return { check: held.check, assertRecord: held.assertRecord, seal: structuredClone(held.seal), info: structuredClone(held.info),
     historicalFingerprint: held.seed.fingerprint, historicalRequest: structuredClone(held.historicalRequest),
     bindings: structuredClone(held.bindings), receiptFile: held.receiptFile, resultFile: held.resultFile,

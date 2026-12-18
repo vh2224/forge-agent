@@ -3,7 +3,7 @@ const assert=require('node:assert/strict'),fs=require('fs'),path=require('path')
 const side=require('./forge-unit-sidecar'),successor=require('./forge-sidecar-verification-successor');
 const roots=require('./forge-code-roots'),xllm=require('./forge-xllm');
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
-async function svnTestDependency({shared=false,historical=false}={}){
+async function svnTestDependency({shared=false,historical=false,publicationDrift=false}={}){
   const lab=require('./forge-code-roots.test'), f=lab.fixture('svn'), previous={...process.env}, run=xllm.runExecute;
   if(shared) { f.owner=f.a; f.contract=roots.validateContract({ ...f.contract, owner:f.owner }); }
   const repair=require('./forge-sidecar-verification-repair'), activity=require('./forge-protected-owner-activity');
@@ -79,8 +79,9 @@ async function svnTestDependency({shared=false,historical=false}={}){
         assert.equal(row.path,leasePath);return {...row,kind:'same-unit-lease-clock',reference:'fixture captured lease'};
       })})});
     const ownerReconciliation=reconcileOwner();
+    let publishing = false, publicationChecks = 0;
     const options={request,bindings:request.verification.bindings,reference:'fixture verified test dependency',
-      assertAuthority:()=>true,attestStoppedWriter:challenge=>challenge?.dispatch_id===request.dispatchId
+      assertAuthority:()=>{ if (publishing) publicationChecks++; return true; },attestStoppedWriter:challenge=>challenge?.dispatch_id===request.dispatchId
         &&challenge.parent_receipt_sha256===hash(original),readPendingQuestions:()=>[],testDependencyCorrection:corrections,ownerReconciliation};
     assert.throws(()=>repair.create({...options,testDependencyCorrection:undefined}),/execution-outside-claim/);
     const unattested={...correction,attest:()=>null};
@@ -116,7 +117,37 @@ async function svnTestDependency({shared=false,historical=false}={}){
       } finally { fs.writeFileSync(receipt,original); }
     }
     const handle=repair.create(options),view=successor.read(handle,request);
-    assert.equal((await side.runUnitSidecar(request,{verificationSuccessor:handle,ownerReconciliation})).status,'done');
+    const summary = side.target(f.owner, side.locations(request).delivery.output);
+    const summaryBefore = fs.existsSync(summary) ? fs.readFileSync(summary) : null;
+    const originalOutput = fs.readFileSync(request.resultFile);
+    let driftObserved = false;
+    const reconciliation = require('./forge-artifact-reconciliation');
+    const withOwnerLock = reconciliation.withOwnerLock;
+    if (publicationDrift) reconciliation.withOwnerLock = (root, operation, lock) => withOwnerLock(root, () => {
+      if (publishing && !driftObserved) {
+        lab.command('svn', ['propset', 'fixture-publication-drift', 'new', 'same.txt'], f.a);
+        driftObserved = true;
+      }
+      return operation();
+    }, lock);
+    try {
+      const delivery = side.runUnitSidecar(request, { verificationSuccessor: handle, ownerReconciliation,
+        onPhase: ({ phase }) => { if (phase === 'publishing') publishing = true; } });
+      if (publicationDrift) {
+        await assert.rejects(delivery, { code: 'verification-test-dependency-unapproved-delta' });
+        assert.equal(driftObserved, true);
+        assert.equal(publicationChecks, 2, 'the first locked check refused before projecting owner expectations');
+        assert.deepEqual(fs.existsSync(summary) ? fs.readFileSync(summary) : null, summaryBefore);
+        assert.deepEqual(fs.readFileSync(request.resultFile), originalOutput);
+        assert.deepEqual(fs.readFileSync(receipt), original);
+        assert.equal(calls, 1);
+        console.log('PASS retained SVN verification refused fresh property drift under the publication lock');
+        return;
+      }
+      assert.equal((await delivery).status, 'done');
+    } finally { reconciliation.withOwnerLock = withOwnerLock; }
+    console.log(`Retained SVN repair checks during publication: ${publicationChecks}`);
+    assert.equal(publicationChecks, 3);
     const ready=JSON.parse(fs.readFileSync(view.receiptFile));
     assert.equal(ready.delivery_capture.passed,true);assert.deepEqual(ready.result,record.result);
     assert.deepEqual(ready.milestone_delivery.verified_files,record.milestone_delivery.verified_files);
@@ -328,6 +359,7 @@ async function svnPremeasuredOutput({watcher=false,advance=false}={}){
 }
 async function main(){
   if(process.argv.includes('--svn-test-dependency-only'))return svnTestDependency();
+  if(process.argv.includes('--svn-publication-drift-only'))return svnTestDependency({publicationDrift:true});
   if(process.argv.includes('--svn-measured-output-only'))return svnPremeasuredOutput();
   if(process.argv.includes('--svn-measured-cache-only'))return svnPremeasuredOutput({watcher:true});
   if(process.argv.includes('--svn-measured-base-only'))return svnPremeasuredOutput({watcher:true,advance:true});
@@ -337,6 +369,7 @@ async function main(){
   }
   await svnTestDependency({shared:true,historical:true});
   await svnTestDependency({shared:true});
+  await svnTestDependency({publicationDrift:true});
   await svnPremeasuredOutput();
   await svnPremeasuredOutput({watcher:true});
   await svnPremeasuredOutput({watcher:true,advance:true});

@@ -1274,11 +1274,29 @@ function observeResumedPublication(cwd, milestone, unit, slice) {
 function missingResumedPublication() {
   throw new ControllerError('execution-resume-delivery-required', 'fresh begin-bound owner publication required');
 }
-function publisherRecordFile(cwd, beginKey, kind = 'published') {
+function publisherTempIdentity() {
+  const temp = fs.realpathSync.native(require('os').tmpdir());
+  return sha(require('./forge-code-roots').key(temp));
+}
+function assertPublisherTempCustody(begin) {
+  const expected = begin.resumed_pause?.publisher_temp_sha256;
+  if (expected !== undefined && expected !== publisherTempIdentity()) {
+    throw new ControllerError('execution-resume-publisher-custody-changed', 'use the temporary root of the resumed BEGIN');
+  }
+}
+function requireBoundPublisherTemp(begin) {
+  // An archived BEGIN can still verify existing publisher evidence. With no
+  // recorded TEMP identity it cannot establish fresh custody after upgrade.
+  if (begin.resumed_pause.publisher_temp_sha256 === undefined) {
+    throw new ControllerError('execution-resume-publisher-custody-unbound', 'reconcile the old BEGIN before opening fresh publisher custody');
+  }
+}
+function publisherRecordFile(cwd, begin, kind = 'published') {
+  assertPublisherTempCustody(begin);
   const root = require('./forge-owner-transport-window').controlRoot(cwd);
   const stat = fs.lstatSync(root);
   if (!stat.isDirectory() || stat.isSymbolicLink()) missingResumedPublication();
-  return path.join(fs.realpathSync.native(root), `resumed-publication-${sha(beginKey)}-${kind}.json`);
+  return path.join(fs.realpathSync.native(root), `resumed-publication-${sha(begin.idempotency_key)}-${kind}.json`);
 }
 function readPublisherRecord(file, maxBytes = 256 * 1024) {
   let stat;
@@ -1307,7 +1325,9 @@ function activePublicationBegin(cwd, unit) {
 }
 function withActiveResumedPublisher(cwd, input, operation) {
   const unit = unitFromRequest({ unit: input.unit });
-  if (input.selected_begin === undefined && !activePublicationBegin(cwd, unit.key)) return null;
+  const active = activePublicationBegin(cwd, unit.key);
+  if (input.selected_begin === undefined && !active) return null;
+  if (active) assertPublisherTempCustody(active.begin);
   return require('./forge-owner-transport-window').withMutation(cwd, () => {
     const current = activePublicationBegin(cwd, unit.key);
     if (!current) missingResumedPublication();
@@ -1326,15 +1346,17 @@ function withActiveResumedPublisher(cwd, input, operation) {
 }
 function validateResumedPublisher(cwd, input) {
   return withActiveResumedPublisher(cwd, input, (begin, binding) => {
-    const started = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key, 'started'));
+    const started = readPublisherRecord(publisherRecordFile(cwd, begin, 'started'));
+    if (!started) requireBoundPublisherTemp(begin);
     if (started && sha(started.binding) !== sha(binding)) missingResumedPublication();
     return binding;
   });
 }
 function registerResumedPublisher(cwd, input, receipt) {
   return withActiveResumedPublisher(cwd, input, (begin, binding) => {
-    const file = publisherRecordFile(cwd, begin.idempotency_key, 'started');
-    const published = publisherRecordFile(cwd, begin.idempotency_key);
+    requireBoundPublisherTemp(begin);
+    const file = publisherRecordFile(cwd, begin, 'started');
+    const published = publisherRecordFile(cwd, begin);
     if (readPublisherRecord(file) || readPublisherRecord(published)) missingResumedPublication();
     if (receipt && input.source !== 'artifact-receipt') missingResumedPublication();
     const before = input.source === 'supervised-native'
@@ -1377,8 +1399,8 @@ function inspectResumedPublisher(cwd, binding, requireActiveLease = true) {
   if (!lease || lease.request_id !== begin.idempotency_key || lease.generation !== begin.lease_generation
       || ownerDigest(lease.owner_token) !== begin.owner_digest
       || requireActiveLease && forgeLease.observe(cwd, begin.unit.key).reason !== 'lease-active') missingResumedPublication();
-  const start = readPublisherRecord(publisherRecordFile(cwd, binding.begin_key, 'started'));
-  const done = readPublisherRecord(publisherRecordFile(cwd, binding.begin_key));
+  const start = readPublisherRecord(publisherRecordFile(cwd, begin, 'started'));
+  const done = readPublisherRecord(publisherRecordFile(cwd, begin));
   if (!start || sha(start.binding) !== sha(binding) || done && sha(done.binding) !== sha(binding)) missingResumedPublication();
   return { begin, start, done };
 }
@@ -1393,7 +1415,7 @@ function retainResumedNativePlanReturn(cwd, binding, returned, authority) {
     if (done || begin.unit.type !== 'plan-slice' || binding.source !== 'artifact-receipt'
         || !/^[a-f0-9]{64}$/.test(returned?.receipt_sha256) || !/^[a-f0-9]{64}$/.test(returned?.result_sha256)
         || sha(returned.result) !== returned.result_sha256) missingResumedPublication();
-    const file = publisherRecordFile(cwd, begin.idempotency_key, 'native-plan-return');
+    const file = publisherRecordFile(cwd, begin, 'native-plan-return');
     const saved = readPublisherRecord(file, MAX_RESUMED_PLAN_RETURN_BYTES);
     const record = { binding, returned };
     if (saved && sha(saved) !== sha(record)) missingResumedPublication();
@@ -1408,7 +1430,7 @@ function retainResumedNativePlanReturn(cwd, binding, returned, authority) {
 function readResumedNativePlanReturn(cwd, binding, startedReceiptSha256) {
   const { begin } = assertResumedPublisher(cwd, binding);
   if (begin.unit.type !== 'plan-slice' || binding.source !== 'artifact-receipt') missingResumedPublication();
-  const saved = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key, 'native-plan-return'), MAX_RESUMED_PLAN_RETURN_BYTES);
+  const saved = readPublisherRecord(publisherRecordFile(cwd, begin, 'native-plan-return'), MAX_RESUMED_PLAN_RETURN_BYTES);
   if (!saved) return null;
   const returned = saved.returned;
   if (sha(saved.binding) !== sha(binding) || !/^[a-f0-9]{64}$/.test(returned?.receipt_sha256)
@@ -1438,16 +1460,16 @@ function sealResumedPublisher(cwd, binding, terminalChecksum, authoredArtifacts)
     })) missingResumedPublication();
     const proof = { binding, terminal_sha256: terminalChecksum, artifacts };
     if (done && sha(done) !== sha(proof)) missingResumedPublication();
-    if (!done) writeAtomic(publisherRecordFile(cwd, begin.idempotency_key), proof, false);
+    if (!done) writeAtomic(publisherRecordFile(cwd, begin), proof, false);
   });
 }
 function proveResumedPublication(cwd, begin) {
   const origin = resumedPauseOrigin(cwd, begin);
   if (origin?.kind !== 'dispatch' || origin.begin.resumed_pause && !origin.begin.resumed_pause.publication_required) missingResumedPublication();
-  const proof = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key));
+  const proof = readPublisherRecord(publisherRecordFile(cwd, begin));
   if (!proof?.binding || sha(proof.binding) !== sha(publisherBinding(cwd, begin, proof.binding.dispatch_id,
     proof.binding.source, proof.binding.fingerprint)) || !/^[a-f0-9]{64}$/.test(proof.terminal_sha256)) missingResumedPublication();
-  const start = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key, 'started'));
+  const start = readPublisherRecord(publisherRecordFile(cwd, begin, 'started'));
   const { artifacts } = readResumedArtifactHashes(cwd, begin);
   if (!start || sha(start.binding) !== sha(proof.binding) || sha(artifacts) !== sha(proof.artifacts)) missingResumedPublication();
   return { begin_key: begin.idempotency_key, begin_checksum: sha(begin), dispatch_id: proof.binding.dispatch_id,
@@ -1469,7 +1491,7 @@ function resumedPause(cwd, input, unit, options) {
     && (!origin.begin.resumed_pause || origin.begin.resumed_pause.publication_required);
   return { key: paused.idempotency_key, checksum: sha(paused),
     begin_key: origin.begin.idempotency_key, begin_checksum: sha(origin.begin),
-    ...(observesPublication ? { publication_required: true } : {}),
+    ...(observesPublication ? { publication_required: true, publisher_temp_sha256: publisherTempIdentity() } : {}),
     pending_questions: origin.kind === 'partial' ? partialQuestions(cwd, paused, options) : [] };
 }
 function validatePausedEntry(cwd, begin, options) {
@@ -2270,8 +2292,8 @@ function transitionInside(cwd, request, options, verifiedPartial = false) {
       throw new ControllerError('unit-identity-mismatch', 'completion differs from the resumed begin');
     }
     if (success) resumedPublication = proveResumedPublication(cwd, resumedBegin);
-    else if (!verifiedPartial && readPublisherRecord(publisherRecordFile(cwd, resumedBegin.idempotency_key, 'started'))) {
-      if (!readPublisherRecord(publisherRecordFile(cwd, resumedBegin.idempotency_key))) {
+    else if (!verifiedPartial && readPublisherRecord(publisherRecordFile(cwd, resumedBegin, 'started'))) {
+      if (!readPublisherRecord(publisherRecordFile(cwd, resumedBegin))) {
         throw new ControllerError('resumed-publisher-unsettled', 'the registered publisher requires measured reconciliation');
       }
       proveResumedPublication(cwd, resumedBegin);

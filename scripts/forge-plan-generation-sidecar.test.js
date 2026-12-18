@@ -434,6 +434,22 @@ async function resumedNativePlans() {
   const invokeNative = require('./forge-native-invocation').invokeNative;
   for (const host of ['claude', 'codex']) {
     const f = resumedNativeFixture(host, `resumed-native-${host}`), before = hashes(planTargets(f.dir));
+    const alternateTemp = fs.mkdtempSync(path.join(root, 'alternate-publisher-temp-'));
+    const tempKeys = ['TEMP', 'TMP', 'TMPDIR'];
+    const originalTemp = tempKeys.map(key => process.env[key]);
+    try {
+      for (const key of tempKeys) process.env[key] = alternateTemp;
+      const refused = await invokeNative(f.invocation, () => assert.fail('different publisher custody must refuse before provider'));
+      assert.strictEqual(refused.reason_code, 'execution-resume-publisher-custody-changed', JSON.stringify(refused));
+      assert.strictEqual(refused.provider_called, false);
+      assert.strictEqual(fs.existsSync(`${f.request.resultFile}.receipt.json`), false);
+      assert.deepStrictEqual(hashes(planTargets(f.dir)), before);
+    } finally {
+      tempKeys.forEach((key, index) => {
+        if (originalTemp[index] === undefined) delete process.env[key];
+        else process.env[key] = originalTemp[index];
+      });
+    }
     let invocations = 0;
     const returned = await invokeNative(f.invocation, (args, binding) => {
       invocations++;
@@ -470,6 +486,19 @@ async function resumedNativePlans() {
     assert.strictEqual(tx.result.plan_validation.source.task_plans.length, 2);
     assert.strictEqual(tx.result.resumed_publication.dispatch_id, f.request.dispatchId);
   }
+
+  const legacy = resumedNativeFixture('claude', 'resumed-native-unbound-custody');
+  const selected = legacy.request.resumedPublication;
+  const begin = controller.lookupRecord(legacy.dir, 'transaction', selected.idempotency_key);
+  delete begin.resumed_pause.publisher_temp_sha256;
+  const beginChecksum = recordDigest(begin);
+  const beginFile = controller.transactionFile(legacy.dir, selected.idempotency_key);
+  fs.writeFileSync(beginFile, `${JSON.stringify({ ...begin, storage_checksum: beginChecksum }, null, 2)}\n`);
+  legacy.request.resumedPublication = { ...selected, begin_checksum: beginChecksum };
+  const unbound = await invokeNative(legacy.invocation, () => assert.fail('legacy BEGIN cannot open fresh publisher custody'));
+  assert.strictEqual(unbound.reason_code, 'execution-resume-publisher-custody-unbound', JSON.stringify(unbound));
+  assert.strictEqual(unbound.provider_called, false);
+  assert.strictEqual(fs.existsSync(`${legacy.request.resultFile}.receipt.json`), false);
 
   const drift = resumedNativeFixture('claude', 'resumed-native-drift');
   const before = hashes(planTargets(drift.dir));
