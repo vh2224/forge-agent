@@ -24,12 +24,11 @@ function assertVerificationSuccessorPublication(request, record, options) {
   if (!record.verification_successor && record.verification_seal?.timeout_origin !== 'owner-verification-successor') return;
   const cap = options?.verificationSuccessor;
   if (!cap) fail('verification-successor-capability-required');
-  const value = require('./forge-sidecar-verification-successor').read(cap, request);
-  value.assertRecord(record);
   const proof = verificationSuccessorReady.get(record), digest = require('./forge-code-roots').digest;
   if (!proof || proof.cap !== cap || proof.record !== digest(record) || proof.request !== digest(request)) {
     fail('verification-successor-live-ready-required');
   }
+  return require('./forge-sidecar-verification-successor').read(cap, request, record);
 }
 
 const schema = xllm.loadSchemaFile('unit-artifacts.schema.json');
@@ -1297,14 +1296,14 @@ function materialize(request, record, publicationGuard, publicationLock, options
   return require('./forge-artifact-reconciliation').withOwnerLock(root, () => {
   assertMilestoneDispatchOpen(request);
   publicationGuard?.();
+  const successor = assertVerificationSuccessorPublication(request, record, options);
   assertResumedArtifactPublisher(request, record, root);
   // Issue 343 U0c: a new plan-slice generation publishes only its admitted bytes.
   assertPlanGenerationPublication(request, record, root);
   if (request.resumedPublication && nativePlanArtifactRoute(request) && record.plan_generation) {
     assertResumedNativePlanSurface(root, locations(request), record.before, record.artifacts);
   }
-  assertMilestoneDeliveryReplay(request, record, record.verification_successor && options.verificationSuccessor
-    ? require('./forge-sidecar-verification-successor').read(options.verificationSuccessor, request).info.policy_correction || null : null, options.leaseRenewal);
+  assertMilestoneDeliveryReplay(request, record, successor?.info.policy_correction || null, options.leaseRenewal);
   if (record.execution || record.milestone_delivery) {
     if (record.execution) require('./forge-task-execution').assertReplay(request, record);
     if (request.ownerBroker) require('./forge-artifact-reconciliation').assertBroker(request.ownerBroker)
@@ -1327,8 +1326,10 @@ function materialize(request, record, publicationGuard, publicationLock, options
       }
       if(options.leaseRenewal!==undefined)expected=require('./forge-native-recovery-delivery')
         .reconcileLeaseRenewalSurface(options.leaseRenewal,record,expected);
-      if (options.verificationSuccessor !== undefined) expected = require('./forge-sidecar-verification-successor')
-        .read(options.verificationSuccessor, request).expectedOwner(record, expected);
+      if (options.verificationSuccessor !== undefined) {
+        const capability = successor ?? require('./forge-sidecar-verification-successor').read(options.verificationSuccessor, request);
+        expected = capability.expectedOwner(record, expected);
+      }
       require('./forge-task-execution').assertProtected(root, expected);
     }
   }
@@ -2348,7 +2349,9 @@ async function publishReadyRecord(request, record, publicationGuard, publication
 }
 async function publishReadyRecordCore(request, record, publicationGuard, publicationLock, options = {}) {
   assertMilestoneDispatchOpen(request);
-  assertVerificationSuccessorPublication(request, record, options);
+  if (record.kind === 'review-fix' || record.kind === 'memory-extraction') {
+    assertVerificationSuccessorPublication(request, record, options);
+  }
   if (record.execution) require('./forge-task-execution').assertReplay(request, record);
   if (record.kind === 'review-fix') return publishReviewFixRecord(request, record);
   if (record.kind !== 'memory-extraction') return materialize(request, record, publicationGuard, publicationLock, options);
@@ -4029,11 +4032,12 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   const reviewPrelaunch = fix && require('./forge-review-fix-prelaunch').eligible(r,
     runtime[RETAINED_REVIEW_FIX_SUCCESSOR] === true)
     ? require('./forge-review-fix-prelaunch') : null;
-  let reviewPrelaunchPreparation;
+  let reviewPrelaunchPreparation, reviewFixVcs;
   if (fix) {
     admitReviewFix(r, loc, fix, { root, dispatchId });
     const captureSvnReview = reviewPrelaunch ? (runtime.retainedReviewFixCustody === true ? 'whole' : 'scoped') : undefined;
     const resetState = createReviewFixResetState(fix, { dispatchId, captureSvnReview });
+    reviewFixVcs = resetState.vcs;
     if (reviewPrelaunch) reviewPrelaunchPreparation = reviewPrelaunch.prepare(r, fix.brief.identity, fix.stateFile, resetState);
   }
   // Issue 343 U0c: a new milestone plan-slice attempt records the owner's requirement
@@ -4739,7 +4743,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       reconciliation_required: providerCalled !== false }
       : (admissionRefusal(error) || planGenerationRefusal(error)) && transport.mode === 'execute' && providerCalled === false
         ? { possible_writes: false, reconciliation_required: false } : null;
-    const phase = fix ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')).phase : null;
+    const fixReceipt = fix ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : null;
+    const phase = fixReceipt?.phase;
     if (fix && runtime.retainedReviewFixCustody === true && !retainedReviewFixJoined && phase !== 'ready') {
       // Keep the started receipt and retained channels for the independent
       // custody observer. The owner cannot reset while a writer may be alive.
@@ -4751,28 +4756,39 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
       // Claude model identity is the exception: the tree (new files included) is
       // left exactly as the worker left it for the operator, never reset.
       const identityRefused = typeof error.code === 'string' && error.code.startsWith('claude-model-');
-      let partialPatch = null, archiveUnavailable = false;
+      const svnArchiveUnsupported = reviewFixVcs === 'svn' && fix.repoRoots.length === 1;
+      let partialPatch = null;
       if (partialFixResult && !identityRefused) {
-        try {
-          const preserved = require('./forge-review-fix-archive').preservePartialPatch({
-            request: r, state: fix, fingerprint, assertStopped: () => transportReturned === true });
-          preserved.assertCurrent();
-          partialPatch = preserved.reference;
-        } catch {
-          archiveUnavailable = true;
-          partialPatch = { schema_version: 1, status: 'unavailable-tree-preserved', complete: false };
+        if (svnArchiveUnsupported) {
+          partialPatch = { schema_version: 1, status: 'unsupported-svn-tree-preserved', complete: false };
+        } else {
+          try {
+            const preserved = require('./forge-review-fix-archive').preservePartialPatch({
+              request: r, state: fix, fingerprint, assertStopped: () => transportReturned === true });
+            preserved.assertCurrent();
+            partialPatch = preserved.reference;
+          } catch {
+            partialPatch = { schema_version: 1, status: 'unavailable-tree-preserved', complete: false };
+          }
         }
       }
+      // Only the original sealed SVN scope and retained response furnish an
+      // owner-verification handoff. This disposition does not admit recovery.
+      const ownerVerification = svnArchiveUnsupported && reviewPrelaunchPreparation && fixReceipt.returned_response
+        && ['review-fix-worker-partial', 'review-fix-worker-blocked'].includes(error.code)
+        ? { disposition: 'verify-preserved-svn-changes', status: 'pending' } : null;
       const reset = identityRefused
         ? { verified: false, reason_code: 'identity-refused-preserved', restored: 0, removed: 0, overlap: [] }
-        : archiveUnavailable
-        ? { verified: false, reason_code: 'partial-patch-unavailable-preserved', restored: 0, removed: 0, overlap: [] }
+        : partialPatch?.complete === false
+        ? { verified: false, reason_code: svnArchiveUnsupported ? 'partial-patch-svn-unsupported-preserved'
+          : 'partial-patch-unavailable-preserved', restored: 0, removed: 0, overlap: [] }
         : resetReviewFixAttempt(r, fix);
       const terminalSafetyFailure = identityRefused
         || ['review-fix-protected-metadata', 'review-fix-baseline-moved'].includes(error.code);
       const publicationError = publishReviewFixFailure(r, loc, fix.items, fix.reviewSnapshot);
       extra = { reset, items: fix.items.map(item => ({ r: item.r, ...(item.review_file ? { review_file: item.review_file } : {}), outcome: 'failed', verified: false, commit_sha: null })),
         ...(partialPatch ? { partial_patch: partialPatch } : {}),
+        ...(ownerVerification ? { owner_verification: ownerVerification } : {}),
         ...(publicationError ? { publication_error: publicationError } : {}),
         ...(error.outside ? { outside_claim: { count: error.outside.length, paths: error.outside } } : {}),
         recovery: reset.overlap.length || !reset.verified || terminalSafetyFailure ? 'operator-required' : 'items-deferred' };

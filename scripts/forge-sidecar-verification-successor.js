@@ -297,9 +297,12 @@ function create({request,timeoutMs,reference,assertAuthority,assertBoundary,atte
   const capability=Object.freeze({});records.set(capability,{request_digest:roots.digest(r),check,assertRecord,expectedOwner,seal,info,receiptFile,resultFile,seed,used:false,
     ownerDeferred:deferred.lease||deferred.events});return capability;
 }
-function readUnscoped(capability,request){
-  const value=records.get(capability);if(!value)return require('./forge-sidecar-verification-repair').read(capability,request);
-  if(roots.digest(request)!==value.request_digest)fail('verification-successor-capability-required');value.check();
+function readUnscoped(capability, request, record) {
+  const value = records.get(capability);
+  if (!value) return require('./forge-sidecar-verification-repair').read(capability, request, record);
+  if (roots.digest(request) !== value.request_digest) fail('verification-successor-capability-required');
+  if (record === undefined) value.check();
+  else value.assertRecord(record);
   return {check:value.check,assertRecord:value.assertRecord,expectedOwner:value.expectedOwner,seal:structuredClone(value.seal),info:structuredClone(value.info),receiptFile:value.receiptFile,resultFile:value.resultFile,
     initialize(){value.check();if(value.used||fs.existsSync(value.receiptFile)||fs.existsSync(value.resultFile))fail('verification-successor-already-used');value.used=true;
       fs.writeFileSync(value.receiptFile,JSON.stringify(value.seed,null,2)+'\n',{flag:'wx',mode:0o600});},
@@ -316,15 +319,15 @@ function bindOwnerReconciliation(capability, request, ownerReconciliation) {
   ownerReconciliations.set(capability, ownerReconciliation);
   return capability;
 }
-function read(capability, request) {
+function read(capability, request, record) {
   const ownerReconciliation = ownerReconciliations.get(capability);
   if (!ownerReconciliation) {
     if (records.get(capability)?.ownerDeferred) fail('verification-successor-owner-reconciliation-required');
-    return readUnscoped(capability, request);
+    return readUnscoped(capability, request, record);
   }
   const activity = require('./forge-protected-owner-activity');
   const scoped = action => activity.withOwnerReconciliationRead(ownerReconciliation, request, action);
-  const value = scoped(() => readUnscoped(capability, request));
+  const value = scoped(() => readUnscoped(capability, request, record));
   return { ...value, check: () => scoped(value.check), assertRecord: record => scoped(() => value.assertRecord(record)),
     // Issue 498: the owner comparison happens after this scope ends, so return
     // the expectation already projected by the live reconciliation's approved delta.

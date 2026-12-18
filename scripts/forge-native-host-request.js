@@ -1,6 +1,7 @@
 'use strict';
 // TEMP candidate: canonical read-side owner factory. No CLI, selection or writer.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const {extractFrontmatter,stripInlineComment}=require('./forge-must-haves');
 const contexts=new WeakMap(),requests=new WeakMap(),MAX_INPUT=2*1024*1024;
 const INPUT_KEYS=['schema_version','owner','run_id','milestone_id','slice_id','task_id','begin_key','expected_begin_sha256','workflow_id','dispatch_id','verification_bindings'];
 // Issue 550 successor begins: the controller appends ':released-<16 hex>' per administratively
@@ -65,10 +66,13 @@ const exceptions=match[1].split(/\r?\n/).map(l=>l.split('#')[0].trim()).filter(B
 if(exceptions.length!==4)fail('native-host-security-spec-shape');try{return{patterns:blocks.map((source,i)=>new RegExp(source,flags[i])),exceptions:exceptions.map(source=>new RegExp(source,'gi'))};}catch{fail('native-host-security-spec-regex');}}
 function scanSecurityPlan(plan,spec){if(typeof plan!=='string'||Buffer.byteLength(plan)>MAX_INPUT)fail('native-host-plan-bound');
 const parsed=parseSecuritySpec(spec),ranges=[];
+const domains=[...(extractFrontmatter(plan)||'').matchAll(/^domain:[ \t]*(.*)$/gm)];
+if(domains.length>1)fail('native-host-security-domain-ambiguous');
+const explicitSecurity=domains.length===1&&/^(?:security|'security'|"security")$/.test(stripInlineComment(domains[0][1]).trim());
 for(const pattern of parsed.exceptions)for(const hit of plan.matchAll(pattern))ranges.push([hit.index,hit.index+hit[0].length]);
 let hits=0,suppressed=0;
 for(const pattern of parsed.patterns)for(const hit of plan.matchAll(pattern)){hits++;
-if(ranges.some(([a,b])=>hit.index>=a&&hit.index+hit[0].length<=b))suppressed++;}return{required:hits>suppressed,hits,suppressed,plan_sha256:hash(plan),spec_sha256:hash(spec)};}
+if(ranges.some(([a,b])=>hit.index>=a&&hit.index+hit[0].length<=b))suppressed++;}return{required:explicitSecurity||hits>suppressed,hits,suppressed,plan_sha256:hash(plan),spec_sha256:hash(spec)};}
 function deps(){return{ids:require('./forge-ids'),runs:require('./forge-runs'),controller:require('./forge-unit-controller'),lease:require('./forge-unit-lease'),roots:require('./forge-code-roots'),claims:require('./forge-write-claim'),gate:require('./forge-claim-gate'),execution:require('./forge-task-execution'),orchestrate:require('./forge-orchestrate'),questions:require('./forge-pending-questions'),dispatch:require('./forge-dispatch-resolve')};}
 function pendingSources(a,owner,input,workflow,unit){
 const questionSources=[];
