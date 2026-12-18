@@ -103,57 +103,6 @@ function preparationSurfaceSnapshot(request) {
   return require('./forge-task-execution').protectedSnapshot(fs.realpathSync(request.contextRoot || request.cwd));
 }
 
-// The host's own PreToolUse hook records a file-lock under .gsd even when the
-// locked file lives OUTSIDE the owner (a scratch file of the read-only worker).
-// Only that exact, self-consistent record is attributable: this task's run and
-// session, a target outside the owner, and the basename that hashes the target.
-// Every other difference keeps the surface refused. Returns null if unproven.
-function hostFileLockDrift(request, before, observed) {
-  if (!before || request.scope !== 'standalone-task') return null;
-  const root = fs.realpathSync(request.contextRoot || request.cwd);
-  const changed = [...new Set([...Object.keys(before), ...Object.keys(observed)])].filter(key => before[key] !== observed[key]);
-  if (!changed.length) return null;
-  let run; try { run = require('./forge-runs').get(root, request.taskId); } catch { return null; }
-  if (typeof run?.session_id !== 'string' || !run.session_id) return null;
-  const read = relative => {
-    const bytes = fs.readFileSync(target(root, relative));
-    if (observed[relative] !== hash(bytes)) throw new Error('host-filelock-raced');
-    return JSON.parse(bytes);
-  };
-  const verified = new Map();
-  const proves = key => {
-    if (verified.has(key)) return verified.get(key);
-    let ok = false;
-    try {
-      const lock = read(`.gsd/forge/file-locks/v2-${key}.json`);
-      const name = `filelock-${key}`, mutex = read(`.gsd/.locks/${name}/metadata.json`);
-      ok = hash(lock.file_path) === key && path.isAbsolute(lock.file_path)
-        && !require('./forge-code-roots').within(root, lock.file_path)
-        && lock.run_id === request.taskId && lock.session_id === run.session_id
-        && ['write', 'edit'].includes(lock.intent)
-        && mutex.name === name && mutex.holder_run_id === 'forge-filelock-v2';
-    } catch { ok = false; }
-    verified.set(key, ok);
-    return ok;
-  };
-  const containers = new Set(['.gsd/.locks/', '.gsd/forge/', '.gsd/forge/file-locks/']);
-  const accepted = changed.every(entry => {
-    if (containers.has(entry)) return before[entry] === undefined && observed[entry] === 'directory';
-    const match = entry.match(/^\.gsd\/forge\/file-locks\/v2-([a-f0-9]{64})\.json$/)
-      || entry.match(/^\.gsd\/\.locks\/filelock-([a-f0-9]{64})\/(?:metadata\.json|owner-[a-f0-9]{32}\/)?$/);
-    return !!match && proves(match[1]);
-  });
-  return accepted && verified.size ? changed.sort() : null;
-}
-
-// A refusal recorded before this attribution existed keeps its valid response.
-function resumableHostFileLockRefusal(request, rawResult, receipt) {
-  return receipt.failure?.reason_code === 'artifact-direct-write-detected' && receipt.failure.provider_called === true
-    && !!receipt.preparation_surface_drift && !request.ownerBroker
-    && receipt.saved_candidate?.sha256 === hash(JSON.stringify(rawResult))
-    && !!hostFileLockDrift(request, receipt.preparation_surface, preparationSurfaceSnapshot(request));
-}
-
 function sameUnit(value, expected) {
   return value && typeof value === 'object' && !Array.isArray(value)
     && value.type === expected.type && value.id === expected.id
@@ -1903,16 +1852,6 @@ async function acceptArtifactResultCore(request, rawResult, metadata = {}, publi
     json(files.resultFile, result);
     return { result, record: existing, replayed: true, provider_called: false };
   }
-  if (existing.phase === 'failed' && metadata.enforceReadOnlySurface === true && metadata.providerCalled === true
-      && resumableHostFileLockRefusal(request, rawResult, existing)) {
-    // Same saved response, no inference. The refused receipt stays byte for byte
-    // beside the attempt; every check below runs again on the current surface.
-    const refused = fs.readFileSync(files.receiptFile), kept = `${files.receiptFile}.refused-${hash(refused)}.json`;
-    if (!fs.existsSync(kept)) fs.writeFileSync(kept, refused, { flag: 'wx', mode: 0o600 });
-    existing.resumed_refusal = { reason_code: existing.failure.reason_code, receipt_sha256: hash(refused) };
-    existing.phase = 'started';
-    for (const key of ['failure', 'preparation_surface_drift', 'saved_candidate']) delete existing[key];
-  }
   if (existing.phase === 'failed') failRecordedAttempt(existing.failure?.reason_code || 'artifact-attempt-failed');
   if (existing.phase !== 'started') failRecordedAttempt('sidecar-attempt-interrupted');
   // Generic plan artifacts still refuse. The existing native facade is admitted
@@ -1960,10 +1899,7 @@ async function acceptArtifactResultCore(request, rawResult, metadata = {}, publi
       broker.verify();
     } else {
       const observed = preparationSurfaceSnapshot(request);
-      const drifted = JSON.stringify(observed) !== JSON.stringify(existing.preparation_surface);
-      const attributed = drifted ? hostFileLockDrift(request, existing.preparation_surface, observed) : null;
-      if (attributed) existing.host_filelock_drift = attributed;
-      if (drifted && !attributed) {
+      if (JSON.stringify(observed) !== JSON.stringify(existing.preparation_surface)) {
         existing.preparation_surface_drift = { scope: 'whole-owner', attribution: 'unproven',
           expected_sha256: hash(JSON.stringify(existing.preparation_surface)), observed_sha256: hash(JSON.stringify(observed)) };
         json(files.receiptFile, existing);
@@ -1994,8 +1930,6 @@ async function acceptArtifactResultCore(request, rawResult, metadata = {}, publi
   const record = { phase: 'ready', fingerprint, dispatch_id: request.dispatchId,
     ...(existing.retained_request ? { retained_request: existing.retained_request } : {}),
     ...(existing.resumed_publication_binding ? { resumed_publication_binding: existing.resumed_publication_binding } : {}),
-    ...(existing.host_filelock_drift ? { host_filelock_drift: existing.host_filelock_drift } : {}),
-    ...(existing.resumed_refusal ? { resumed_refusal: existing.resumed_refusal } : {}),
     ...(planContract ? { plan_contract: planContract } : {}),
     ...(nativeAdmission ? { [NATIVE_PLAN_ADMISSION_FIELD]: nativeAdmission } : {}), pending_questions: pendingQuestions,
     input_pending_questions: request.pending_questions || [],
