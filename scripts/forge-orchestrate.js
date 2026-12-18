@@ -91,6 +91,7 @@ function normalizeInput(value) {
     owner_token: input.owner_token || input.ownerToken || 'forge-orchestrate',
     session: typeof input.session === 'string' ? input.session : null,
     idempotency_key: input.idempotency_key || input.idempotencyKey || null,
+    target_slice: input.target_slice,
     project: typeof input.project === 'string' ? input.project : null,
     description: typeof input.description === 'string' ? input.description : null,
     needs_input: input.needs_input === true,
@@ -720,7 +721,7 @@ function nextInside(inputValue, options) {
   const auto = !!options.workflow && typeof options.workflow === 'object' && options.workflow.mode === 'auto';
   let selection;
   try {
-    selection = forgeController.select(input.cwd, { milestone: input.milestone, ...(auto ? { cohort: true } : {}) },
+    selection = forgeController.select(input.cwd, { milestone: input.milestone, target_slice: input.target_slice, ...(auto ? { cohort: true } : {}) },
       { ...options, ...(input.prefsReader ? { prefsReader: input.prefsReader } : {}),
         deliveryRepairActor:{hostRuntime:input.host_runtime,ownerToken:input.owner_token,
           allowDefaultOwnerToken:inputValue.owner_token===undefined&&inputValue.ownerToken===undefined} });

@@ -207,6 +207,8 @@ async function retainedStderrVerification({ aggregateOnly = false } = {}) {
     }
     await assert.rejects(wrapper.run({...f.options,invokeNative:async (...args)=>{
       const result=await invokeNative(...args);
+      const artifact = result.must_haves_status.find(item => item.kind === 'artifact');
+      artifact.evidence = [{ root_id: artifact.root_id, check: 'Local artifact inspection', stdout_line: 'Observed fixture file' }];
       if(aggregateOnly){
         const criterion=result.must_haves_status.find(row=>row.kind==='truth'&&row.index===0);
         criterion.evidence=criterion.evidence.flatMap(row=>[
@@ -222,6 +224,7 @@ async function retainedStderrVerification({ aggregateOnly = false } = {}) {
     const captureFile=path.join(dir,fs.readdirSync(dir).find(name=>name.startsWith('forge-verification-')));
     const original=fs.readFileSync(captureFile),capture=JSON.parse(original);
     assert.equal(capture.capture.passed,true);
+    assert.equal(receipt.result.must_haves_status.find(item => item.kind === 'artifact').evidence[0].check, 'Local artifact inspection');
     const options={request,returnedReceiptFile,captureFile,assertAuthority,attestStoppedWriter:()=>true,
       attestCapture:facts=>facts.capture_sha256===sha(original)&&facts.receipt_sha256===f.receipts[0].sha256};
     assert.throws(()=>delivery.createRetainedVerificationOutput({...options,attestCapture:()=>false}),/output-attestation/);

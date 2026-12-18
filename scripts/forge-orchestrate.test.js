@@ -30,7 +30,49 @@ function nextInput(cwd, host) {
 }
 function withoutVolatile(value) { const copy = JSON.parse(JSON.stringify(value)); delete copy.details?.project_created; return copy; }
 
+function testTargetSlice() {
+  const adapter = require('./forge-long-workflow-adapter');
+  const controller = require('./forge-unit-controller');
+  const payload = host => {
+    const input = nextInput(setup(), host);
+    state.write(input.cwd, { ...state.read(input.cwd, milestone), active_slice: 'S02' });
+    delete input.idempotency_key;
+    input.prefsReader = () => ({ ok: true, prefs: { skip_slice_research: false, workflow: { skip_research: true } } });
+    input.inventory.dependency_validation = true;
+    input.inventory.slices = [
+      { id: 'S01', checked: true, dependency_status: 'valid', dependencies: [] },
+      { id: 'S02', dependency_status: 'valid', dependencies: ['S01'], research_exists: true, plan_exists: true, tasks: [{ id: 'T01', checked: true }] },
+      { id: 'S03', dependency_status: 'valid', dependencies: [] },
+      { id: 'S04', dependency_status: 'valid', dependencies: ['S01', 'S02', 'S03'] },
+    ];
+    return input;
+  };
+  for (const host of ['claude', 'codex']) {
+    const next = (input, workflow_id) => adapter.invoke(host, 'auto', 'next', { ...input, workflow_id }).result;
+    const untargeted = next(payload(host), 'default-slice');
+    assert.strictEqual(untargeted.unit.key, 'complete-slice/S02');
+    const input = payload(host);
+    const preferred = next({ ...input, target_slice: 'S03' }, 'independent-slice');
+    assert.strictEqual(preferred.unit.key, 'research-slice/S03');
+    const admitted = controller.lookupRecord(input.cwd, 'transaction', preferred.controller_result.details.transaction.idempotency_key);
+    assert.strictEqual(admitted.after.state.active_slice, 'S03');
+    assert.strictEqual(admitted.workflow_binding.workflow_id, 'independent-slice');
+    assert.strictEqual(next({ ...input, target_slice: 'S02' }, 'separate-workflow').reason_code, 'unit-incomplete');
+
+    const refused = [['S04', 'units-blocked'], ['S01', 'target-slice-unavailable'], ['S99', 'target-slice-unavailable'], ['S03/x', 'target-slice-invalid']];
+    for (const [target_slice, reason] of refused) {
+      const blockedInput = payload(host);
+      const blocked = next({ ...blockedInput, target_slice }, 'unavailable-slice');
+      assert.strictEqual(blocked.outcome, 'blocked');
+      assert.strictEqual(blocked.reason_code, reason);
+      assert.strictEqual(controller.pendingTransactions(blockedInput.cwd).length, 0);
+      assert.strictEqual(state.read(blockedInput.cwd, milestone).active_slice, 'S02');
+    }
+  }
+}
+
 try {
+  testTargetSlice();
   // Real loop normalpath persists its workflow at the canonical BEGIN, not from payload JSON.
   for (const workflow of ['canonical-corre\u00e7\u00e3o', 'canonical-correc\u0327a\u0303o']) for (const mode of ['auto', 'task', 'step']) {
     const loop = require('./forge-loop-controller'), controller = require('./forge-unit-controller');

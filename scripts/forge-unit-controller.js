@@ -589,6 +589,10 @@ function selectNextUnit(input) {
   const prefs = data.prefs || {};
   if (!current || !current.milestone) return { ok: false, reason: 'no-next-unit', done: true };
   const milestone = current.milestone;
+  const targetSlice = data.target_slice;
+  if (targetSlice !== undefined && (typeof targetSlice !== 'string' || !/^S\d+$/.test(targetSlice))) {
+    return { ok: false, reason: 'target-slice-invalid', done: false, milestone };
+  }
   // time_options exists only for an enrolled/selected milestone (S02). Without it
   // every branch below is the unchanged legacy order.
   const timeOptions = own(inventory, 'time_options') ? inventory.time_options : null;
@@ -612,7 +616,9 @@ function selectNextUnit(input) {
   if (!inventory.research_exists && !skipResearch) return selected('research-milestone', milestone, milestone, current);
   const slices = Array.isArray(inventory.slices) ? inventory.slices : [];
   const activeSlice = inventory.active_slice || current.active_slice;
-  const pending = slices.filter(item => !item.checked);
+  // A scoped selection limits candidates without changing any completion or
+  // dependency facts. Each candidate follows the normal selection and begin.
+  const pending = slices.filter(item => !item.checked && (targetSlice === undefined || item.id === targetSlice));
   const ordered = [...pending.filter(item => item.id === activeSlice), ...pending.filter(item => item.id !== activeSlice)];
   const blocked = [];
   for (const slice of ordered) {
@@ -638,6 +644,9 @@ function selectNextUnit(input) {
     }
     if (tasks.status === 'dag' && tasks.pending.length) return { ...timeBlock('time-task-dependency-pending'), slice: slice.id, task_dag: tasks.dag };
     if (!slice.summary_exists) return selected('complete-slice', slice.id, milestone, current, slice.id);
+  }
+  if (targetSlice !== undefined && !blocked.length) {
+    return { ok: false, reason: 'target-slice-unavailable', done: false, milestone };
   }
   if (pending.length) return { ok: false, reason: 'units-blocked', done: false, milestone, blocked };
   if (!inventory.milestone_complete) return selected('complete-milestone', milestone, milestone, current);
@@ -1083,7 +1092,7 @@ function select(cwd, request, options) {
     ? options.inventoryReader(cwd, milestone, current) : discoverInventory(cwd, milestone, current, options);
   inventory=require('./forge-completion-delivery-recovery').projectVerifiedRepairs(cwd,milestone,inventory,options?.deliveryRepairActor);
   inventory.deferred_slices = failureProjection(cwd, milestone).filter(item => !item.entry).map(item => item.slice).filter(Boolean);
-  const selection = selectNextUnit({ state: current, inventory, prefs: prefsResult.prefs });
+  const selection = selectNextUnit({ state: current, inventory, prefs: prefsResult.prefs, target_slice: input.target_slice });
   if (interrupted) {
     try {
       assertInvokedReentryQuestions(cwd, milestone, forgeRuns.get(cwd, milestone));

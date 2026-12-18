@@ -14,9 +14,13 @@ function isObservedTestLine(check,line){
     &&check.observed_stdout_lines.every(value=>typeof value==='string'&&value&& !/[\r\n\0]/.test(value)&&Buffer.byteLength(value,'utf8')<=2048)
     &&check.observed_stdout_lines.includes(line);
 }
-function evidenceRequests(result){
+function evidenceRequests(result, seal){
   const requests=Object.create(null);
+  const sealedCommands = new Map(seal.roots.map(({ root_id, commands }) => [root_id, commands]));
   for(const item of result.must_haves_status||[])for(const row of item.evidence||[]){
+    // Structural artifacts are verified from the local artifact envelope. An
+    // unsealed inspection note is not a request to retain a verification line.
+    if (item.kind === 'artifact' && !sealedCommands.get(row.root_id)?.includes(row.check)) continue;
     // Retention is supplemental: an otherwise valid legacy witness in the
     // ordinary stdout view must not acquire a stricter size/count requirement.
     if(typeof row.stdout_line!=='string'||!row.stdout_line||/[\r\n\0]/.test(row.stdout_line)
@@ -1052,10 +1056,11 @@ function prepare({request,nativeInvocation,assertBoundary,assertAuthority,linked
       if(documentary&&roots.digest(result)!==roots.digest(documentary.derived))fail('documentary-result-changed');
       const delta=execution.verifyResult(r.cwd,prepared,result),loc=side.locations(r),resourceEvents=[];
       phase('verifying');
+      const effectiveSeal = verificationExtra?.evidence.verification_seal || seal;
       const capture=retainedOutput?structuredClone(retainedOutput.capture):verify.captureRootDelivery(r.execution_contract,plan,{...r.verification,unit:loc.rules[loc.delivery.input].unit,
-        evidenceRequests:evidenceRequests(result),
+        evidenceRequests:evidenceRequests(result, effectiveSeal),
         ...(artifactReview?{retainReviewedTestLines:artifactReview.retainReviewedTestLines}:{}),
-        verificationSeal:verificationExtra?.evidence.verification_seal||seal,verificationIdentity,resourceEventSink:line=>resourceEvents.push(line),
+        verificationSeal:effectiveSeal,verificationIdentity,resourceEventSink:line=>resourceEvents.push(line),
         ...(typeof onCheck==='function'?{onCheck}:{})});
       // Retain actual command results before guards or criterion binding can
       // refuse. This private evidence is neither a ready receipt nor authority
