@@ -1104,6 +1104,67 @@ async function main() {
     assert.equal(JSON.parse(fs.readFileSync(`${request.resultFile}.receipt.json`, 'utf8')).phase, 'failed');
   });
 
+  // The host hook locks every Write/Edit target in the owner .gsd, also a scratch
+  // file outside the owner: the worker never touched the protected surface.
+  const lockFixture = async (phase = 'research') => {
+    const request = fixture({ phase, model: 'gpt-5.6-sol' });
+    request.activeCapabilities = codexCapabilities();
+    const runs = path.join(request.contextRoot, '.gsd', 'forge', 'runs');
+    fs.mkdirSync(runs, { recursive: true });
+    fs.writeFileSync(path.join(runs, `${request.taskId}.json`), JSON.stringify({ id: request.taskId, kind: 'task', active: true, session_id: 'S-lock' }));
+    const started = await prep.startStandaloneTaskPreparation(request);
+    const lock = (file, run = request.taskId, session = 'S-lock') =>
+      assert.equal(require('./forge-filelock').acquireFileLock(request.contextRoot, file, run, session, { intent: 'write' }).acquired, true);
+    const accept = (result = envelope(request)) => prep.acceptStandaloneTaskPreparation(request, { route: started.route,
+      rawResult: framed(result), invocationTelemetry: started.invocation.telemetry, providerCalled: true });
+    return { request, lock, accept, outside: path.join(path.dirname(request.resultFile), 'scratch-plan.md'),
+      receipt: () => JSON.parse(fs.readFileSync(`${request.resultFile}.receipt.json`, 'utf8')) };
+  };
+
+  await test('a host file-lock for a target outside the owner does not refuse the native result', async () => {
+    const ok = await lockFixture();
+    ok.lock(ok.outside);
+    const result = await ok.accept();
+    assert.equal(result.status, 'done', JSON.stringify(result));
+    assert(ok.receipt().host_filelock_drift.some(entry => entry.startsWith('.gsd/forge/file-locks/v2-')));
+  });
+
+  await test('file-locks inside the owner, from another run or session, or beside another write stay refused', async () => {
+    const cases = {
+      inside: f => f.lock(path.join(f.request.contextRoot, 'src.js')),
+      run: f => f.lock(f.outside, 'T-20260101000000-other'),
+      session: f => f.lock(f.outside, f.request.taskId, 'S-other'),
+      mixed: f => { f.lock(f.outside); fs.writeFileSync(path.join(f.request.contextRoot, '.gsd', 'STATE.md'), '# worker\n'); },
+      forged: f => { f.lock(f.outside); const dir = path.join(f.request.contextRoot, '.gsd/forge/file-locks');
+        fs.writeFileSync(path.join(dir, `v2-${'a'.repeat(64)}.json`), fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]))); },
+    };
+    for (const [name, write] of Object.entries(cases)) {
+      const f = await lockFixture();
+      write(f);
+      assert.equal((await f.accept()).reason_code, 'artifact-direct-write-detected', name);
+      assert.equal(f.receipt().phase, 'failed', name);
+      assert.equal((await f.accept()).reason_code, 'artifact-direct-write-detected', `${name} replay`);
+    }
+  });
+
+  await test('a refusal recorded for that host file-lock resumes only its saved response', async () => {
+    const f = await lockFixture();
+    const state = path.join(f.request.contextRoot, '.gsd', 'forge', 'transient.json');
+    f.lock(f.outside); fs.writeFileSync(state, '{}');
+    assert.equal((await f.accept()).reason_code, 'artifact-direct-write-detected');
+    const refused = fs.readFileSync(`${f.request.resultFile}.receipt.json`);
+    fs.unlinkSync(state);
+    assert.equal((await f.accept({ ...envelope(f.request), summary: 'another answer' })).reason_code, 'artifact-direct-write-detected');
+    const result = await f.accept();
+    assert.equal(result.status, 'done', JSON.stringify(result));
+    const { resumed_refusal: resumed, phase } = f.receipt();
+    assert.equal(phase, 'ready');
+    assert.equal(resumed.reason_code, 'artifact-direct-write-detected');
+    const dir = path.dirname(f.request.resultFile);
+    assert(fs.readdirSync(dir).some(name => name.includes('.refused-')));
+    assert(refused.length > 0);
+  });
+
   await test('native writes to bounded Forge control files are refused without claiming a source sandbox', async () => {
     const request = fixture({ phase: 'research', model: 'gpt-5.6-sol' });
     request.activeCapabilities = codexCapabilities();
