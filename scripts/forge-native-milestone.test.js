@@ -4,7 +4,7 @@ const lab = require('./forge-code-roots.test'), roots = require('./forge-code-ro
 const wrapper = require('./forge-native-execution'), native = require('./forge-native-invocation');
 const crypto = require('crypto'), delivery = require('./forge-native-recovery-delivery');
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
-function fixture({ sharedOwner = false } = {}) {
+function fixture({ sharedOwner = false, secondTruth = false } = {}) {
   const f = lab.fixture(), oldEnv = { ...process.env };
   if (sharedOwner) {
     f.owner = f.a;
@@ -20,7 +20,9 @@ function fixture({ sharedOwner = false } = {}) {
   put(path.join(f.owner, '.gsd/forge-prefs.jsonc'), JSON.stringify({ tier_models: { standard: ['gpt-5.6-sol'] }, effort: { 'execute-task': 'high' } }));
   const base = path.join(f.owner, '.gsd/milestones/M901/slices/S01');
   const planFile = path.join(base, 'tasks/T01/T01-PLAN.md');
-  const plan = lab.plan(f.contract).replace('id: T-roots', 'id: T01').replace('effort: medium', 'effort: high')
+  const basePlan = lab.plan(f.contract);
+  const planWithTruths = secondTruth ? basePlan.replace('  artifacts:\n', "    - 'Both roots expose a named regression witness.'\n  artifacts:\n") : basePlan;
+  const plan = planWithTruths.replace('id: T-roots', 'id: T01').replace('effort: medium', 'effort: high')
     .replace('must_haves:', 'verify:\n  - node check.cjs\nmust_haves:');
   put(planFile, plan); put(path.join(base, 'S01-PLAN.md'), '# Slice\n- [ ] **T01** — fixture\n');
   const roadmapFile = path.join(f.owner, '.gsd/milestones/M901/M901-ROADMAP.md');
@@ -194,19 +196,27 @@ function leaseRenewalSharedOwner() {
     console.log('PASS native lease renewal with shared owner and primary root preserves the baseline and rejects foreign metadata');
   } finally { f.cleanup(); }
 }
-async function retainedStderrVerification() {
-  const f=fixture();
+async function retainedStderrVerification({ aggregateOnly = false } = {}) {
+  const f=fixture({ secondTruth: aggregateOnly });
   try {
-    const {request,assertAuthority,assertBoundary,persistDeliveryReceipt}=f.options;
-    for(const root of f.contract.code_roots)f.put(path.join(root.path,'check.cjs'),
-      "require('assert').equal(require('fs').readFileSync('same.txt','utf8'),'after\\n');console.error('      PASS claimed root content');");
-    const invokeNative = f.options.invokeNative;
-    await assert.rejects(wrapper.run({ ...f.options, async invokeNative(...args) {
-      const result = await invokeNative(...args);
+    const {request,assertAuthority,assertBoundary,persistDeliveryReceipt,invokeNative}=f.options;
+    for(const root of f.contract.code_roots){
+      const summary=aggregateOnly ? "console.log('all tests passed');console.error('2 tests passed');" : '';
+      f.put(path.join(root.path,'check.cjs'),
+        "require('assert').equal(require('fs').readFileSync('same.txt','utf8'),'after\\n');console.error('      PASS claimed root content');"+summary);
+    }
+    await assert.rejects(wrapper.run({...f.options,invokeNative:async (...args)=>{
+      const result=await invokeNative(...args);
       const artifact = result.must_haves_status.find(item => item.kind === 'artifact');
       artifact.evidence = [{ root_id: artifact.root_id, check: 'Local artifact inspection', stdout_line: 'Observed fixture file' }];
+      if(aggregateOnly){
+        const criterion=result.must_haves_status.find(row=>row.kind==='truth'&&row.index===0);
+        criterion.evidence=criterion.evidence.flatMap(row=>[
+          {...row,stdout_line:'all tests passed'},{...row,stdout_line:'2 tests passed'},
+        ]);
+      }
       return result;
-    } }), { code: 'criterion-unobserved-evidence' });
+    }}),{code:'criterion-unobserved-evidence'});
     assert.equal(f.calls(),1);
     const dir=path.dirname(request.resultFile),manifest=JSON.parse(fs.readFileSync(request.resultFile+'.manifest.json','utf8'));
     assert.equal(f.receipts.length,1);
@@ -229,6 +239,15 @@ async function retainedStderrVerification() {
     const changed=Buffer.concat([original,Buffer.from(' ')]);fs.writeFileSync(captureFile,changed);
     assert.throws(()=>session.verify(receipt.result),/output-changed/);
     fs.writeFileSync(captureFile,original);
+    if(aggregateOnly){
+      assert.throws(()=>session.verify(receipt.result),{code:'criterion-observed-evidence-required'});
+      assert.throws(()=>session.publish(receipt.result),{code:'verified-result-required'});
+      assert.equal(f.receipts.length,1);
+      assert.deepEqual(fs.readFileSync(captureFile),original);
+      assert.equal(f.calls(),1);
+      console.log('PASS retained native verification requires named proof when both streams contain aggregates');
+      return;
+    }
     session.verify(receipt.result);
     const ready=session.publish(receipt.result);
     assert.equal(ready.phase,'ready');
@@ -242,13 +261,17 @@ async function retainedStderrVerification() {
   } finally { f.cleanup(); }
 }
 async function main() {
-  if (process.argv.includes('--retained-stderr-only')) return retainedStderrVerification();
+  if (process.argv.includes('--retained-stderr-only')) {
+    await retainedStderrVerification();
+    return retainedStderrVerification({ aggregateOnly: true });
+  }
   if (process.argv.includes('--shared-owner-lease-only')) return leaseRenewalSharedOwner();
   if (process.argv.includes('--file-prompt-only')) return fileBackedPrompt();
   if (process.argv.includes('--auto-gate-only')) return autoGateCase();
   if (process.argv.includes('--bounded-inputs-only')) return boundedInputs();
   leaseRenewalSharedOwner();
   await retainedStderrVerification();
+  await retainedStderrVerification({ aggregateOnly: true });
   await fileBackedPrompt();
   const positive = fixture();
   try {

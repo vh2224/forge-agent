@@ -521,6 +521,9 @@ async function resumedNativePlans() {
     let calls = 0;
     const missed = await invokeNative(expired.invocation, () => {
       calls++;
+      const start = receiptOf(expired.request);
+      assert.throws(() => controller.retainResumedNativePlanReturn(expired.dir, start.resumed_publication_binding, {}, {}),
+        { code: 'plan-native-return-authority-required' });
       assert(leases.heartbeat(expired.dir, key, token, generation, { now: Date.now() - 60000, ttlMs: 1 }).ok);
       return terminal;
     });
@@ -570,6 +573,15 @@ async function resumedNativePlans() {
       assert.strictEqual(replay.provider_called, false);
     }
     assert.strictEqual(calls, 1);
+    const readyFile = unit.artifactAttemptFiles(expired.request).receiptFile;
+    const readyBytes = fs.readFileSync(readyFile), ready = JSON.parse(readyBytes);
+    assert.match(ready.native_plan_return_receipt_sha256, /^[a-f0-9]{64}$/);
+    fs.writeFileSync(readyFile, JSON.stringify({ ...ready, native_plan_return_sha256: '0'.repeat(64) }));
+    try {
+      const mismatch = await invokeNative(expired.invocation, () => assert.fail('a changed ready checksum must not invoke'));
+      assert.strictEqual(mismatch.reason_code, 'execution-resume-delivery-required', JSON.stringify(mismatch));
+      assert.strictEqual(mismatch.provider_called, false);
+    } finally { fs.writeFileSync(readyFile, readyBytes); }
     assert.strictEqual(fs.readFileSync(taskFile(expired.dir, 'T01'), 'utf8'), task);
     const complete = expired.loop.advance(expired.resumed.snapshot, 'complete', { ...expired.loopRequest, result: { status: 'done' } });
     assert.strictEqual(complete.outcome, 'completed', JSON.stringify(complete));

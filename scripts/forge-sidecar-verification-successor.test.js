@@ -94,6 +94,17 @@ async function svnTestDependency({shared=false,historical=false}={}){
     lab.command('svn',['propset','fixture-check','unexpected',relative],f.a);
     assert.throws(()=>repair.create({...options,ownerReconciliation:reconcileOwner()}),/content-only|unapproved-delta/);
     lab.command('svn',['propdel','fixture-check',relative],f.a);
+    // same.txt already carries the original worker's content edit. A property
+    // edit leaves its path/hash projection unchanged but is still foreign.
+    const capture=require('./forge-surgical-reset').captureAttemptSnapshot;
+    const beforeProperty=capture(f.a);
+    lab.command('svn',['propset','fixture-unrelated-property','changed','same.txt'],f.a);
+    try {
+      const afterProperty=capture(f.a);
+      assert.deepEqual(afterProperty.pre_dirty,beforeProperty.pre_dirty);
+      assert.notEqual(afterProperty.svn_state.coverage.fingerprint,beforeProperty.svn_state.coverage.fingerprint);
+      assert.throws(()=>repair.create({...options,ownerReconciliation:reconcileOwner()}),/unapproved-delta/);
+    } finally { lab.command('svn',['propdel','fixture-unrelated-property','same.txt'],f.a); }
     if(historical) {
       const corrupt=structuredClone(record);
       corrupt.milestone_delivery.protected_roots[0].snapshot[eventPath]='1'.repeat(64);
@@ -130,8 +141,15 @@ async function svnPremeasuredOutput({watcher=false,advance=false}={}){
     const foreign=path.join(f.a,'foreign.txt');
     if(advance){
       fs.writeFileSync(foreign,'before committed advance\n');
-      lab.command('svn',['add','foreign.txt'],f.a);
-      lab.command('svn',['commit','-m','original foreign file','foreign.txt'],f.a);
+      fs.mkdirSync(path.join(f.a,'.gsd'),{recursive:true});
+      fs.writeFileSync(path.join(f.a,'.gsd','retained-note.txt'),'versioned metadata\n');
+      lab.command('svn',['add','--depth','empty','.gsd'],f.a);
+      lab.command('svn',['add','foreign.txt','.gsd/retained-note.txt'],f.a);
+      lab.command('svn',['commit','--depth','empty','-m','original foreign file','foreign.txt','.gsd','.gsd/retained-note.txt'],f.a);
+
+      const metadataInventory=require('./forge-vcs').svnMaterialBaseline(f.a).inventory
+        .filter(row=>row.path==='.gsd'||row.path.startsWith('.gsd/')).map(row=>row.path);
+      assert.deepEqual(metadataInventory,['.gsd','.gsd/retained-note.txt']);
     }
     if(watcher){
       const packages=['services','unrelated'];
@@ -185,6 +203,7 @@ async function svnPremeasuredOutput({watcher=false,advance=false}={}){
     let svnBaseAdvance;
     if(advance){
       const saved=JSON.parse(fs.readFileSync(record.recovery_baseline.state_file,'utf8')).repos[0].svn_state.baseline;
+      assert.equal(record.milestone_delivery.svn_evidence[0].baseline_sha256,saved.fingerprint);
       fs.writeFileSync(foreign,'after committed advance\n');
       fs.writeFileSync(path.join(f.a,'foreign-note.txt'),'new clean repository file\n');
       lab.command('svn',['add','foreign-note.txt'],f.a);
@@ -195,23 +214,50 @@ async function svnPremeasuredOutput({watcher=false,advance=false}={}){
     }
     const observation={request,output:'generated/measured.json',assertAuthority:()=>true,
       attestStoppedWriter:challenge=>challenge.parent_receipt_sha256===hash(original)};
+    const contextBytes=fs.readFileSync(request.contextFile);
+    assert.equal(record.recovery_baseline.context_input.sha256,contextSha);
+    fs.appendFileSync(request.contextFile,'Changed after the original attempt.\n');
+    try { assert.throws(()=>repair.observePremeasuredOutput(observation),/context-unbound/); }
+    finally { fs.writeFileSync(request.contextFile,contextBytes); }
     if(watcher)assert.throws(()=>repair.observePremeasuredOutput({...observation,webpackPackCache:unrelatedCache}),/cache-unbound/);
+
+    const scope=advance?{...observation,svnBaseAdvance}:observation;
+
     if(advance){
       assert.throws(()=>repair.observePremeasuredOutput(observation),/unapproved-delta/);
-      assert.throws(()=>repair.observePremeasuredOutput({...observation,svnBaseAdvance:{...svnBaseAdvance,paths:['foreign.txt']}}),/svn-advance-unbound/);
-      const scope={...observation,svnBaseAdvance,...(watcher?{webpackPackCache:cache}:{})};
-      if(watcher){
-        const ignored=path.join(cachePath,'before-anchor.js');
-        fs.writeFileSync(ignored,'unrelated ignored source');
-        try { assert.throws(()=>repair.observePremeasuredOutput(scope),/svn-advance-unbound/); }
-        finally { fs.unlinkSync(ignored); }
-      }
+      const incomplete={...svnBaseAdvance,paths:['foreign.txt']};
+      assert.throws(()=>repair.observePremeasuredOutput({...observation,svnBaseAdvance:incomplete}),/svn-advance-unbound/);
+      assert.throws(()=>repair.observePremeasuredOutput({...scope,
+        assertAuthority:challenge=>challenge.svn_base_advance?.paths.length===1}),/proof-required/);
       lab.command('svn',['propset','fixture-validation','before-anchor','same.txt'],f.a);
       try { assert.throws(()=>repair.observePremeasuredOutput(scope),/svn-advance-unbound/); }
       finally { lab.command('svn',['propdel','fixture-validation','same.txt'],f.a); }
+      const metadata='.gsd/retained-note.txt';
+      lab.command('svn',['propset','fixture-validation','versioned-metadata',metadata],f.a);
+      try { assert.throws(()=>repair.observePremeasuredOutput(scope),/svn-advance-unbound/); }
+      finally { lab.command('svn',['propdel','fixture-validation',metadata],f.a); }
+      const foreignRevision=lab.command('svn',['info','--show-item','revision','foreign.txt'],f.a).trim();
+      lab.command('svn',['propset','fixture-validation','committed-property','foreign.txt'],f.a);
+      lab.command('svn',['commit','-m','change an SVN property','foreign.txt'],f.a);
+      try {
+        const baseline=require('./forge-vcs').svnMaterialBaseline(f.a);
+        assert.equal(baseline.ok,true);
+        const withProperty={...svnBaseAdvance,after_sha256:baseline.fingerprint};
+        assert.throws(()=>repair.observePremeasuredOutput({...scope,svnBaseAdvance:withProperty}),/svn-advance-unbound/);
+      } finally { lab.command('svn',['update','-r',foreignRevision,'foreign.txt'],f.a); }
     }
-    const strictAnchor=repair.observePremeasuredOutput({...observation,...(advance?{svnBaseAdvance}:{})});
-    const anchor=watcher?repair.observePremeasuredOutput({...observation,webpackPackCache:cache,...(advance?{svnBaseAdvance}:{})}):strictAnchor;
+    if(watcher){
+      const initialPack=path.join(cachePath,'index.pack'), prior=fs.readFileSync(initialPack);
+      fs.writeFileSync(initialPack,'changed before the observed checkpoint');
+      try { assert.throws(()=>repair.observePremeasuredOutput({...scope,webpackPackCache:cache}), advance?/svn-advance-unbound/:/unapproved-delta/); }
+      finally { fs.writeFileSync(initialPack,prior); }
+    }
+    const strictAnchor=repair.observePremeasuredOutput(scope);
+    if(watcher)assert.throws(()=>repair.observePremeasuredOutput({...scope,webpackPackCache:cache,
+      assertAuthority:challenge=>challenge.webpack_pack_cache===unrelatedCache}),/proof-required/);
+    const anchor=watcher?repair.observePremeasuredOutput({...scope,webpackPackCache:cache,
+      assertAuthority:challenge=>challenge.webpack_pack_cache===cache && (!advance
+        || challenge.svn_base_advance?.after_sha256===svnBaseAdvance.after_sha256)}):strictAnchor;
     fs.copyFileSync(staged,target,fs.constants.COPYFILE_EXCL);
     const reconcile=()=>activity.createOwnerReconciliation({request,hostRuntime:'codex',assertAuthority:()=>true,attestStoppedWriter:()=>true,
       readPendingQuestions:()=>[],originalBytes:{[leasePath]:leaseBefore},
@@ -237,11 +283,12 @@ async function svnPremeasuredOutput({watcher=false,advance=false}={}){
       finally { fs.rmdirSync(fakePack); }
     }
     if(advance){
-      const base=lab.command('svn',['info','--show-item','revision','foreign.txt'],f.a).trim();
-      fs.writeFileSync(foreign,'second committed advance\n');
-      lab.command('svn',['commit','-m','subsequent independent commit','foreign.txt'],f.a);
+      const note='foreign-note.txt';
+      const base=lab.command('svn',['info','--show-item','revision',note],f.a).trim();
+      fs.writeFileSync(path.join(f.a,note),'second committed advance\n');
+      lab.command('svn',['commit','-m','subsequent independent commit',note],f.a);
       try { assert.throws(()=>repair.create(options),/unapproved-delta/); }
-      finally { lab.command('svn',['update','-r',base,'foreign.txt'],f.a); }
+      finally { lab.command('svn',['update','-r',base,note],f.a); }
     }
     assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,path:'same.txt'}}),/proof-required/);
     assert.throws(()=>repair.create({...options,premeasuredOutput:{...proof,sha256:'9'.repeat(64)}}),/source-unbound/);
@@ -268,6 +315,7 @@ async function svnPremeasuredOutput({watcher=false,advance=false}={}){
       const evidence=followed.verification_successor.premeasured_output.svn_base_advance;
       assert.equal(evidence.original_receipt_sha256,hash(original));
       assert.deepEqual(evidence.changes.map(row=>row.path).sort(),svnBaseAdvance.paths.toSorted());
+      for(const row of evidence.changes)assert.equal(row.sha256,hash(fs.readFileSync(path.join(f.a,row.path))));
       assert.equal(evidence.from,record.milestone_delivery.code_state[0].start_sha);
       assert.equal(evidence.to,followed.milestone_delivery.code_state[0].start_sha);
       assert.notEqual(evidence.from,evidence.to);

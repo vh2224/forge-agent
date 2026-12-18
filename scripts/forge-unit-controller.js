@@ -1385,27 +1385,35 @@ function inspectResumedPublisher(cwd, binding, requireActiveLease = true) {
 function assertResumedPublisher(cwd, binding) {
   return inspectResumedPublisher(cwd, binding);
 }
-function retainResumedNativePlanReturn(cwd, binding, returned) {
+const MAX_RESUMED_PLAN_RETURN_BYTES = 16 * 1024 * 1024;
+function retainResumedNativePlanReturn(cwd, binding, returned, authority) {
+  require('./forge-unit-sidecar').consumeResumedNativePlanRetention(authority, cwd, binding, returned);
   return require('./forge-owner-transport-window').withMutation(cwd, () => {
     const { begin, done } = inspectResumedPublisher(cwd, binding, false);
     if (done || begin.unit.type !== 'plan-slice' || binding.source !== 'artifact-receipt'
         || !/^[a-f0-9]{64}$/.test(returned?.receipt_sha256) || !/^[a-f0-9]{64}$/.test(returned?.result_sha256)
         || sha(returned.result) !== returned.result_sha256) missingResumedPublication();
     const file = publisherRecordFile(cwd, begin.idempotency_key, 'native-plan-return');
-    const saved = readPublisherRecord(file, 16 * 1024 * 1024);
+    const saved = readPublisherRecord(file, MAX_RESUMED_PLAN_RETURN_BYTES);
     const record = { binding, returned };
     if (saved && sha(saved) !== sha(record)) missingResumedPublication();
-    if (!saved) writeAtomic(file, record, false, undefined, true);
+    if (!saved) {
+      const bytes = Buffer.byteLength(JSON.stringify({ ...record, storage_checksum: sha(record) }, null, 2)) + 1;
+      if (bytes > MAX_RESUMED_PLAN_RETURN_BYTES) throw new ControllerError('plan-native-return-too-large');
+      writeAtomic(file, record, false, undefined, true);
+    }
     return returned;
   });
 }
 function readResumedNativePlanReturn(cwd, binding, startedReceiptSha256) {
   const { begin } = assertResumedPublisher(cwd, binding);
   if (begin.unit.type !== 'plan-slice' || binding.source !== 'artifact-receipt') missingResumedPublication();
-  const saved = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key, 'native-plan-return'), 16 * 1024 * 1024);
+  const saved = readPublisherRecord(publisherRecordFile(cwd, begin.idempotency_key, 'native-plan-return'), MAX_RESUMED_PLAN_RETURN_BYTES);
   if (!saved) return null;
-  if (sha(saved.binding) !== sha(binding) || saved.returned?.receipt_sha256 !== startedReceiptSha256
-      || sha(saved.returned.result) !== saved.returned.result_sha256) missingResumedPublication();
+  const returned = saved.returned;
+  if (sha(saved.binding) !== sha(binding) || !/^[a-f0-9]{64}$/.test(returned?.receipt_sha256)
+      || startedReceiptSha256 !== undefined && returned.receipt_sha256 !== startedReceiptSha256
+      || sha(returned.result) !== returned.result_sha256) missingResumedPublication();
   return saved.returned;
 }
 function readResumedArtifactHashes(cwd, begin) {

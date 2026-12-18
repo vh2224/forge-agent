@@ -506,7 +506,7 @@ function criterionBindings(result,capture,unitKey,{inventory,contract,documentar
       if(index<0||!isObservedTestLine(envelope.result.checks[index],evidence.stdout_line)&&!stderr)fail('criterion-unobserved-evidence');
       // An aggregate footer may corroborate a command's success, but cannot
       // alone bind a criterion when recovering a witness from another stream.
-      if(stderr?.summary)continue;
+      if(retainedOutput&&isGlobalEvidenceLine(evidence.stdout_line))continue;
       bindings.push({criterion_id,root_id:evidence.root_id,coverage:'behavioral',source:{kind:'verification',check_index:index},
         observed_test_lines:[stderr?.observed_line||evidence.stdout_line],evidence_limit:stderr
           ?'Named output observed on stderr of the retained successful local check.'

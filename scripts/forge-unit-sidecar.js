@@ -542,6 +542,11 @@ function captureMilestoneBaseline(request, receipt, options = {}) {
   const stateFile = `${request.resultFile}.reset-state.json`;
   require('./forge-attempt-recovery').validateStateTarget(stateFile, request, contract);
   if (fs.existsSync(stateFile)) fail('recovery-baseline-already-exists');
+  // Bind only the context bytes actually supplied to this single-root sidecar.
+  const contextInput = options.contextBytes === undefined ? null : {
+    path: path.resolve(request.contextFile), sha256: hash(options.contextBytes),
+  };
+  if (contextInput && !readExecutionInput(contextInput.path).equals(options.contextBytes)) fail('execution-input-changed');
   const state = require('./forge-surgical-reset').initState(stateFile, { cwd: request.cwd,
     attempt: request.dispatchId, executionContract: contract });
   const input = { path: checked.planFile, sha256: roots.digest(fs.readFileSync(checked.planFile)) };
@@ -554,6 +559,7 @@ function captureMilestoneBaseline(request, receipt, options = {}) {
   // broker's S0 and every sibling's signed append), never by a private snapshot of a shared owner.
   return { schema_version: 1, state_file: stateFile, state_sha256: baselineDigest(state),
     execution_contract: contract, fingerprint: receipt.fingerprint, dispatch_id: receipt.dispatch_id, input,
+    ...(contextInput ? { context_input: contextInput } : {}),
     protected_owner: options.member !== undefined ? null : execution.protectedSnapshot(contract.owner),
     protected_roots: contract.code_roots.map(root => ({ root_id: root.id, path: root.path, snapshot: execution.protectedSnapshot(root.path) })),
     ...(live ? { managed_surfaces: { declaration: live.declaration, declaration_sha256: live.declaration_sha256 } } : {}) };
@@ -1452,14 +1458,28 @@ function assertResumedArtifactPublisher(request, record, root) {
   if (!binding && !expected) return;
   if (!binding || !expected || binding.fingerprint !== record.fingerprint
       || hash(JSON.stringify(binding)) !== hash(JSON.stringify(expected))) fail('execution-resume-delivery-required');
-  require('./forge-unit-controller').assertResumedPublisher(root, binding);
+  const controller = require('./forge-unit-controller');
+  controller.assertResumedPublisher(root, binding);
+  if (nativePlanArtifactRoute(request) && binding.source === 'artifact-receipt') {
+    const retained = controller.readResumedNativePlanReturn(root, binding, record.native_plan_return_receipt_sha256);
+    if (retained || record.native_plan_return_sha256 !== undefined) {
+      if (!retained || record.native_plan_return_sha256 !== retained.result_sha256
+          || canonicalDigest(record.result) !== retained.result_sha256
+          || canonicalDigest(record.native_plan_host_observation ?? null) !== canonicalDigest(retained.host_observation ?? null)) {
+        fail('execution-resume-delivery-required');
+      }
+    }
+  }
   const receiptFile = artifactAttemptFiles(request).receiptFile;
   const read = require('./forge-autonomy-sources').readBoundedStableFile(receiptFile, 16 * 1024 * 1024);
   if (read.error || read.stat.nlink !== 1) fail('execution-resume-delivery-required');
   let saved;
   try { saved = JSON.parse(read.buffer); } catch { fail('execution-resume-delivery-required'); }
   const projection = value => ({ phase: value?.phase, fingerprint: value?.fingerprint, dispatch_id: value?.dispatch_id,
-    binding: value?.resumed_publication_binding, result: value?.result, artifacts: value?.artifacts });
+    binding: value?.resumed_publication_binding, result: value?.result, artifacts: value?.artifacts,
+    native_plan_return_sha256: value?.native_plan_return_sha256,
+    native_plan_return_receipt_sha256: value?.native_plan_return_receipt_sha256,
+    native_plan_host_observation: value?.native_plan_host_observation });
   if (saved?.phase !== 'ready' || JSON.stringify(projection(saved)) !== JSON.stringify(projection(record))) fail('execution-resume-delivery-required');
 }
 function sealResumedArtifactPublisher(request, record, result, guard) {
@@ -1644,6 +1664,14 @@ function readStartedResumedNativePlan(request, files) {
 
 // The exact native terminal return becomes durable before the operational
 // active-lease gate. Retention does not authorize publication or another worker.
+const resumedPlanRetention = new WeakMap();
+function consumeResumedNativePlanRetention(authority, root, binding, returned) {
+  const held = resumedPlanRetention.get(authority);
+  if (!held || held.root !== root || held.binding_sha256 !== canonicalDigest(binding)
+      || held.return_sha256 !== canonicalDigest(returned)) fail('plan-native-return-authority-required');
+  resumedPlanRetention.delete(authority);
+}
+
 function retainResumedNativePlanReturn(request, initial, result, telemetry, evidence) {
   if (!nativePlanArtifactRoute(request) || !request.resumedPublication) fail('plan-native-request-invalid');
   const files = artifactAttemptFiles(request);
@@ -1653,7 +1681,11 @@ function retainResumedNativePlanReturn(request, initial, result, telemetry, evid
         || evidence && evidence.receipt_sha256 !== receipt_sha256) fail('dispatch-identity-conflict');
     const returned = { receipt_sha256, result, result_sha256: canonicalDigest(result),
       telemetry: telemetry ?? null, ...(evidence ? { host_observation: evidence } : {}) };
-    return require('./forge-unit-controller').retainResumedNativePlanReturn(files.root, start.resumed_publication_binding, returned);
+    const authority = Object.freeze({});
+    const binding = start.resumed_publication_binding;
+    resumedPlanRetention.set(authority, { root: files.root, binding_sha256: canonicalDigest(binding),
+      return_sha256: canonicalDigest(returned) });
+    return require('./forge-unit-controller').retainResumedNativePlanReturn(files.root, binding, returned, authority);
   });
 }
 
@@ -1674,7 +1706,7 @@ async function recoverResumedNativePlanReturn(request, terminal, { attestObserve
   const launch = proof?.launch, observed = proof?.terminal;
   if (!launch || !observed || launch.dispatch_id !== request.dispatchId || observed.dispatch_id !== request.dispatchId
       || launch.request_fingerprint !== start.fingerprint || launch.receipt_sha256 !== receipt_sha256
-      || typeof launch.host_identity !== 'string' || !/^[a-zA-Z0-9_./:-]{1,256}$/.test(launch.host_identity)
+      || !require('./forge-agent-identity').validateAgentId(launch.host_identity).ok
       || observed.host_identity !== launch.host_identity || !/^[a-f0-9]{64}$/.test(launch.arguments_sha256)
       || observed.arguments_sha256 !== launch.arguments_sha256 || observed.provider_called !== true || observed.joined !== true
       || observed.result_sha256 !== canonicalDigest(result)) fail('plan-native-recovery-authority-required');
@@ -1683,14 +1715,22 @@ async function recoverResumedNativePlanReturn(request, terminal, { attestObserve
   return finishResumedNativePlan(request, { start, ...retained, providerCalled: true });
 }
 
-async function finishResumedNativePlan(request, { start: started, result, telemetry, providerCalled, refusal, result_sha256, host_observation }) {
+async function finishResumedNativePlan(request, returned) {
+  const { start: started, result, telemetry, providerCalled, refusal, result_sha256, receipt_sha256, host_observation } = returned;
   if (!nativePlanArtifactRoute(request) || !request.resumedPublication) fail('plan-native-request-invalid');
   const files = artifactAttemptFiles(request), loc = locations(request), fingerprint = artifactFingerprint(request);
   const record = require('./forge-owner-transport-window').withMutation(files.root, () => {
     resumedArtifactPublisher(request, files.root, fingerprint, 'validateResumedPublisher', false);
     const source = require('./forge-autonomy-sources').readBoundedStableFile(files.receiptFile, 16 * 1024 * 1024, { expectedReal: files.receiptFile });
-    if (source.error || source.stat.nlink !== 1 || canonicalDigest(JSON.parse(source.buffer)) !== canonicalDigest(started)
-        || started.resumed_publication_binding?.source !== 'artifact-receipt') fail('dispatch-identity-conflict');
+    if (source.error || source.stat.nlink !== 1 || started.resumed_publication_binding?.source !== 'artifact-receipt')
+      fail('dispatch-identity-conflict');
+    const current = JSON.parse(source.buffer);
+    if (current.phase === 'ready' && receipt_sha256 && current.native_plan_return_receipt_sha256 === receipt_sha256
+        && current.native_plan_return_sha256 === result_sha256 && canonicalDigest(current.result) === result_sha256) {
+      assertResumedArtifactPublisher(request, current, files.root);
+      return current;
+    }
+    if (canonicalDigest(current) !== canonicalDigest(started)) fail('dispatch-identity-conflict');
     require('./forge-request-retention').assertForReceipt(request, started);
     const marker = verifyPlanGenerationMarker(started.plan_generation, request, started, files.root);
     verifyMarkerBegin(marker, request, files.root);
@@ -1708,7 +1748,7 @@ async function finishResumedNativePlan(request, { start: started, result, teleme
       if (isDone && pending.some(question => question.status !== 'resolved')) fail('pending-questions');
       const ready = { ...started, phase: 'ready', provider_called: providerCalled, telemetry: telemetry ?? null,
         pending_questions: pending, result, artifacts: [],
-        ...(result_sha256 ? { native_plan_return_sha256: result_sha256 } : {}),
+        ...(result_sha256 ? { native_plan_return_sha256: result_sha256, native_plan_return_receipt_sha256: receipt_sha256 } : {}),
         ...(host_observation ? { native_plan_host_observation: host_observation } : {}) };
       if (isDone) {
         const admission = admitReturnedPlan(request, files.root, result.slice_plan.content, result.task_plans, { provider_called: providerCalled });
@@ -3920,15 +3960,21 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
   const execution = executionApi ? executionApi.prepare({ ...r, ...(nativeBinding ? { nativeInvocation: nativeBinding } : {}) }, root, cwd) : null;
   const partialContinuation = runtime.partialContinuation === undefined ? null
     : require('./forge-execution-continuation').apply(runtime.partialContinuation, r, execution);
-  let executeProcedure, executeQuestions;
+  let executeProcedure, executeQuestions, executeContextBytes;
   if (transport.mode === 'execute') {
     executeProcedure = require('./forge-procedure-context').loadProcedureContext({ cwd,
       phase: r.scope === 'standalone-task' ? 'execute-loose-task' : 'execute-task',
       forgeHome: process.env.FORGE_HOME || path.resolve(__dirname, '..') });
     if (r.prompt || r.promptFile) require('./forge-prompt').composeProcedurePrompt(r.prompt
       || fs.readFileSync(r.promptFile, 'utf8'), executeProcedure, r.procedure_context);
-    if (r.contextFile) require('./forge-prompt').separateProcedurePrompt(fs.readFileSync(r.contextFile, 'utf8'),
-      executeProcedure, r.procedure_context);
+    if (r.contextFile) {
+      const codeRoots = r.execution_contract?.code_roots;
+      const pinsContext = r.scope === 'milestone' && r.route.worker_mode === 'sidecar' && !member && !r.ownerBroker
+        && codeRoots?.length === 1 && codeRoots[0].vcs === 'svn';
+      if (pinsContext) executeContextBytes = readExecutionInput(r.contextFile);
+      const contextText = executeContextBytes?.toString('utf8') ?? fs.readFileSync(r.contextFile, 'utf8');
+      require('./forge-prompt').separateProcedurePrompt(contextText, executeProcedure, r.procedure_context);
+    }
     if (r.scope === 'milestone' && r.unitType === 'execute-task') {
       executeQuestions = executionQuestionContext({ cwd: root,
         milestoneId: r.milestoneId, sliceId: r.sliceId, taskId: r.taskId, workflowId: r.workflowId });
@@ -4245,7 +4291,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
     // snapshot is not the caller's durable recovery authority.
     if (transport.mode === 'execute') {
       const saved = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
-      const baseline = captureMilestoneBaseline(r, saved, { nativeInvocation: nativeBinding, ...(member ? { member } : {}),
+      const baseline = captureMilestoneBaseline(r, saved, { nativeInvocation: nativeBinding, contextBytes: executeContextBytes,
+        ...(member ? { member } : {}),
         ...(verificationSuccessor || runtime.assertRecoveryReady ? { ownOwnerChannel: true } : {}) });
       const eventsOrigin = retainInterruptedRequest ? { owner: root,
         sha256: baseline.protected_owner['.gsd/forge/events.jsonl'] ?? null } : null;
@@ -4409,6 +4456,9 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
         // Save the validated response before checks/publication. A failing gate
         // must replay delivery, never infer again or capture a new writer baseline.
         const isResidual = member && ['partial','blocked'].includes(result.status);
+        const svnEvidence = [];
+        const replayOptions = !member && !r.ownerBroker && r.execution_contract.code_roots.length === 1
+          ? { onSvnEvidence: row => svnEvidence.push(row) } : undefined;
         const residual = isResidual ? {result_status:result.status,reason_code:typeof result.reason_code==='string'?result.reason_code:'worker-'+result.status,
           reason:typeof result.reason==='string'?result.reason:(result.must_haves_status || []).find(item=>item.reason)?.reason || null,
           pending_questions:result.pending_questions || [],provider_called:true} : null;
@@ -4422,7 +4472,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
             ...(member ? { verified_modes: captureMemberModes(r, verifiedFiles) } : {}),
             protected_owner: member ? null : api.protectedSnapshot(root),
             protected_roots: saved.recovery_baseline.protected_roots,
-            code_state: api.replayState(cwd, r.execution_contract) },
+            code_state: api.replayState(cwd, r.execution_contract, replayOptions),
+            ...(svnEvidence.length ? { svn_evidence: svnEvidence } : {}) },
           result: { ...result, dispatch_id: dispatchId, workflow_id: r.workflowId,
             host_runtime: route.host_runtime, worker_engine: options.engine } };
         json(receiptFile, executed);
@@ -4451,7 +4502,8 @@ async function runUnitSidecarCore(request, runtime, identity, memberHandle) {
             require('./forge-code-roots').key(fs.realpathSync.native(code.path)) !==
             require('./forge-code-roots').key(fs.realpathSync.native(cwd))).map(code => code.path) : r.writableRoots,
         executionContext: execution || (r.execution_contract
-          ? { execution_contract: r.execution_contract, budgets: r.budgets || {} } : undefined),
+          ? { execution_contract: r.execution_contract, budgets: r.budgets || {},
+              ...(executeContextBytes ? { contextText: executeContextBytes.toString('utf8') } : {}) } : undefined),
         procedureContext: { procedureText, procedure_context } });
       return await finishExecute(result);
     } else if (transport.mode === 'plan') {
@@ -5409,6 +5461,8 @@ module.exports = { appendProtectedOwnerEvents, preflightExecutionVerification, s
   failArtifactAttempt, acceptArtifactResult, reconcileArtifactAttempt, runUnitSidecar, recoverUnitSidecar, reviewFixUnitLabel, effortTelemetry,
   beginResumedNativePlan, acceptResumedNativePlan, replayResumedNativePlan, recoverResumedNativePlanReturn,
   cliObservers, verificationFailureRef, verifyRetainedExecution, retainedPublication, publishRetainedMember };
+Object.defineProperty(module.exports, 'consumeResumedNativePlanRetention', { value: consumeResumedNativePlanRetention });
+
 // Default CLI observers: stderr only, never through the announcer. Phase lines and
 // activity lines use the sanitized T03 formatters; activity is written only on a
 // phase or liveness-state transition, at most 20 lines per unit. Verification
