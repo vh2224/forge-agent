@@ -1128,6 +1128,32 @@ function publishClaudeOwnerEnvironment(data) {
       }
 
       // ── File-lock cross-run check (M004+, shared/branch modes only) ────────
+      // Standalone preparation returns artifacts to the owner. Deny writes
+      // before the ordinary lock path can itself change the owner's snapshot.
+      if (!blockMessage && (toolName === 'Write' || toolName === 'Edit') && sessionId) {
+        try {
+          const owner = resolveOwnerDir(cwd, sessionId);
+          const windows = owner && loadCoreModule('forge-owner-transport-window.js');
+          const seen = windows?.observed(owner);
+          const binding = seen?.binding;
+          if (binding?.kind === 'artifact-preparation' && binding.coordination === 'observed-host-session-v1'
+              && binding.host_runtime === 'claude') {
+            const hash = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
+            const sessionHash = hash(sessionId);
+            if (binding.host_session_sha256 === sessionHash) {
+              const run = resolveRunForSession(owner, sessionId);
+              const identity = run && { id: run.id, kind: run.kind, host_runtime: run.host_runtime, session_sha256: sessionHash };
+              if (run?.id !== binding.task_id || run.kind !== 'task' || hash(JSON.stringify(identity)) !== binding.run_owner_sha256
+                  || windows.observed(owner)?.sha256 !== seen.sha256) {
+                throw new Error('preparation-owner-unmeasured');
+              }
+              blockMessage = '[forge-hook] Bloqueado (preparation-read-only). Retorne os artefatos no resultado da preparação.';
+            }
+          }
+        } catch {
+          blockMessage = '[forge-hook] Bloqueado (preparation-owner-unmeasured). O estado da janela do owner não pôde ser confirmado.';
+        }
+      }
       let nativeFileLockDeferred=false;
       if(!blockMessage&&toolName==='Write'&&filelock&&runs&&sessionId&&readFileLocksEnabled(cwd)){
         try{const nativeBridge=loadCoreModule('forge-native-host-bridge.js');if(typeof nativeBridge?.deferCurrentHostFileLock==='function'){

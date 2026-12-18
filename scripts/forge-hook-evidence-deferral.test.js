@@ -187,6 +187,48 @@ try{
  const orphan=windows.observed(owner);
  const joined=challenge=>({challenge_sha256:crypto.createHash('sha256').update(JSON.stringify(challenge)).digest('hex'),
   joined:true,possible_writers:0,reference:'synchronous fixture has no remaining writers'});
+ const preparationOwner = path.join(lab, 'preparation-owner');
+ const preparationId = 'T-20261115110000-read-only';
+ fs.mkdirSync(path.join(preparationOwner, '.gsd', 'tasks'), { recursive: true });
+ fs.writeFileSync(path.join(preparationOwner, '.gsd', 'STATE.md'), '# Preparation fixture\n');
+ runs.add(preparationOwner, { id: preparationId, kind: 'task', host_runtime: 'claude', session_id: session });
+ const preparationRequest = { cwd: preparationOwner, contextRoot: preparationOwner, taskId: preparationId,
+  dispatchId: 'preparation-read-only-fixture', hostRuntime: 'claude' };
+ const savedSession = process.env.FORGE_CLAUDE_OWNER_SESSION_ID, savedSource = process.env.FORGE_CLAUDE_OWNER_SOURCE;
+ let preparation;
+ try {
+  process.env.FORGE_CLAUDE_OWNER_SESSION_ID = session;
+  process.env.FORGE_CLAUDE_OWNER_SOURCE = compactEnv.FORGE_CLAUDE_OWNER_SOURCE;
+  preparation = windows.coordinatePreparation(preparationRequest, 'c'.repeat(64), { operation: 'start' });
+ } finally {
+  if (savedSession === undefined) delete process.env.FORGE_CLAUDE_OWNER_SESSION_ID;
+  else process.env.FORGE_CLAUDE_OWNER_SESSION_ID = savedSession;
+  if (savedSource === undefined) delete process.env.FORGE_CLAUDE_OWNER_SOURCE;
+  else process.env.FORGE_CLAUDE_OWNER_SOURCE = savedSource;
+ }
+ assert(preparation);
+ const invokePre = (tool, file) => cp.spawnSync(process.execPath, [path.join(__dirname, 'forge-hook.js'), 'pre'], {
+  cwd: preparationOwner, env: compactEnv, encoding: 'utf8', windowsHide: true, timeout: 20000,
+  input: JSON.stringify({ cwd: preparationOwner, session_id: session, hook_event_name: 'PreToolUse', tool_name: tool,
+   tool_input: { file_path: file, ...(tool === 'Write' ? { content: 'fixture' } : {}) } })
+ });
+ const external = path.join(lab, 'external-preparation-target.md');
+ const preparationBefore = execution.protectedSnapshot(preparationOwner);
+ try {
+  for (const tool of ['Write', 'Edit']) for (const target of [external, path.join(preparationOwner, 'draft.md')]) {
+   const result = invokePre(tool, target);
+   assert.ifError(result.error);
+   assert.equal(result.status, 2, result.stderr);
+   assert.match(result.stderr, /preparation-read-only/);
+   assert.equal(result.stdout, '');
+   assert.deepEqual(execution.protectedSnapshot(preparationOwner), preparationBefore);
+  }
+  assert.equal(invokePre('Read', external).status, 0);
+ } finally { windows.close(preparation, joined); }
+ const ordinaryFileLock = invokePre('Write', external);
+ assert.equal(ordinaryFileLock.status, 0, ordinaryFileLock.stderr);
+ assert(require('./forge-filelock').checkFileLock(preparationOwner, external).held, 'ordinary external files retain their coordination');
+ console.log('PASS exact live Claude preparation refuses Write and Edit before host lock metadata; ordinary external locking stays enabled');
  const {lock:publication}=require('./forge-artifact-reconciliation'),guard=publication({owner});
  try{
   assert.throws(()=>windows.withPublicationContext(owner,{},()=>windows.recover(owner,orphan,joined)),
