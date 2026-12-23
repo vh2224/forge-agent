@@ -119,6 +119,11 @@ async function prepare(options, state, inspection) {
   const recovery = require('./forge-attempt-recovery'), request = recovery.canonicalRequest(options.request);
   if (ordinary && request.scope !== 'milestone'
       && !(request.scope === 'standalone-task' && request.unitType === 'execute-task' && request.phase === 'execute')) fail('transition-ordinary-scope-unsupported');
+  if (ordinary && request.scope === 'milestone' && request.unitType === 'plan-slice' && request.phase === 'plan'
+      && (repackageRequested || inspection.phase !== 'failed' || inspection.writer_possible !== false
+        || request.route?.worker_mode !== 'sidecar' || inspection.receipt.route?.worker_mode !== 'sidecar')) {
+    fail('transition-ordinary-plan-observation-required');
+  }
   const contract = roots.validateContract(options.executionContract || roots.singleContract(request.contextRoot, request.cwd),
     { owner: request.contextRoot, revalidate: true });
   const claim = options.executionAuthority?.claim || request.claim || null;

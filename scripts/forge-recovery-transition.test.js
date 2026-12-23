@@ -19,8 +19,8 @@ function authority(f, register = false) {
     received: true, answer: 'authorize', resolved_at: f.now }), { resolveProfile: () => f.profile, clock: () => f.now });
   return { adapter, reference, ...(register ? { registration: { host: 'codex', section: 'user:forge-routing-continuity' } } : {}) };
 }
-function setup({ questions = [] } = {}) {
-  const f = rootsFixture(), oldEnv = {};
+function setup({ questions = [], vcs } = {}) {
+  const f = rootsFixture(vcs), oldEnv = {};
   f.profile = path.join(f.dir, 'profile');
   for (const key of ['HOME', 'USERPROFILE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'FORGE_HOME']) oldEnv[key] = process.env[key];
   process.env.HOME = process.env.USERPROFILE = f.profile;
@@ -221,6 +221,7 @@ async function legacyBinding() {
 }
 async function main() {
   await ordinaryReservation();
+  await ordinaryPlanReservation();
   await sidecarBoundary();
   await legacyBinding();
   const f = setup();
@@ -279,8 +280,8 @@ async function main() {
     console.log('PASS transitions: authenticated context, source drift, forged JSON, all roots, preserved host metadata, immutable clocks/history and real restart');
   } finally { f.cleanup(); }
 }
-async function ordinaryFixture() {
-  const f = setup();
+async function ordinaryFixture({ publicEntry = false } = {}) {
+  const f = setup(publicEntry ? { vcs: 'svn' } : undefined);
   // Resolve with complete context from the beginning: this is an ordinary
   // reservation, not the older omitted-context repair fixture.
   f.originalOptions = options(f).resolverOptions;
@@ -291,8 +292,9 @@ async function ordinaryFixture() {
   write(f.receiptFile, JSON.stringify({ phase: 'failed', dispatch_id: f.request.dispatchId,
     fingerprint: require('./forge-unit-sidecar').artifactFingerprint(f.request), route: f.request.route,
     recovery_identity_sha256: digest(recovery.requestIdentity(f.request)), failure: { reason_code: 'sidecar-timeout', provider_called: 'unknown' } }));
-  await recovery.recoverAttempt(options(f, { transitions: undefined, transitionAdapter: undefined, invoke: undefined,
-    reconcile: () => ({ ok: true, roots: f.contract.code_roots.map(row => ({ root_id: row.id, reconciled: true })) }) }));
+  f.firstReservation = publicEntry ? await recoverPublic(f, { transitions: undefined })
+    : await recovery.recoverAttempt(options(f, { transitions: undefined, transitionAdapter: undefined, invoke: undefined,
+      reconcile: () => ({ ok: true, roots: f.contract.code_roots.map(row => ({ root_id: row.id, reconciled: true })) }) }));
   f.initial = stateApi.loadRecovery(f.stateFile);
   f.history = transition.observeHistory({ request: f.request, state: f.initial, receiptFile: f.receiptFile,
     contract: f.contract, resolverOptions: f.originalOptions });
@@ -331,6 +333,54 @@ async function ordinaryReservation() {
     console.log('PASS ordinary reservation: live zero-call challenge, immutable history, exclusive transition and single consumption');
   } finally { f.cleanup(); }
 }
+async function ordinaryPlanReservation() {
+  const f = await ordinaryFixture({ publicEntry: true });
+  try {
+    const before = fs.readFileSync(f.receiptFile);
+    const resume = (runtime = {}, options = {}) => recoverPublic(f, { resumeReservation: f.resume, ...options }, {
+      transitionAdapter: adapter(f, { attestUninvoked: f.attestUninvoked }), ...runtime,
+    });
+    assert.equal(f.firstReservation.result.action, 'invoke-native');
+    assert.equal(f.firstReservation.provider_called, false);
+    assert.equal(f.firstReservation.reservation_sha256, f.resume.sha256);
+    await assert.rejects(resume({}, { transitions: undefined }), /recovery-writer-reconciliation-required/);
+    await assert.rejects(resume({ processProbe: () => 'alive' }), /process-receipt-inspection/);
+    await assert.rejects(resume({ transitionAdapter: adapter(f, { attestUninvoked: () => ({ native_calls: 0 }) }) }), /uninvoked-unproved/);
+    await assert.rejects(resume({}, { transitions: [{ type: 'uninvoked-native-repackage', reference: 'fixture:no-repackage' }] }), /ordinary-native-delivery-unsupported/);
+    write(f.receiptFile, JSON.stringify({ ...JSON.parse(before), reset_state_file: 'possible-writer' }));
+    try { await assert.rejects(resume(), /transition-ordinary-plan-observation-required/); }
+    finally { write(f.receiptFile, before); }
+    const handoff = await resume();
+    assert.equal(handoff.result.action, 'invoke-native');
+    assert.equal(handoff.provider_called, false);
+    assert.equal(handoff.reservation_sha256, f.resume.sha256);
+    let calls = 0;
+    const invoke = descriptor => descriptor.invoke((next) => {
+      calls++;
+      assert.equal(next.dispatchId, require('./forge-recovery-dispatch-id').recoveryDispatchId(f.request.dispatchId, f.resume.sha256));
+      return { status: 'done' };
+    });
+    const code = path.join(f.a, 'same.txt');
+    const originalCode = fs.readFileSync(code);
+    write(code, 'concurrent drift\n');
+    try { assert.equal((await invoke(handoff.result)).ok, false); }
+    finally { write(code, originalCode); }
+    assert.equal(calls, 0);
+    const reattested = await resume();
+    const returned = await invoke(reattested.result);
+    assert.equal(returned.ok, true, JSON.stringify(returned));
+    assert.equal(calls, 1);
+    assert.equal((await invoke(reattested.result)).ok, false);
+    assert.equal(calls, 1);
+    await assert.rejects(resume(), /ordinary-reservation-required/);
+    assert.deepEqual(fs.readFileSync(f.receiptFile), before);
+    const saved = stateApi.loadRecovery(f.stateFile);
+    assert.deepEqual(saved.reservations, f.initial.reservations);
+    assert.deepEqual(saved.attempts, f.initial.attempts);
+    assert.equal(saved.continuation.status, 'returned');
+    console.log('PASS public SVN read-only plan reservation: live zero-call reattestation, input drift refusal, unchanged original evidence and single native invocation');
+  } finally { f.cleanup(); }
+}
 async function restart(file) {
   const f = JSON.parse(fs.readFileSync(file)); f.binding = authority(f); f.calls = 0;
   const saved = stateApi.loadRecovery(f.stateFile);
@@ -341,4 +391,5 @@ async function restart(file) {
   console.log('restart-authority-checked');
 }
 module.exports = { main, setup, options, adapter, authority, capabilities, write, candidateFixture, recoverPublic, assertHistoryPreserved, ordinaryFixture, ordinaryReservation };
-if (require.main === module) (process.argv[2] === '--restart' ? restart(process.argv[3]) : main()).catch(error => { console.error(error); process.exitCode = 1; });
+if (require.main === module) (process.argv[2] === '--restart' ? restart(process.argv[3])
+  : process.argv[2] === '--readonly-plan-reservation' ? ordinaryPlanReservation() : main()).catch(error => { console.error(error); process.exitCode = 1; });

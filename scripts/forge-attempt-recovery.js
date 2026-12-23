@@ -66,6 +66,11 @@ function callerRequestHash(request) {
 function safeDiagnostic(value) {
   return String(value || '').replace(/(?:bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s,;]+/gi, '[redacted]').slice(0, 4096);
 }
+function safeResetDiagnostic(value) {
+  if (value?.schema_version !== 1 || value.kind !== 'svn-reconciliation-evidence-required') return null;
+  const diagnostic = require('./forge-surgical-reset').svnReconciliationDiagnostic(value.root_id, value.reason_code);
+  return diagnostic && diagnostic.required_evidence === value.required_evidence ? diagnostic : null;
+}
 function createAuthority(resolveLiveAnswer) {
   if (typeof resolveLiveAnswer !== 'function') fail('recovery-live-answer-resolver-required');
   return Object.freeze({ issue(reference, scope, clock = Date.now) {
@@ -1339,12 +1344,18 @@ async function recoverAttempt(options) {
     const stop = await abandonmentFlow.prepare();
     if (stop) return tag(stop);
   }
+  let resetDiagnostic = null;
   if (!stopped && !abandonmentFlow && !preSpawn && !transitionGuard && inspection.writer_possible !== false && !inspection.valid_saved_response && options.reconcile) {
     const reset = await options.reconcile(inspection.receipt);
     const contract = options.executionContract || inspection.receipt.execution?.execution_contract || inspection.receipt.recovery_baseline?.execution_contract;
     const declared = contract && require('./forge-code-roots').validateContract(contract, { revalidate: true }).code_roots;
     inspection.roots_reconciled = reset?.ok === true && !reset.pending_roots?.length && Array.isArray(declared)
       && declared.every(root => reset.roots?.some(row => row.root_id === root.id && row.reconciled === true));
+    if (reset?.ok === false) {
+      const diagnostic = safeResetDiagnostic(reset.reset_diagnostic);
+      if (diagnostic && diagnostic.reason_code === reset.reason_code
+          && declared?.some(root => root.id === diagnostic.root_id && root.vcs === 'svn')) resetDiagnostic = diagnostic;
+    }
   }
   if (!abandonmentFlow && options.answers?.length) session.answer(options.answers);
   let correction;
@@ -1431,9 +1442,15 @@ async function recoverAttempt(options) {
     if (admission.stop) return tag(admission.stop);
     if (inspection.receipt?.phase === 'started') provedInterruptedReceipts.set(nextInput, path.resolve(options.receiptFile));
   }
-  const internalDecision = options.resumeReservation
-    ? await session.resumeReservation({ ...nextInput, reservation_sha256: options.resumeReservation.sha256 })
-    : await session.next(nextInput);
+  let internalDecision;
+  try {
+    internalDecision = options.resumeReservation
+      ? await session.resumeReservation({ ...nextInput, reservation_sha256: options.resumeReservation.sha256 })
+      : await session.next(nextInput);
+  } catch (error) {
+    if (resetDiagnostic && error.code === 'recovery-writer-reconciliation-required') error.reset_diagnostic = resetDiagnostic;
+    throw error;
+  }
   // The raw session ref stays inside this function and the invoke callback; the
   // returned decision (and the CLI output) carries only its digest and metadata.
   const resumeSession = internalDecision.resume?.session;
@@ -1685,5 +1702,7 @@ module.exports = { RECOVERY_STATE_MAX_BYTES, canonicalRequest, callerRequestHash
   createArchivedRequestInspector, revalidateArchivedInspection, createRecovery, migrateState, resolveCandidates, createAuthority, exceptionFor, requestIdentity, validateState, validateStateTarget, routeKey, safeDiagnostic, inspectReceipt, captureFailure, recoverAttempt, cli,
   INPUT_REQUIRED_CODE, INBOUND_INPUT_METHODS, ANSWERED_CONTINUATION_STOP };
 if (require.main === module) cli(process.argv.slice(2)).then(value => process.stdout.write(JSON.stringify(value) + '\n')).catch(error => {
-  process.stderr.write(JSON.stringify({ reason_code: error.code || 'recovery-command-failed' }) + '\n'); process.exitCode = 2;
+  const diagnostic = error.code === 'recovery-writer-reconciliation-required' ? safeResetDiagnostic(error.reset_diagnostic) : null;
+  process.stderr.write(JSON.stringify({ reason_code: error.code || 'recovery-command-failed',
+    ...(diagnostic ? { reset_diagnostic: diagnostic } : {}) }) + '\n'); process.exitCode = 2;
 });

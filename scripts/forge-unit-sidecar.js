@@ -5133,7 +5133,11 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
   }
   const successorRequest = milestoneScopeMissing(executionRequest)
     ? require('./forge-attempt-recovery').canonicalRequest(executionRequest) : executionRequest;
-  if (recovery.transitions?.some(row => ['uninvoked-native-reservation', 'uninvoked-native-repackage'].includes(row.type))
+  const ordinaryResume = recovery.transitions?.some(row => ['uninvoked-native-reservation', 'uninvoked-native-repackage'].includes(row.type));
+  const readOnlyPlanResume = ordinaryResume && canonical.scope === 'milestone' && canonical.phase === 'plan'
+    && canonical.unitType === 'plan-slice' && recovery.transitions.length === 1
+    && recovery.transitions[0].type === 'uninvoked-native-reservation';
+  if (ordinaryResume && !readOnlyPlanResume
       && (!['milestone', 'standalone-task'].includes(canonical.scope) || canonical.phase !== 'execute' || canonical.unitType !== 'execute-task')) {
     fail('ordinary-native-delivery-unsupported');
   }
@@ -5145,7 +5149,6 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     hostRuntime: canonical.route.host_runtime, milestoneId: canonical.milestoneId,
     unitId: canonical.taskId || canonical.sliceId || canonical.milestoneId,
     planPath: canonical.planFile, roadmapPath: canonical.roadmapFile };
-  const ordinaryResume = recovery.transitions?.some(row => ['uninvoked-native-reservation', 'uninvoked-native-repackage'].includes(row.type));
   const continuationId = ordinaryResume ? recovery.resumeReservation?.sha256 : crypto.randomUUID();
   if (ordinaryResume && !/^[a-f0-9]{64}$/.test(continuationId || '')) fail('recovery-reservation-required');
   const nativeTaskName = `recovery_${request.dispatchId}_${continuationId}`;
@@ -5343,7 +5346,7 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     // recoveryDispatchId; any other value is refused before the invocation.
     invoke: async (route, invocation, _ceiling, assertReady, reservationHash, resume, successor) => {
       if (resume != null && (route.worker_mode !== 'sidecar' || route.resolved_worker_engine !== 'claude')) fail('recovery-resume-route-invalid');
-      let successorContinuation;
+      let successorContinuation = readOnlyPlanResume ? continuationId : undefined;
       if (successor != null) {
         const id = successor.dispatch_id, marker = typeof id === 'string' ? id.lastIndexOf('-recovery-') : -1;
         let derived = null;
@@ -5429,8 +5432,8 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
         }
         // Only standalone execution has the native execution lifecycle. Other
         // phase adapters retain their existing public native outcome contract.
-        const invokePhase = callback => {
-          return require('./forge-native-invocation').invokeNative(nativeOptions(route), (args, binding, observer) => {
+        const invokePhase = async callback => {
+          const outcome = await require('./forge-native-invocation').invokeNative(nativeOptions(route), (args, binding, observer) => {
             if (!assertReady?.enter) assertReady?.();
             asOriginal(routed, () => validateRecoveryRequest(routed, { verification: runtime.verification, nativeInvocation: binding }));
             require('./forge-milestone-time-admission').assertOwnerTransportEntry({ request: next, now: runtime.now });
@@ -5443,6 +5446,8 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
               },
             }, observer);
           });
+          if (readOnlyPlanResume && outcome.ok && !outcome.replayed) assertReady.invocationReturned();
+          return outcome;
         };
         const invoke = callback => {
           if (next.scope !== 'standalone-task' || next.phase !== 'execute') return invokePhase(callback);

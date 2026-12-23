@@ -541,12 +541,31 @@ function resetFailedAttempt(stateFile, context = {}) {
   return { ok: true, reason_code: 'reset-verified', reset: reset.result };
 }
 
+const SVN_RECONCILIATION_EVIDENCE = Object.freeze({
+  'reset-pre-dirty-changed': 'original-pre-attempt-content-and-properties',
+  'reset-unattributed-change': 'independent-delta-attribution-and-foreign-content-preservation',
+});
+
+function svnReconciliationDiagnostic(rootId, reasonCode) {
+  if (typeof rootId !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(rootId)
+      || typeof reasonCode !== 'string' || !Object.hasOwn(SVN_RECONCILIATION_EVIDENCE, reasonCode)) return null;
+  return {
+    schema_version: 1, kind: 'svn-reconciliation-evidence-required',
+    root_id: rootId, reason_code: reasonCode, required_evidence: SVN_RECONCILIATION_EVIDENCE[reasonCode],
+  };
+}
+
 // Authorship is supplied by a trusted caller's write journal, never inferred
 // from the fact that a file changed during a provider turn. JSON cannot carry
 // this capability. Every root is inspected before the first reset operation.
 function reconcileFailedAttempt(stateFile, context = {}) {
   const state = readState(stateFile), roots = require('./forge-code-roots');
   const completed = [];
+  let resetDiagnostic;
+  const refuseDelta = (root, reasonCode) => {
+    if (root.vcs === 'svn') resetDiagnostic = svnReconciliationDiagnostic(root.id, reasonCode);
+    throw new Error(reasonCode);
+  };
   const persist = result => {
     updateState(stateFile, { reconciliation: { ...result, observed_at: new Date().toISOString() } });
     return result;
@@ -560,23 +579,23 @@ function reconcileFailedAttempt(stateFile, context = {}) {
       const current = captureAttemptSnapshot(root.path);
       const initial = new Map(before.pre_dirty.map(row => [row.path, row.hash]));
       const now = new Map(current.pre_dirty.map(row => [row.path, row.hash]));
-      for (const [file, value] of initial) if (now.get(file) !== value) throw new Error('reset-pre-dirty-changed');
+      for (const [file, value] of initial) if (now.get(file) !== value) refuseDelta(root, 'reset-pre-dirty-changed');
       if (root.vcs === 'svn') {
         if (!vcs.validateSvnStrictSnapshot(before.svn_state)) throw new Error('svn-snapshot-required');
         const previous = new Map(before.svn_state.entries.map(row => [row.path, row]));
         const observed = new Map(current.svn_state.entries.map(row => [row.path, row]));
         for (const file of new Set([...previous.keys(), ...observed.keys()])) {
           if (JSON.stringify(previous.get(file)) === JSON.stringify(observed.get(file))) continue;
-          if (initial.has(file)) throw new Error('reset-pre-dirty-changed');
+          if (initial.has(file)) refuseDelta(root, 'reset-pre-dirty-changed');
           roots.resolvePath(contract, { root_id: root.id, path: file });
           if (context.verifyOwnership({ attempt: state.attempt, root_id: root.id, path: file,
-            before: previous.get(file), after: observed.get(file), baseline: before.start_sha }) !== true) throw new Error('reset-unattributed-change');
+            before: previous.get(file), after: observed.get(file), baseline: before.start_sha }) !== true) refuseDelta(root, 'reset-unattributed-change');
         }
       }
       const changed = current.pre_dirty.filter(row => !initial.has(row.path));
       for (const row of changed) {
         roots.resolvePath(contract, { root_id: root.id, path: row.path });
-        if (context.verifyOwnership({ attempt: state.attempt, root_id: root.id, path: row.path, hash: row.hash, baseline: before.start_sha }) !== true) throw new Error('reset-unattributed-change');
+        if (context.verifyOwnership({ attempt: state.attempt, root_id: root.id, path: row.path, hash: row.hash, baseline: before.start_sha }) !== true) refuseDelta(root, 'reset-unattributed-change');
       }
       const post = computePostChanges(root.path, before.start_sha, root.vcs);
       const target = computeResetTarget(post, before.pre_dirty, p => hashObject(root.path, p, root.vcs));
@@ -597,7 +616,8 @@ function reconcileFailedAttempt(stateFile, context = {}) {
     return persist({ ok: true, reason_code: 'reset-verified', roots: completed, pending_roots: [] });
   } catch (error) {
     return persist({ ok: false, reason_code: error.code || error.message, roots: completed,
-      pending_roots: (state.repos || []).map(r => r.root_id).filter(id => !completed.some(r => r.root_id === id)) });
+      pending_roots: (state.repos || []).map(r => r.root_id).filter(id => !completed.some(r => r.root_id === id)),
+      ...(resetDiagnostic ? { reset_diagnostic: resetDiagnostic } : {}) });
   }
 }
 
@@ -1227,6 +1247,7 @@ function resetClaimedAttempt(stateFile, { backup, claims, assertUnchanged, onPro
 
 module.exports = {
   reconcileFailedAttempt,
+  svnReconciliationDiagnostic,
   isGsdPath,
   isInstallArtifactPath,
   parsePorcelainZ,

@@ -16,6 +16,8 @@
 // `model-policy-unknown`; no unknown model is claimed to have verified support.
 // No function here selects, rewrites or substitutes a model.
 
+// This identifier is part of persisted route identities. Additive entries
+// retain the identifier and record their own documentation date.
 const POLICY_VERSION = '2026-09-30.1';
 const CONSULTED_AT = '2026-09-30';
 const EFFORT_SCALE = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -24,6 +26,8 @@ const TRANSPORTS = Object.freeze(['api', 'claude-cli', 'claude-native', 'app-ser
 const CLAUDE_TRANSPORTS = Object.freeze(['claude-cli', 'claude-native']);
 
 const SOURCES = Object.freeze({
+  sonnet56Overview: 'https://platform.claude.com/docs/en/models/sonnet-5-6/overview',
+  opus56Overview: 'https://platform.claude.com/docs/en/models/opus-5-6/overview',
   sonnet55Overview: 'https://platform.claude.com/docs/en/models/sonnet-5-5/overview',
   sonnet55Migration: 'https://platform.claude.com/docs/en/models/sonnet-5-5/migration-guide',
   effort: 'https://platform.claude.com/docs/en/build-with-claude/effort',
@@ -39,7 +43,36 @@ function deepFreeze(value) {
   return value;
 }
 
+const CLAUDE_56_POLICY = {
+  status: 'documented',
+  consulted_at: '2026-12-23',
+  efforts: EFFORT_SCALE,
+  documented_efforts: EFFORT_SCALE,
+  effort_cap: 'max',
+  thinking: {
+    default: 'adaptive', header: 'adaptive', supported: ['adaptive'], incompatible: ['enabled', 'disabled', 'between_tools'],
+  },
+  transports: {
+    'claude-cli': {
+      model_argument: 'full-id', effort_argument: '--effort', default_effort: 'medium',
+      thinking_disable: false, between_tools_argument: null, min_version: '2.1.354',
+    },
+    'claude-native': {
+      model_argument: 'full-id-when-listed-else-alias', version_proof: false,
+      effort_transport: 'agent-frontmatter', thinking_transport: null,
+    },
+  },
+};
+
 const MODEL_POLICY = deepFreeze({
+  'claude-sonnet-5-6': {
+    ...CLAUDE_56_POLICY, family: 'sonnet',
+    sources: [SOURCES.sonnet56Overview, SOURCES.effort, SOURCES.modelConfig, SOURCES.cliReference],
+  },
+  'claude-opus-5-6': {
+    ...CLAUDE_56_POLICY, family: 'opus',
+    sources: [SOURCES.opus56Overview, SOURCES.effort, SOURCES.modelConfig, SOURCES.cliReference],
+  },
   'claude-sonnet-5-5': {
     status: 'documented',
     family: 'sonnet',
@@ -250,6 +283,7 @@ function evaluateThinking(input) {
   if (requested === 'enabled') return refuse('thinking-enabled-incompatible', { applied: null });
   if (requested === 'between_tools') {
     const rule = thinking.between_tools;
+    if (!rule) return refuse('thinking-mode-undocumented');
     if (!rule.efforts.includes(effort)) return refuse('thinking-between-tools-incompatible', { effort, allowed: rule.efforts });
     if (!rule.extra_fields && extraFields.length) return refuse('thinking-between-tools-incompatible', { extra_fields: extraFields });
     return { ...base, ok: true, reason_code: null, mode_effective: 'between_tools', diagnostics: [] };

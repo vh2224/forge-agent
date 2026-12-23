@@ -13,6 +13,9 @@ function repo(name) {
   fs.writeFileSync(path.join(cwd, 'tracked.txt'), 'base\n'); git(cwd, ['add', 'tracked.txt']); git(cwd, ['commit', '-m', 'base']); return cwd;
 }
 try {
+  assert.strictEqual(reset.svnReconciliationDiagnostic('private/path', 'reset-pre-dirty-changed'), null);
+  assert.strictEqual(reset.svnReconciliationDiagnostic('alpha', 'constructor'), null);
+  assert.strictEqual(reset.svnReconciliationDiagnostic('alpha', 'baseline-moved'), null);
   const cwd = repo('repo safe'); const stateFile = path.join(root, 'attempt-safe.json');
   fs.writeFileSync(path.join(cwd, 'operator.txt'), 'operator dirty\n');
   const state = reset.initState(stateFile, { cwd, attempt: 'dispatch-1' });
@@ -57,7 +60,9 @@ try {
     for (const dir of [f.a, f.b]) fs.writeFileSync(path.join(dir, 'same.txt'), 'worker bytes');
     fs.writeFileSync(path.join(f.b, 'foreign.txt'), 'foreign bytes');
     const context = { failed: true, processStopped: true, verifyOwnership: row => row.path === 'same.txt' };
-    assert.strictEqual(reset.reconcileFailedAttempt(stateFile, context).reason_code, 'reset-unattributed-change');
+    const refusal = reset.reconcileFailedAttempt(stateFile, context);
+    assert.strictEqual(refusal.reason_code, 'reset-unattributed-change');
+    assert.strictEqual(Object.hasOwn(refusal, 'reset_diagnostic'), vcs === 'svn');
     assert.strictEqual(fs.readFileSync(path.join(f.a, 'same.txt'), 'utf8'), 'worker bytes', 'all-root preflight resets nothing');
     assert.strictEqual(fs.readFileSync(path.join(f.b, 'foreign.txt'), 'utf8'), 'foreign bytes');
     // A separate attempt snapshots existing foreign bytes before its worker.
@@ -91,6 +96,50 @@ try {
     assert.strictEqual(ownership, 0, 'pre-dirty divergence refuses before any reset');
     assert.strictEqual(fs.readFileSync(path.join(f.b, 'same.txt'), 'utf8'), 'operator dirty bytes');
     f.cleanup();
+  }
+  for (const scenario of ['inherited-edit', 'unrelated-cache']) {
+    const f = require('./forge-code-roots.test').fixture('svn');
+    try {
+      const stateFile = path.join(f.dir, 'active-output-reset.json');
+      const workerFile = path.join(f.a, 'same.txt');
+      const inheritedFile = path.join(f.b, 'same.txt');
+      const cache = path.join(f.b, 'node_modules', '.cache', 'webpack', 'fixture', '0.pack');
+      if (scenario === 'inherited-edit') {
+        fs.writeFileSync(inheritedFile, 'operator bytes before invocation\n');
+      } else {
+        fs.mkdirSync(path.dirname(cache), { recursive: true });
+        fs.writeFileSync(cache, 'old watcher bytes');
+      }
+      const baseline = reset.initState(stateFile, { cwd: f.a, attempt: scenario, executionContract: f.contract });
+      fs.writeFileSync(workerFile, 'owned worker bytes\n');
+      if (scenario === 'inherited-edit') fs.appendFileSync(inheritedFile, 'worker bytes after invocation\n');
+      else fs.writeFileSync(cache, 'new watcher bytes');
+      const beforeRefusal = [f.a, f.b].map(dir => reset.captureAttemptSnapshot(dir));
+
+      const context = { failed: true, processStopped: true,
+        verifyOwnership: row => row.path === 'same.txt' };
+      const result = reset.reconcileFailedAttempt(stateFile, context);
+      const [reasonCode, requiredEvidence] = scenario === 'inherited-edit'
+        ? ['reset-pre-dirty-changed', 'original-pre-attempt-content-and-properties']
+        : ['reset-unattributed-change', 'independent-delta-attribution-and-foreign-content-preservation'];
+      assert.deepStrictEqual(result, {
+        ok: false, reason_code: reasonCode, roots: [], pending_roots: ['alpha', 'beta'],
+        reset_diagnostic: { schema_version: 1, kind: 'svn-reconciliation-evidence-required',
+          root_id: 'beta', reason_code: reasonCode, required_evidence: requiredEvidence },
+      });
+      const persisted = reset.readState(stateFile);
+      assert.deepStrictEqual(persisted.repos, baseline.repos);
+      const { observed_at, ...reconciliation } = persisted.reconciliation;
+      assert(Number.isFinite(Date.parse(observed_at)));
+      assert.deepStrictEqual(reconciliation, result);
+      assert.deepStrictEqual([f.a, f.b].map(dir => reset.captureAttemptSnapshot(dir)), beforeRefusal);
+      assert.strictEqual(fs.readFileSync(workerFile, 'utf8'), 'owned worker bytes\n');
+      if (scenario === 'inherited-edit') {
+        assert.strictEqual(fs.readFileSync(inheritedFile, 'utf8'), 'operator bytes before invocation\nworker bytes after invocation\n');
+      } else {
+        assert.strictEqual(fs.readFileSync(cache, 'utf8'), 'new watcher bytes');
+      }
+    } finally { f.cleanup(); }
   }
   console.log('forge-surgical-reset boundary tests passed');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
