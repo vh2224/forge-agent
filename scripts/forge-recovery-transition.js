@@ -14,6 +14,22 @@ function fail(code) { throw Object.assign(new Error(code), { code, provider_call
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
 function hashFile(file) { try { return digest(fs.readFileSync(file)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } }
 
+function milestoneSlicePlan(request) {
+  return request.scope === 'milestone' && request.unitType === 'plan-slice' && request.phase === 'plan';
+}
+function readPlanPrompt(file) {
+  if (file === undefined) return null;
+  let real, stat;
+  try { real = fs.realpathSync.native(file); stat = fs.lstatSync(real); }
+  catch { fail('transition-plan-prompt-unavailable'); }
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16 * 1024 * 1024) fail('transition-plan-prompt-unavailable');
+  const observed = require('./forge-autonomy-sources').readBoundedStableFile(real, stat.size, { expectedReal: real });
+  if (observed.error || observed.stat.nlink !== 1) fail('transition-plan-prompt-unavailable');
+  const text = observed.buffer.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(observed.buffer)) fail('transition-plan-prompt-unavailable');
+  return { text, evidence: { physical_path_sha256: digest(roots.key(real)), sha256: digest(observed.buffer), bytes: observed.buffer.length } };
+}
+
 // Only the embedding host constructs this adapter. attestHistory must consult
 // independently retained evidence, not accept a caller's JSON or timestamps.
 function createTransitionAdapter(callbacks) {
@@ -39,7 +55,8 @@ function rootObservations(contract, claim) {
 // never proof of a past resolution. Its authentication is deliberately external.
 function observeHistory({ request, state, receiptFile, contract, claim, resolverOptions }) {
   const recovery = require('./forge-attempt-recovery');
-  const identity = recovery.requestIdentity(recovery.canonicalRequest(request));
+  const canonical = recovery.canonicalRequest(request), identity = recovery.requestIdentity(canonical);
+  const planPrompt = milestoneSlicePlan(canonical) && canonical.route?.worker_mode === 'sidecar' ? readPlanPrompt(canonical.promptFile) : null;
   const receiptBytes = fs.readFileSync(receiptFile), receipt = JSON.parse(receiptBytes);
   const resolved = resolverOptions ? resolver.resolveDispatch(resolverOptions) : null;
   return { schema_version: 1, request_identity_sha256: digest(identity),
@@ -50,6 +67,7 @@ function observeHistory({ request, state, receiptFile, contract, claim, resolver
     broker_manifest_sha256: receipt.broker_manifest_sha256 || null,
     anchor_sha256: hashFile(`${receiptFile}.response-anchor.json`),
     roots: rootObservations(contract, claim),
+    ...(planPrompt ? { plan_prompt: planPrompt.evidence } : {}),
     ...(resolved ? { resolution: { options: resolved.resolution_options,
       sources: resolver.resolutionInputs(resolved.resolution_options, { milestoneId: request.milestoneId,
         roadmapPath: request.roadmapFile, planPath: request.planFile }),
@@ -119,11 +137,13 @@ async function prepare(options, state, inspection) {
   const recovery = require('./forge-attempt-recovery'), request = recovery.canonicalRequest(options.request);
   if (ordinary && request.scope !== 'milestone'
       && !(request.scope === 'standalone-task' && request.unitType === 'execute-task' && request.phase === 'execute')) fail('transition-ordinary-scope-unsupported');
-  if (ordinary && request.scope === 'milestone' && request.unitType === 'plan-slice' && request.phase === 'plan'
+  const readOnlyPlan = ordinary && milestoneSlicePlan(request);
+  if (readOnlyPlan
       && (repackageRequested || inspection.phase !== 'failed' || inspection.writer_possible !== false
         || request.route?.worker_mode !== 'sidecar' || inspection.receipt.route?.worker_mode !== 'sidecar')) {
     fail('transition-ordinary-plan-observation-required');
   }
+  const planPrompt = readOnlyPlan ? readPlanPrompt(request.promptFile) : null;
   const contract = roots.validateContract(options.executionContract || roots.singleContract(request.contextRoot, request.cwd),
     { owner: request.contextRoot, revalidate: true });
   const claim = options.executionAuthority?.claim || request.claim || null;
@@ -162,7 +182,7 @@ async function prepare(options, state, inspection) {
   const challenge = { schema_version: 1, requested: clone(requested), request_sha256: requestHash,
     request_identity_sha256: digest(recovery.requestIdentity(request)), state_sha256: stateHash,
     contract_sha256: contractHash, claim_sha256: claimHash, started_at: state.started_at, deadline_at: state.deadline_at,
-    candidate, roots: currentRoots };
+    candidate, roots: currentRoots, ...(planPrompt ? { plan_prompt: planPrompt.evidence } : {}) };
   if (ordinary) {
     const reservation = state.reservations?.at(-1);
     if (!reservation || reservation.handoff_pending !== undefined || reservation.handed_off_at
@@ -179,6 +199,7 @@ async function prepare(options, state, inspection) {
     packageEvidence?.assertUnchanged();
     binding.adapter.readStandingAuthorization(binding.reference);
     options.validateExecutionAuthority?.();
+    if (planPrompt && digest(readPlanPrompt(request.promptFile).evidence) !== digest(planPrompt.evidence)) fail('transition-plan-prompt-changed');
     if (options.processProbe(inspection.receipt) !== 'stopped' || hashFile(options.receiptFile) !== inspection.receipt_sha256
         || hashFile(options.stateFile) !== stateHash || recovery.callerRequestHash(options.request) !== requestHash
         || digest(options.executionAuthority?.claim || request.claim || null) !== claimHash
@@ -197,6 +218,7 @@ async function prepare(options, state, inspection) {
       || !attested.provenance_reference || attested.history_sha256 !== digest(attested.history)) fail('transition-history-unproved');
   const history = clone(attested.history);
   validateHistory(history, request, state, contract, claim, candidate, attested);
+  if (planPrompt && (!history.plan_prompt || digest(history.plan_prompt) !== digest(planPrompt.evidence))) fail('transition-plan-prompt-history-mismatch');
   let uninvoked = null;
   if (ordinary) {
     // The host must consult retained tool-call evidence. Process absence and
@@ -270,6 +292,7 @@ async function prepare(options, state, inspection) {
   } finally { guard.release(); }
   const handle = Object.freeze({ id: crypto.randomUUID() });
   handles.set(handle, { reference, resolution, rootEvidence, uninvoked, repackage, preparedRepackage, disposed: candidate.present,
+    ...(planPrompt ? { planPrompt: planPrompt.text } : {}),
     assertAuthority() {
       assertAuthority();
       if (hashFile(file) !== recordHash) fail('transition-record-conflict');

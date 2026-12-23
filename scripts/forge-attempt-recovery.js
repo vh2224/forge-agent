@@ -663,7 +663,8 @@ function createRecovery(options) {
       const policy = transition?.resolution?.effective || previous.route;
       if (!route || route.worker_mode !== 'native' || route.dispatch_allowed !== true || route.tier !== policy.tier
           || route.effort !== policy.effort || !scope.routes.includes(saved.route_key)) fail('recovery-handoff-route-invalid');
-      const invocation = await input.validateInvocation(route);
+      const invocation = transition?.planPrompt === undefined
+        ? await input.validateInvocation(route) : await input.validateInvocation(route, transition.planPrompt);
       if (invocation?.ok !== true) fail(invocation?.reason_code || 'recovery-adapter-refused');
       exceptionFor(input.exception, state, clock());
       if (ordinary) {

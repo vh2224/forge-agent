@@ -3229,8 +3229,11 @@ a milestone `plan-slice` with a stopped, failed read-only sidecar attempt. Resum
 that plan with the exact `resumeReservation.sha256`, the
 `uninvoked-native-reservation` transition and the trusted live adapter. The adapter
 reattests the original receipt, request, history, physical roots and zero native
-calls. Read-only planning rechecks the roots without resetting them. Writer-capable
-attempts require the existing reconciliation proof.
+calls. When the original plan used `promptFile`, independent history also binds
+the file's physical location and bytes. The native adapter packages the verified
+file content and checks that the file still matches before dispatch. Read-only
+planning rechecks the roots without resetting them. Writer-capable attempts require
+the existing reconciliation proof.
 
 A durable continuation records the original and final request hashes and the
 validated invocation. Its compare-and-swap consumption precedes the actual

@@ -5177,6 +5177,7 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     }
   }
   const promptTransports = new Map();
+  let retainedPlanPrompt;
   const milestoneExecute = canonical.scope === 'milestone' && canonical.unitType === 'execute-task' && canonical.phase === 'execute';
   const nativeOptions = (route, { fileBacked = false } = {}) => {
     // Binding preflight uses the real task plan; the transport composes the
@@ -5200,7 +5201,7 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
       cwd: canonical.contextRoot, codeDir: canonical.cwd, milestoneId: request.milestoneId, sliceId: request.sliceId,
       taskId: request.taskId, workflowId: canonical.workflowId, description: request.description,
       unitEffort: route.effort, autoCommit: false }, { deferExecutionQuestions: milestoneExecute }) : null;
-    let prompt = reviewPrompt || executionPlan || request.prompt || (request.promptFile ? fs.readFileSync(request.promptFile, 'utf8') : rendered.prompt);
+    let prompt = retainedPlanPrompt ?? (reviewPrompt || executionPlan || request.prompt || (request.promptFile ? fs.readFileSync(request.promptFile, 'utf8') : rendered.prompt));
     const promptApi = require('./forge-prompt');
     const procedure = require('./forge-procedure-context').loadProcedureContext({ cwd: canonical.cwd,
       phase: canonical.scope === 'standalone-task' && canonical.phase === 'execute' ? 'execute-loose-task' : request.unitType,
@@ -5321,7 +5322,8 @@ async function recoverUnitSidecar(request, recovery, runtime = {}) {
     },
     resolverOptions,
     resolveDispatch: runtime.resolveDispatch,
-    validateInvocation: async route => {
+    validateInvocation: async (route, planPrompt) => {
+      if (readOnlyPlanResume) retainedPlanPrompt = planPrompt;
       const invocation = route.worker_mode === 'native'
         ? require('./forge-native-invocation').buildNativeInvocation(nativeOptions(route)) : { ok: true };
       if (!invocation.ok) return invocation;

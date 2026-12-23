@@ -282,6 +282,11 @@ async function main() {
 }
 async function ordinaryFixture({ publicEntry = false } = {}) {
   const f = setup(publicEntry ? { vcs: 'svn' } : undefined);
+  if (publicEntry) {
+    f.request.promptFile = path.join(f.dir, 'original-sidecar-plan-input.md');
+    write(f.request.promptFile, 'Read the retained file input for the SVN plan.\n');
+    f.request.prompt = 'Separate inline placeholder must not replace the original file.';
+  }
   // Resolve with complete context from the beginning: this is an ordinary
   // reservation, not the older omitted-context repair fixture.
   f.originalOptions = options(f).resolverOptions;
@@ -337,6 +342,7 @@ async function ordinaryPlanReservation() {
   const f = await ordinaryFixture({ publicEntry: true });
   try {
     const before = fs.readFileSync(f.receiptFile);
+    const promptBefore = fs.readFileSync(f.request.promptFile);
     const resume = (runtime = {}, options = {}) => recoverPublic(f, { resumeReservation: f.resume, ...options }, {
       transitionAdapter: adapter(f, { attestUninvoked: f.attestUninvoked }), ...runtime,
     });
@@ -350,16 +356,28 @@ async function ordinaryPlanReservation() {
     write(f.receiptFile, JSON.stringify({ ...JSON.parse(before), reset_state_file: 'possible-writer' }));
     try { await assert.rejects(resume(), /transition-ordinary-plan-observation-required/); }
     finally { write(f.receiptFile, before); }
+    write(f.request.promptFile, 'Replacement before reattestation.\n');
+    try { await assert.rejects(resume(), /transition-plan-prompt-history-mismatch/); }
+    finally { write(f.request.promptFile, promptBefore); }
     const handoff = await resume();
     assert.equal(handoff.result.action, 'invoke-native');
     assert.equal(handoff.provider_called, false);
     assert.equal(handoff.reservation_sha256, f.resume.sha256);
     let calls = 0;
-    const invoke = descriptor => descriptor.invoke((next) => {
+    const invoke = descriptor => descriptor.invoke((next, binding) => {
       calls++;
       assert.equal(next.dispatchId, require('./forge-recovery-dispatch-id').recoveryDispatchId(f.request.dispatchId, f.resume.sha256));
+      assert(binding.args.message.includes(promptBefore.toString('utf8').trim()));
+      assert(!binding.args.message.includes(f.request.prompt));
       return { status: 'done' };
     });
+    write(f.request.promptFile, 'Replacement after reattestation.\n');
+    try {
+      const refused = await invoke(handoff.result);
+      assert.equal(refused.ok, false);
+      assert.equal(refused.reason_code, 'transition-plan-prompt-changed');
+      assert.equal(refused.provider_called, false);
+    } finally { write(f.request.promptFile, promptBefore); }
     const code = path.join(f.a, 'same.txt');
     const originalCode = fs.readFileSync(code);
     write(code, 'concurrent drift\n');
@@ -374,6 +392,7 @@ async function ordinaryPlanReservation() {
     assert.equal(calls, 1);
     await assert.rejects(resume(), /ordinary-reservation-required/);
     assert.deepEqual(fs.readFileSync(f.receiptFile), before);
+    assert.deepEqual(fs.readFileSync(f.request.promptFile), promptBefore);
     const saved = stateApi.loadRecovery(f.stateFile);
     assert.deepEqual(saved.reservations, f.initial.reservations);
     assert.deepEqual(saved.attempts, f.initial.attempts);
