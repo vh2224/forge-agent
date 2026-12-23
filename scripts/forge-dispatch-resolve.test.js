@@ -395,6 +395,22 @@ withHermeticHome((cliEnv) => {
     cleanup(f);
   });
 
+  runCase('standalone Sonnet 5.6 retains high effort in both hosts', () => {
+    const model = 'claude-sonnet-5-6';
+    const f = mkFixture({ plan: '---\ntier: standard\neffort: high\n---\n# task\n',
+      prefsJsonc: JSON.stringify({ routing: { default: { executor: { standard: [model] } } } }) });
+    try {
+      for (const hostRuntime of ['codex', 'claude']) {
+        const r = dispatch(f, { unitType: 'execute-task', scope: 'standalone-task', phase: 'execute', hostRuntime });
+        assertEqual(r.dispatch_allowed, true, `${hostRuntime} admits the route`);
+        assertEqual(r.model, model, `${hostRuntime} keeps the model`);
+        assertEqual(r.policy_entry, model, `${hostRuntime} resolves the documented policy`);
+        assertEqual(r.effort, 'high', `${hostRuntime} keeps explicit high`);
+        assertEqual(r.effort_reason, 'frontmatter-effort:high', `${hostRuntime} preserves the effort source`);
+      }
+    } finally { cleanup(f); }
+  });
+
   for (const effort of ['high', 'xhigh', 'max']) {
     runCase(`sonnet 5.5 receives ${effort} unclamped with an adaptive header`, () => {
       const f = mkFixture({ plan: `---\neffort: ${effort}\n---\n# task\n`,

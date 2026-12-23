@@ -4,6 +4,7 @@ const api = require('./forge-attempt-recovery');
 const { ceilingFromRoute } = require('./forge-worker-timeout');
 async function main() {
   await adapterPreflightRecovery();
+  await svnResetRefusalDiagnostic();
   const linkedFixtures = require('./forge-loop-failure.test'), linkedFixture = linkedFixtures.fixture();
   try {
     const consumed = linkedFixtures.consume(linkedFixture);
@@ -100,6 +101,49 @@ async function main() {
   stateSchema(identity, attempt);
   await migratedLimits(identity, route, attempt, inspection, candidateSet);
   console.log('PASS recovery without cumulative clock, canonical candidate provenance/order, adapters, caller repair, pending IDs and live exception');
+}
+async function svnResetRefusalDiagnostic() {
+  const fs = require('fs'), path = require('path');
+  const fixtures = require('./forge-code-roots.test');
+  const reset = require('./forge-surgical-reset'), roots = require('./forge-code-roots');
+  const f = fixtures.fixture('svn');
+  try {
+    const tracked = path.join(f.a, 'same.txt');
+    const file = name => path.join(f.dir, name);
+    const route = { unit_type: 'execute-task', host_runtime: 'codex', resolved_worker_engine: 'claude',
+      worker_mode: 'sidecar', model: 'claude-sonnet-5', effort: 'high', tier: 'standard', dispatch_allowed: true };
+    const request = { cwd: f.a, contextRoot: f.owner, scope: 'milestone', phase: 'execute', unitType: 'execute-task',
+      milestoneId: 'M001', sliceId: 'S01', taskId: 'T01', dispatchId: 'svn-active-output-evidence', workflowId: 'fixture',
+      route, execution_contract: f.contract, resultFile: file('result.json') };
+    const stateFile = file('recovery.json'), receiptFile = file('receipt.json'), resetState = file('reset.json');
+    fs.appendFileSync(tracked, 'Inherited edit\n');
+    reset.initState(resetState, { cwd: f.a, attempt: request.dispatchId, executionContract: f.contract });
+    fs.appendFileSync(tracked, 'Interrupted output\n');
+    const liveBytes = fs.readFileSync(tracked);
+    const receipt = JSON.stringify({ phase: 'failed', dispatch_id: request.dispatchId,
+      recovery_identity_sha256: roots.digest(api.requestIdentity(request)),
+      failure: { reason_code: 'claude-output-limit', provider_called: 'unknown' } });
+    fs.writeFileSync(receiptFile, receipt);
+    api.captureFailure({ stateFile, receiptFile, request, unit: 'execute-task/T01', route, contract: f.contract,
+      error: { code: 'claude-output-limit', provider_called: 'unknown' } });
+    await assert.rejects(api.recoverAttempt({ stateFile, receiptFile, request, executionContract: f.contract,
+      processProbe: () => 'stopped',
+      reconcile: () => {
+        const result = reset.reconcileFailedAttempt(resetState, { failed: true, processStopped: true, verifyOwnership: () => true });
+        return { ...result, reset_diagnostic: { ...result.reset_diagnostic, internal_path: tracked } };
+      },
+      invoke: () => assert.fail('missing SVN evidence must refuse before provider entry'),
+    }), error => {
+      assert.strictEqual(error.code, 'recovery-writer-reconciliation-required');
+      assert.deepStrictEqual(error.reset_diagnostic, { schema_version: 1, kind: 'svn-reconciliation-evidence-required',
+        root_id: 'alpha', reason_code: 'reset-pre-dirty-changed', required_evidence: 'original-pre-attempt-content-and-properties' });
+      return true;
+    });
+    assert.deepStrictEqual(fs.readFileSync(tracked), liveBytes);
+    assert.strictEqual(fs.readFileSync(receiptFile, 'utf8'), receipt);
+    assert.strictEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')).reservations, undefined);
+    console.log('PASS SVN reset refusal carries closed evidence requirements through recovery with original bytes and receipt intact');
+  } finally { f.cleanup(); }
 }
 async function continuationCrashRace() {
   const fs = require('fs'), path = require('path'), cp = require('child_process');
@@ -1136,4 +1180,6 @@ async function resumeRecovery() {
   process.stdout.write(JSON.stringify({ native, afterReservation, state: session.snapshot() }));
 }
 (process.argv[2] === '--continuation-crash' ? continuationCrash()
-  : process.argv[2] === '--resume-recovery' ? resumeRecovery() : main()).catch(error => { console.error(error); process.exitCode = 1; });
+  : process.argv[2] === '--resume-recovery' ? resumeRecovery()
+    : process.argv[2] === '--svn-reset-diagnostic-only' ? svnResetRefusalDiagnostic() : main())
+  .catch(error => { console.error(error); process.exitCode = 1; });

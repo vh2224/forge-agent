@@ -3224,11 +3224,20 @@ Unknown or possible invocation refuses this transition. Preserve the original
 reservation, attempts, route provenance and historical clocks.
 
 The public `recoverUnitSidecar` path rebuilds and binds the complete final native
-milestone execute-task payload before consumption. Other public phase/scope adapters
-refuse this new transition until they implement the same consumption contract;
-their existing recovery paths remain unchanged. A durable continuation records the original and final
-request hashes and the validated invocation. Its compare-and-swap consumption
-precedes the actual callback, so a concurrent caller or crash cannot invoke twice.
+milestone `execute-task` payload before consumption. The same transition supports
+a milestone `plan-slice` with a stopped, failed read-only sidecar attempt. Resume
+that plan with the exact `resumeReservation.sha256`, the
+`uninvoked-native-reservation` transition and the trusted live adapter. The adapter
+reattests the original receipt, request, history, physical roots and zero native
+calls. When the original plan used `promptFile`, independent history also binds
+the file's physical location and bytes. The native adapter packages the verified
+file content and checks that the file still matches before dispatch. Read-only
+planning rechecks the roots without resetting them. Writer-capable attempts require
+the existing reconciliation proof.
+
+A durable continuation records the original and final request hashes and the
+validated invocation. Its compare-and-swap consumption precedes the actual
+callback, so a concurrent caller or crash cannot invoke twice.
 `dispatch-possible` without a saved result requires reconciliation, never blind retry.
 
 For milestone execution, `forge-native-recovery-delivery` supplies a dedicated

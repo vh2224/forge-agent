@@ -882,6 +882,14 @@ authorship; timestamps never prove ownership. Milestone delivery captures real c
 and source envelopes per root, persists validated response before capture/publication
 and replays without inference. Changed plan/code/protected metadata refuses replay.
 
+When SVN preflight detects that an edit from before the attempt has changed,
+`reset_diagnostic` identifies the root and asks for the original content and
+properties. For a delta whose origin is unproved, the diagnostic asks for
+independent attribution and proof that unrelated content will be preserved,
+including cache files from other processes. Opaque recovery evidence and
+explicit reconciliation still govern the next writer. These preflight refusals
+record the roots as pending and preserve the checkout.
+
 Inspect process and receipt before another attempt. Valid saved response uses canonical
 single publication/replay. Timeout has undetermined cause; standing authority permits
 a valid untried candidate without another confirmation. Known caller defects require

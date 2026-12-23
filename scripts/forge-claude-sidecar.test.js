@@ -940,6 +940,23 @@ test('a known older CLI refuses before the turn spawn', async () => {
   assert.deepStrictEqual(tempPromptDirs(), []);
 });
 
+test('the Claude 5.6 CLI floor is enforced before either model spawns', async () => {
+  const fixture = versionFixture('pre-5.6', '2.1.334 (Claude Code)\n');
+  for (const model of ['claude-sonnet-5-6', 'claude-opus-5-6']) {
+    const records = [];
+    const probes = [];
+    const adapter = loadAdapter({ spawnImpl: recordingSpawn(records) });
+    const error = await expectCode(adapter.invokeClaudeSidecar({
+      cwd: WORKSPACE, prompt: 'old Claude 5.6 CLI', timeoutMs: 15000, model, effort: 'high',
+      sourceEnv: sourceEnvFor(fixture), probeRunner: countingProbe(probes),
+    }), adapter.CLAUDE_SIDECAR_REASON_CODES.CLI_VERSION_UNSUPPORTED);
+    assert.deepStrictEqual(error.policy, { cli_version: '2.1.334', min_version: '2.1.354', model });
+    assert.strictEqual(probes.length, 1);
+    assert.strictEqual(records.length, 0, `${model} never spawned a turn`);
+  }
+  assert.deepStrictEqual(tempPromptDirs(), []);
+});
+
 test('an unverifiable version is diagnosed and the turn still runs', async () => {
   for (const fixture of [VERSION_GARBAGE, VERSION_FAILING]) {
     const records = [];

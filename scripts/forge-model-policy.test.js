@@ -48,7 +48,8 @@ test('table integrity: version, documented entries carry URL sources and consult
   assert.ok(Object.isFrozen(policy.MODEL_POLICY) && Object.isFrozen(policy.MODEL_POLICY['claude-sonnet-5-5']));
   for (const [id, entry] of Object.entries(policy.MODEL_POLICY)) {
     assert.ok(['documented', 'legacy-preserved'].includes(entry.status), id);
-    assert.strictEqual(entry.consulted_at, '2026-09-30', id);
+    assert.strictEqual(entry.consulted_at, ['claude-sonnet-5-6', 'claude-opus-5-6'].includes(id)
+      ? '2026-12-23' : '2026-09-30', id);
     if (entry.status === 'documented') {
       assert.ok(entry.sources.length > 0 && entry.sources.every(url => /^https:\/\//.test(url)), id);
       assert.ok(Array.isArray(entry.efforts), `${id} lists documented efforts`);
@@ -146,6 +147,28 @@ test('transport support: CLI minimum version and native alias-only', () => {
   assert.ok(native.diagnostics.some(d => d.code === 'native-alias-not-version-proof'));
   assert.strictEqual(policy.transportSupport({ model: 'claude-sonnet-5', transport: 'claude-cli' }).min_version, null,
     'models without a minimum keep the probe-free path');
+});
+
+test('Sonnet and Opus 5.6 preserve documented efforts and check the Claude CLI floor', () => {
+  for (const model of ['claude-sonnet-5-6', 'claude-opus-5-6']) {
+    for (const effort of EFFORTS) {
+      const result = policy.applyEffortPolicy({ model, effort });
+      assert.deepStrictEqual([result.effort, result.entry, result.clamped, result.diagnostics], [effort, model, false, []]);
+      assert.strictEqual(policy.evaluateThinking({ model, effort }).mode_effective, 'adaptive');
+    }
+    assert.strictEqual(policy.matchPolicy(`${model}[1m]`).id, model);
+    assert.strictEqual(policy.evaluateThinking({ model, effort: 'high', mode: 'between_tools', transport: 'api' }).ok, false);
+    assert.strictEqual(policy.evaluateThinking({ model, effort: 'high', mode: 'disabled' }).ok, false);
+    for (const cliVersion of ['2.1.334', '2.1.353']) {
+      const old = policy.transportSupport({ model, transport: 'claude-cli', cliVersion });
+      assert.deepStrictEqual([old.supported, old.reason_code, old.min_version], [false, 'claude-cli-version-unsupported', '2.1.354']);
+    }
+    assert.strictEqual(policy.transportSupport({ model, transport: 'claude-cli', cliVersion: '2.1.354' }).supported, true);
+    const unverified = policy.transportSupport({ model, transport: 'claude-cli' });
+    assert.ok(unverified.supported && unverified.diagnostics.some(d => d.code === 'transport-version-unverified'));
+    const native = policy.transportSupport({ model, transport: 'claude-native', cliVersion: '2.1.334' });
+    assert.deepStrictEqual([native.supported, native.min_version, native.version_proof], [true, null, 'alias-only']);
+  }
 });
 
 test('CLI emits one JSON line and never changes the model', () => {
