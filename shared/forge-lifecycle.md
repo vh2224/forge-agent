@@ -326,6 +326,12 @@ The live dependency contract is:
   each possible writer root as `{root_id, process_stopped:true, reconciled:true}`.
   Use the original baseline and the existing reconciliation/reset helpers when
   available; reset still requires proved authorship and process termination.
+- An ordinary partial pause also accepts the original native milestone
+  `execute-task` receipt in `executed` with a valid `partial` result. The live
+  observer binds it to the BEGIN and reconciles every root. The controller
+  checks the retained manifest, current claim and returned code before pausing.
+  The receipt stays in `executed`, the write claim stays held and pending
+  questions carry forward. The owner can then use normal plan-mutation admission.
 - `replaySavedResponse` uses the original request's validation/publication path.
   Consumption stays blocked while a candidate requires that path.
 - `captureEntryBaseline` returns `{sha256, roots}` from a fresh verified baseline;
