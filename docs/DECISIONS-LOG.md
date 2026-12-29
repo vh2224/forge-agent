@@ -1388,3 +1388,9 @@ Verification reconstructs the original post-join census by restoring just those 
 A resumed native plan can return successfully after the selected lease expires. The publisher first holds the admitted return in a private, size-bounded record linked to the exact started receipt. The native handoff or the owner’s independently observed legacy return must authorize that write. Host invocation and readback guards remain part of admission.
 
 The original lease identity and publisher binding must be current before moving to ready or publishing. A retained ready result is checked against the private return before materialization. A replay of the same bytes can finish without a second callback after the owner renews the original generation. The fixture also refuses unauthenticated retention and a changed ready checksum.
+
+## 2026-12-29 - Reconcile later owner work before pausing a native SVN partial (#686)
+
+A stopped single-root native task can be paused after the owner attests an exact set of newly added or modified ordinary SVN files outside the original write claim. The controller validates the returned receipt against its original census, verifies the current claimed bytes and SVN revision range, remembers the attested delta in the pause and demands the same delta at resume. Unattributed changes, claimed drift and changed baselines remain closed.
+
+An unenrolled slice may amend writes when its owner mutation history already admits an identical, strict graph. The mutation keeps the original slice unenrolled and maintains a checked semantic anchor. A historical slice with no such admission still cannot use this path.
