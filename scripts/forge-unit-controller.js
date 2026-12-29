@@ -1484,7 +1484,7 @@ function resumedPause(cwd, input, unit, options) {
     || sha(lookupRecord(cwd, 'boundary', unit.key)) !== sha(paused.boundary)
     || input.slice && input.slice !== origin.begin.after.state.active_slice) throw new ControllerError('unit-identity-mismatch', 'resume requires the exact durable paused unit');
   if (origin.kind === 'partial') {
-    const live = inspectSettledAttempt(cwd, origin.begin, options, ['partial', 'blocked'], false);
+    const live = inspectSettledAttempt(cwd, origin.begin, options, ['partial', 'blocked'], { replaySource: false, allowNativePartial: true });
     if (!live || sha(live) !== sha(paused.result.output.partial_attempt)) throw new ControllerError('attempt-evidence-changed', 'paused attempt changed before resume');
   }
   const observesPublication = origin.kind === 'dispatch' && unit.type !== 'execute-task'
@@ -4039,7 +4039,7 @@ function runTerminal(cwd, transaction, begin, input, options, guard) {
 // The locator is data. The live inspector must bind its actual request/receipt
 // and stopped writer to THIS begin, including all physical roots. JSON flags,
 // inactivity, an expired lease and a partial string are insufficient.
-function inspectSettledAttempt(cwd, begin, options, statuses, replaySource = true) {
+function inspectSettledAttempt(cwd, begin, options, statuses, { replaySource = true, allowNativePartial = false, reactivatingOwner } = {}) {
   if (typeof options?.inspectAttempt !== 'function' || typeof options?.processProbe !== 'function'
     || typeof options?.reconcileRoots !== 'function') throw new ControllerError('attempt-inspector-required', 'live attempt and root reconciliation required');
   const context = originalAttemptContext(cwd, begin, options.inspectAttempt({ cwd, begin: clone(begin), references: {} }), options);
@@ -4053,24 +4053,54 @@ function inspectSettledAttempt(cwd, begin, options, statuses, replaySource = tru
   // when the retained wire bytes reproduce it; a stored hash never substitutes.
   if (archived && archived.caller_request_sha256 === null) throw new ControllerError('request-retention-caller-hash-unavailable', 'archived request cannot reproduce the original caller hash');
   const inspection = recovery.inspectReceipt(context.receipt_path, { request: archived?.linked ? undefined : context.request, processProbe: options.processProbe });
-  const receipt = inspection.receipt;
+  let receipt = inspection.receipt;
   if (receipt.fingerprint !== (archived ? archived.fingerprint : require('./forge-unit-sidecar').artifactFingerprint(context.request))
     || archived && archived.receipt_sha256 !== inspection.receipt_sha256
     || receipt.recovery_identity_sha256 && receipt.recovery_identity_sha256 !== rootsApi.digest(identity)) throw new ControllerError('attempt-identity-mismatch', 'receipt differs from actual request');
   if (inspection.process_stopped !== true) throw new ControllerError('process-not-stopped', 'writer has not been proved stopped');
-  if (receipt.phase !== 'ready' || !statuses.includes(receipt.result?.status)) throw new ControllerError('settled-result-required', 'canonical ready result with the declared status required');
+  const request = context.request;
+  const nativePartial = allowNativePartial && receipt.phase === 'executed'
+    && receipt.kind === 'milestone-native-continuation' && receipt.result?.status === 'partial'
+    && identity.scope === 'milestone' && identity.phase === 'execute' && identity.unit_type === 'execute-task'
+    && request.route?.worker_mode === 'native' && request.route.dispatch_allowed === true
+    && request.execution_contract && !archived && !begin.batch && !begin.linked_entry && !request.linked_begin_key
+    && request.batch_id === undefined && !request.memberHandle && !request.claim?.batch_roots;
+  if ((!nativePartial && receipt.phase !== 'ready') || !statuses.includes(receipt.result?.status)) {
+    throw new ControllerError('settled-result-required', 'canonical settled result with the declared status required');
+  }
   if (replaySource && receipt.execution) require('./forge-task-execution').assertReplay(context.request, receipt);
   const roots = physicalRoots(context.roots);
   const required = [cwd, context.request.cwd, context.request.contextRoot, context.request.execution_contract?.owner,
     ...(context.request.execution_contract?.code_roots || []).map(root => root.path)].filter(Boolean);
   if (required.some(file => !roots.some(root => root.path === fs.realpathSync.native(file)))) throw new ControllerError('roots-unverified', 'attempt root omitted');
+  if (nativePartial && (rootsApi.key(identity.owner) !== rootsApi.key(fs.realpathSync.native(cwd))
+      || begin.workflow_binding && request.workflowId !== begin.workflow_binding.workflow_id
+      || reactivatingOwner && request.runId !== reactivatingOwner))
+    throw new ControllerError('attempt-identity-mismatch', 'native request owner or workflow differs from begin');
+  if (nativePartial && request.execution_contract.code_roots.some(root =>
+    !roots.some(observed => observed.root_id === root.id && observed.path === fs.realpathSync.native(root.path))))
+    throw new ControllerError('roots-unverified', 'native attempt root identity differs');
   for (const root of roots) {
     const observed = options.reconcileRoots({ cwd, root, context, inspection, begin: clone(begin) });
     if (!observed || observed.root_id !== root.root_id || observed.process_stopped !== true || observed.reconciled !== true) throw new ControllerError('roots-unreconciled', 'actual root reconciliation required');
   }
+  if (nativePartial) {
+    try {
+      receipt = require('./forge-native-recovery-delivery').inspectReturnedPartial({
+        request, identity, receiptFile: context.receipt_path, receiptSha: inspection.receipt_sha256, checkInputs: replaySource,
+        reactivatingOwner: reactivatingOwner !== undefined,
+      });
+    } catch {
+      throw new ControllerError('attempt-evidence-changed', 'native partial custody or root state differs');
+    }
+    const current = recovery.inspectReceipt(context.receipt_path, { processProbe: options.processProbe });
+    if (current.receipt_sha256 !== inspection.receipt_sha256) throw new ControllerError('attempt-evidence-changed', 'native partial receipt changed');
+    if (current.process_stopped !== true) throw new ControllerError('process-not-stopped', 'writer has not been proved stopped');
+  }
   const { mergePendingQuestions } = require('./forge-interaction');
   const unresolvedInputs = (receipt.input_pending_questions || []).filter(row => row?.status !== 'resolved');
-  const retained = mergePendingQuestions(receipt.pending_questions || [], unresolvedInputs);
+  const retained = nativePartial ? request.pending_questions || []
+    : mergePendingQuestions(receipt.pending_questions || [], unresolvedInputs);
   const pending = mergePendingQuestions(retained, receipt.result.questions || []);
   return { begin_key: begin.idempotency_key, begin_checksum: sha(begin), receipt_sha256: inspection.receipt_sha256,
     request_sha256: archived ? archived.caller_request_sha256 : recovery.callerRequestHash(context.request), claim_sha256: rootsApi.digest(context.request.claim || null),
@@ -4133,7 +4163,7 @@ function pauseDecomposition(cwd, input, options = {}) {
     // may have incremented repair_count, but its executable contract must still
     // be the admitted generation; receipt/request and stopped/root proof stay exact.
     require('./forge-plan-validation').assertSliceGeneration(cwd, { milestone: begin.milestone, slice: begin.after.state.active_slice });
-    const live = inspectSettledAttempt(cwd, begin, options, DECOMPOSABLE_ATTEMPT_STATUSES, false);
+    const live = inspectSettledAttempt(cwd, begin, options, DECOMPOSABLE_ATTEMPT_STATUSES, { replaySource: false });
     if (live.pending_questions.some(row => row.status === 'pending')) throw new ControllerError('pending-questions', 'decompose retains unanswered decisions');
     const plan = require('./forge-plan-validation').readOwnerTaskPlan(cwd, { milestone: begin.milestone, slice: begin.after.state.active_slice, task: begin.unit.id });
     if (plan.status !== 'ok') throw new ControllerError('attempt-evidence-missing', 'the current canonical parent plan is unavailable');
@@ -4562,7 +4592,7 @@ function decompositionEntry(cwd, input, unit, ownerToken, hostRuntime, options) 
   {
     const begin = lookupRecord(cwd, 'transaction', stored.begin_key);
     if (!begin || sha(begin) !== stored.begin_checksum) throw new ControllerError('attempt-evidence-changed', 'parent begin changed');
-    const { plan_sha256, original_plan_sha256, plan_transition, workflow_id, parent_step, max_steps, ...original } = stored, live = inspectSettledAttempt(cwd, begin, options, DECOMPOSABLE_ATTEMPT_STATUSES, false);
+    const { plan_sha256, original_plan_sha256, plan_transition, workflow_id, parent_step, max_steps, ...original } = stored, live = inspectSettledAttempt(cwd, begin, options, DECOMPOSABLE_ATTEMPT_STATUSES, { replaySource: false });
     if (sha(original) !== sha(live) || live.pending_questions.some(row => row.status === 'pending')) throw new ControllerError('attempt-evidence-changed', 'paused evidence or questions changed');
     const oldLease = forgeLease.readLease(forgeLease.leaseFile(cwd, paused.unit.key));
     if (oldLease.record || oldLease.corrupt) throw new ControllerError('lease-active', 'the parent is not released');
@@ -4598,7 +4628,7 @@ function pausePartial(cwd, input, options = {}) {
     const begin = terminalIdentity(cwd, input), key = input.idempotency_key;
     const existing = lookupRecord(cwd, 'transaction', key);
     if (existing && (existing.action !== 'pause' || existing.result?.output?.partial_attempt?.begin_key !== begin.idempotency_key)) throw new ControllerError('record-conflict', 'partial pause key differs');
-    const proof = inspectSettledAttempt(cwd, begin, options, ['partial', 'blocked']);
+    const proof = inspectSettledAttempt(cwd, begin, options, ['partial', 'blocked'], { allowNativePartial: true });
     if (!existing) assertPartialLineage(cwd, begin, key, proof, options);
     if (input.result?.status !== proof.status || existing && sha(existing.result.output.partial_attempt) !== sha(proof)) throw new ControllerError('attempt-evidence-changed', 'partial evidence changed');
     return transitionInside(cwd, { ...input, action: 'pause', unit: begin.unit, generation: begin.lease_generation,
@@ -4618,7 +4648,9 @@ function inspectPausedAttempt(cwd, record, options) {
   handoff(cwd, { unit: paused.unit.key, next_host_runtime: record.host_runtime }, options);
   const begin = lookupRecord(cwd, 'transaction', stored.begin_key);
   if (!begin || sha(begin) !== stored.begin_checksum) throw new ControllerError('attempt-evidence-changed', 'partial begin changed');
-  const live = inspectSettledAttempt(cwd, begin, options, ['partial', 'blocked'], false);
+  const live = inspectSettledAttempt(cwd, begin, options, ['partial', 'blocked'], {
+    replaySource: false, allowNativePartial: true, reactivatingOwner: record.id,
+  });
   if (sha(live) !== sha(stored) || live.claim_sha256 !== require('./forge-code-roots').digest(record.write_claim)) throw new ControllerError('attempt-evidence-changed', 'partial claim or attempt changed');
   require('./forge-code-roots').claimGroups(record.write_claim);
   return { unit: paused.unit.key, receipt_sha256: live.receipt_sha256, request_sha256: live.request_sha256 };

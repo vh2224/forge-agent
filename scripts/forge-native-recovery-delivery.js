@@ -591,6 +591,65 @@ function publicationRead(file,maxBytes){
   if(observed.stat.nlink!==1)fail('native-publication-path-type');physical();
   return observed.buffer;
 }
+
+// The controller supplies the original BEGIN-bound request and freshly reconciles
+// the stopped writer. This checks its returned evidence without running verification.
+function inspectReturnedPartial({ request, identity, receiptFile, receiptSha, checkInputs, reactivatingOwner }) {
+  const roots = api('forge-code-roots');
+  const execution = api('forge-task-execution');
+  const recovery = api('forge-attempt-recovery');
+  const custody = api('forge-write-claim');
+  const { claim, execution_contract: contract, resultFile } = request;
+  const held = request.runId && api('forge-runs').get(request.contextRoot || request.cwd, request.runId);
+  if (claim?.schema_version !== 2 || !claim.generation || claim.unit !== 'execute-task/' + identity.task_id
+      || !held || held.kind !== 'milestone' || held.batch_locator
+      || (held.active !== true && !(reactivatingOwner && held.active === false))
+      || !custody.isHeld(held.write_claim) || roots.digest(held.write_claim) !== roots.digest(claim)
+      || !custody.ordinaryRetainedProjection(held, contract)) fail('execution-claim-generation-stale');
+  roots.claimGroups(claim);
+  if (typeof resultFile !== 'string' || !path.isAbsolute(resultFile)
+      || path.resolve(receiptFile) !== path.resolve(resultFile + '.receipt.json.' + receiptSha + '.json'))
+    fail('native-partial-receipt-path');
+  const manifestFile = path.resolve(resultFile + '.manifest.json');
+  const read = file => {
+    const resolved = path.resolve(file);
+    recovery.validateStateTarget(resolved, request, contract);
+    return publicationRead(resolved, 16 * 1024 * 1024);
+  };
+  const receiptBytes = read(receiptFile);
+  if (hash(receiptBytes) !== receiptSha) fail('native-partial-receipt-changed');
+  const receipt = JSON.parse(receiptBytes);
+  const manifestBytes = read(manifestFile);
+  if (hash(manifestBytes) !== receipt.manifest_sha256) fail('native-partial-manifest-changed');
+  const manifest = JSON.parse(manifestBytes);
+  if (receipt.kind !== 'milestone-native-continuation' || receipt.phase !== 'executed'
+      || receipt.result?.status !== 'partial' || !resultContract.validate(receipt.result).ok
+      || receipt.dispatch_id !== request.dispatchId || receipt.recovery_identity_sha256 !== roots.digest(identity)
+      || roots.digest(receipt.route) !== roots.digest(request.route)
+      || roots.digest(manifest.request) !== roots.digest(wireProjection(request))
+      || roots.digest(manifest.prepared?.execution_contract) !== roots.digest(contract))
+    fail('native-partial-binding');
+  const writes = manifest.prepared.claims;
+  if (!Array.isArray(writes) || !writes.length
+      || (roots.digest(claim.execution_contract) !== roots.digest(contract)
+        || writes.some(write => !claim.paths.some(heldPath => roots.covers(heldPath, write))))
+      && !custody.coversRetainedExecution(held, contract, writes)) fail('execution-held-claim-mismatch');
+  assertSvnCensusReferences(svnCensusReferences(manifest.prepared.snapshots, resultFile));
+  if (checkInputs) {
+    const plan = readInput(request.planFile);
+    if (hash(plan) !== manifest.plan_sha256 || hash(readInput(request.contextFile)) !== manifest.context_sha256
+        || manifest.inputs.some(input => hash(readInput(input.file)) !== input.sha256)
+        || roots.digest(roots.validatePlan(plan.toString('utf8'), contract).writes) !== roots.digest(writes))
+      fail('native-partial-input-changed');
+  }
+  if (roots.digest(execution.replayState(request.cwd, contract)) !== roots.digest(receipt.code_state))
+    fail('native-partial-code-changed');
+  // Verify only attribution and claimed paths from the original baseline.
+  execution.verifyResult(request.cwd, manifest.prepared, receipt.result);
+  if (hash(read(manifestFile)) !== receipt.manifest_sha256 || hash(read(receiptFile)) !== receiptSha)
+    fail('native-partial-evidence-changed');
+  return receipt;
+}
 function artifactTarget(owner,relative){
   if(typeof relative!=='string'||!relative.startsWith('.gsd/')||relative.includes('\\')
       ||path.posix.normalize(relative)!==relative||relative.split('/').some(part=>!part||part==='.'||part==='..'))fail('native-publication-artifact-path');
@@ -1290,4 +1349,4 @@ async function replay({request,recovery,runtime,nativeOptions}) {
   const verified=successor(()=>session.verify(effectiveResult)),published=successor(()=>session.publish(effectiveResult));
   return {action:'replay',provider_called:false,result:{verified,published}};
 }
-module.exports={prepare,replay,readSnapshotSvnState,SVN_STATE_MAX_BYTES,getPublicationWitness,assertOriginalPublicationWitness,getPublicationAttemptWitness,assertOriginalPublicationAttemptWitness,requireExplicitVerify,criterionBindings,resultContract,packagePrompt,readInput,INPUT_MAX_BYTES,createLeaseRenewalReconciliation,reconcileLeaseRenewalSurface,createDocumentaryContinuation,createVerificationContinuation,isGlobalEvidenceLine,isObservedTestLine,createRetainedVerificationOutput};
+module.exports={prepare,replay,inspectReturnedPartial,readSnapshotSvnState,SVN_STATE_MAX_BYTES,getPublicationWitness,assertOriginalPublicationWitness,getPublicationAttemptWitness,assertOriginalPublicationAttemptWitness,requireExplicitVerify,criterionBindings,resultContract,packagePrompt,readInput,INPUT_MAX_BYTES,createLeaseRenewalReconciliation,reconcileLeaseRenewalSurface,createDocumentaryContinuation,createVerificationContinuation,isGlobalEvidenceLine,isObservedTestLine,createRetainedVerificationOutput};
