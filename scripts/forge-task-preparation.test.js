@@ -98,6 +98,25 @@ function codexCapabilities() {
 }
 
 async function main() {
+  await test('a standalone plan rejects an implicit nested SVN execution root before routing', async () => {
+    const { checkout, command } = require('./forge-code-roots.test');
+    const request = fixture({ phase: 'plan' });
+    const svnRoot = checkout(path.join(path.dirname(request.cwd), 'svn'), 'svn');
+    const owner = path.join(svnRoot, 'widget');
+    fs.mkdirSync(path.join(owner, '.gsd'), { recursive: true });
+    command('svn', ['add', '--depth', 'empty', 'widget'], svnRoot);
+    command('svn', ['commit', '-m', 'fixture widget', 'widget'], svnRoot);
+    const nested = { ...request, cwd: owner, contextRoot: owner };
+    const refused = await prep.prepareStandaloneTask(nested, {
+      resolveDispatch() { assert.fail('An invalid execution root must not reach routing'); },
+    });
+    assert.equal(refused.reason_code, 'root-checkout-required');
+    assert.equal(refused.provider_called, false);
+    assert.equal(fs.existsSync(nested.resultFile + '.receipt.json'), false);
+    assert.equal(fs.existsSync(artifactPath(nested)), false);
+    assert.equal(require('./forge-owner-transport-window').observed(owner), null);
+  });
+
   await test('the standalone skill plan example satisfies the real artifact validator', () => {
     const skill = fs.readFileSync(path.join(__dirname, '..', 'skills', 'forge-task', 'SKILL.md'), 'utf8');
     const frontmatter = skill.match(/<!-- forge:standalone-plan-example:start -->\r?\n([\s\S]+?)\r?\n<!-- forge:standalone-plan-example:end -->/)?.[1];

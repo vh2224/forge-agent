@@ -490,6 +490,15 @@ async function startStandaloneTaskPreparationCore(rawRequest, deps = {}) {
     return refused(error.code === 'dispatch-identity-conflict' ? 'validation' : 'publication',
       error.code || 'preparation-replay-failed');
   }
+  // A fresh plan needs a real checkout for its later execution preflight.
+  // Existing attempts above keep their original fingerprints and replay rules.
+  if (request.phase === 'plan' && !request.execution_contract) {
+    try {
+      require('./forge-code-roots').singleContract(request.contextRoot || request.cwd, request.cwd);
+    } catch (error) {
+      return refused('input', error.code || 'preparation-execution-root-invalid', null, false);
+    }
+  }
   // A continuation's source receipt is needed only to authorize a new attempt.
   // Once this dispatch is ready, its own receipt is sufficient for replay even
   // if the earlier partial result has since been archived.

@@ -5,6 +5,7 @@ const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const roots=require('./forge-code-roots'),windows=require('./forge-owner-transport-window'),runs=require('./forge-runs');
 const adapters=new WeakMap(),digest=roots.digest;
 const REJECTED_PREPARATION = 'rejected-readonly-preparation-coordination-v1';
+const NESTED_SVN_PLAN = 'nested-svn-plan-rejection-v1';
 function fail(code){throw Object.assign(new Error(code),{code});}
 function read(file,limit=65536,optional=false){
  try{
@@ -85,23 +86,74 @@ function rejectedReadOnlyPlan(q, receipt, ownerSurface) {
  }catch{return null;}
 }
 
-function measureTask({owner,request,receiptCopy}){
+function measureNestedSvnPlanRejection(owner, request, receipt, prep) {
+ const failure = receipt?.failure;
+ const final = receipt?.final_evidence;
+ const candidate = receipt?.saved_candidate;
+ const returned = candidate?.result;
+ if (request.phase !== 'plan' || request.execution_contract || receipt?.phase !== 'failed'
+     || failure?.reason_code !== 'root-checkout-required' || failure.provider_called !== true
+     || failure.recovery !== 'operator-required' || receipt.route?.worker_mode !== 'sidecar'
+     || receipt.route.resolved_worker_engine !== 'claude' || receipt.route.host_runtime !== request.hostRuntime
+     || final?.stage !== 'returned' || final.provider_called !== true || final.transport !== 'claude-cli'
+     || final.scope !== request.scope || final.phase !== 'plan' || final.unit_type !== 'plan-milestone'
+     || final.dispatch_id !== request.dispatchId || final.host !== request.hostRuntime || final.worker !== 'claude'
+     || !/^[a-f0-9]{64}$/.test(final.request?.sha256 || '')
+     || returned?.status !== 'done' || returned.questions?.length !== 0 || returned.artifacts?.length !== 1
+     || candidate.plan_sha256 != null || candidate.sha256 !== digest(returned)) return null;
+ const artifact = prep.requiredArtifact(request);
+ if (returned.artifacts[0].path !== artifact || receipt.before_state?.[artifact] !== null
+     || Object.keys(receipt.before_state).length !== 1 || fs.existsSync(path.resolve(owner, artifact))
+     || !prep.inspectPhaseContent('plan', request.taskId, returned.artifacts[0].content).ok) return null;
+ const cwd = roots.realDirectory(request.cwd);
+ if (roots.key(cwd) !== roots.key(owner)) return null;
+ const svn = require('child_process').spawnSync('svn', ['info', '--show-item', 'wc-root', '--', cwd + '@'], {
+   cwd, encoding: 'utf8', windowsHide: true, timeout: 15000,
+ });
+ if (svn.status !== 0 || !svn.stdout.trim()) return null;
+ const checkout = roots.realDirectory(svn.stdout.trim());
+ if (roots.key(checkout) === roots.key(cwd) || !roots.within(checkout, cwd)) return null;
+ // This is only the checkout census for coordination recovery. The original
+ // request and its failed candidate retain their original execution scope.
+ return {
+   contract: roots.singleContract(owner, checkout),
+   retained: { candidate_sha256: candidate.sha256, returned_request_sha256: final.request.sha256 },
+ };
+}
+
+function measureTask({owner,request,receiptCopy,svnSnapshotLimits}){
  owner=roots.realDirectory(owner);const prep=require('./forge-task-preparation'),q=prep.validateRequest(request),fingerprint=prep.preparationRequestFingerprint(q);
  if(roots.key(roots.realDirectory(q.contextRoot||q.cwd))!==roots.key(owner))fail('owner-window-request-mismatch');
  const runBytes=read(runs.runFile(owner,q.taskId)),run=JSON.parse(runBytes);
  if(run.id!==q.taskId||run.kind!=='task'||!['claude','codex'].includes(run.host_runtime)||typeof run.session_id!=='string')fail('owner-window-run-binding-mismatch');
- const contract=q.execution_contract||roots.singleContract(owner,q.cwd);roots.validateContract(contract,{revalidate:true});
- const census=require('./forge-owner-recovery-roots').measure({owner,contract,run});
  const evidence=require('./forge-owner-recovery-receipt').measure({owner,request:q,fingerprint,receiptCopy,read}),receipt=evidence.receipt;
+ let contract = q.execution_contract, nested = null;
+ if (!contract) {
+  try { contract = roots.singleContract(owner, q.cwd); }
+  catch (error) {
+   if (error.code !== 'root-checkout-required') throw error;
+   nested = measureNestedSvnPlanRejection(owner, q, receipt, prep);
+   if (!nested) throw error;
+   contract = nested.contract;
+  }
+ }
+ if (svnSnapshotLimits !== undefined && !nested) fail('owner-window-svn-snapshot-policy-unsupported');
+ roots.validateContract(contract,{revalidate:true});
+ const census=require('./forge-owner-recovery-roots').measure({owner,contract,run});
  const custody=require('./forge-preparation-custody-profile');
  const channels=custody.eligible(receipt)?custody.inspectChannels({request:q,read}):null,limited=channels!==null&&!channels.candidate;
+ const ownerSurface = limited ? null : digest(require('./forge-task-execution').protectedSnapshot(owner));
+ if (nested && (!receipt.preparation_surface || ownerSurface !== digest(receipt.preparation_surface))) fail('owner-window-surface-drift');
  const surface=limited?custody.measure({owner,request:q,receipt,census,read}):{
-  owner_surface_sha256:digest(require('./forge-task-execution').protectedSnapshot(owner)),code_states:census.roots.map(root=>stableSnapshot(root)).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
+  owner_surface_sha256:ownerSurface,
+  code_states:nested?executionCodeStates(census,svnSnapshotLimits,false,NESTED_SVN_PLAN):census.roots.map(root=>stableSnapshot(root)).sort((a,b)=>a.root_id.localeCompare(b.root_id))};
  const rejected=limited?null:rejectedReadOnlyPlan(q,receipt,surface.owner_surface_sha256);
  const scope={schema_version:limited?2:1,owner,task_id:q.taskId,dispatch_id:q.dispatchId,previous_host_runtime:run.host_runtime,previous_host_session_sha256:digest(run.session_id),owner_identity_sha256:identity(owner),run_sha256:digest(runBytes),request_sha256:fingerprint,
   receipt:evidence.reference,worktree_bindings:census.bindings,
   ...surface,...(channels?.candidate?{retained_candidate_channels:channels}:{}),
-  ...(rejected?{measurement_profile:REJECTED_PREPARATION,rejected_terminal:rejected}:{})};
+  ...(rejected?{measurement_profile:REJECTED_PREPARATION,rejected_terminal:rejected}:{}),
+  ...(nested ? { measurement_profile: NESTED_SVN_PLAN, retained_plan: nested.retained,
+    ...(svnSnapshotLimits ? { svn_snapshot_limits: svnSnapshotLimits } : {}) } : {})};
  return{owner,run,request:q,receipt,scope};
 }
 // Execution recovery is a separate measurement, not a preparation waiver. It
@@ -159,7 +211,7 @@ function readSvnSnapshotLimits(value){
    ||(name==='timeoutMs'?limit>SVN_COORDINATION_MAX_TIMEOUT_MS:!Object.hasOwn(SVN_STRICT_POLICY,name))))fail('svn-snapshot-policy-invalid');
  return Object.fromEntries(entries.sort(([a],[b])=>a.localeCompare(b)));
 }
-function executionCodeStates(census,limits,native){
+function executionCodeStates(census,limits,native,measurementProfile='milestone-execution-coordination-v1'){
  return census.roots.map(root=>{
   if(native||root.vcs!=='svn')return stableSnapshot(root);
   try{
@@ -169,7 +221,7 @@ function executionCodeStates(census,limits,native){
   }
   catch(error){
    if(['svn-snapshot-limit','svn-snapshot-timeout'].includes(error.code)&&error.diagnostic){
-    error.ownerWindowSnapshot={root_id:root.id,snapshot_diagnostic:error.diagnostic};
+    error.ownerWindowSnapshot={measurement_profile:measurementProfile,root_id:root.id,snapshot_diagnostic:error.diagnostic};
    }
    throw error;
   }
@@ -281,16 +333,17 @@ function captureObserved({owner,request,receiptCopy,bootWitness,svnSnapshotLimit
  if(!['artifact-preparation','unit-execution'].includes(binding.kind)||(!native&&binding.coordination!=='observed-host-session-v1')
    ||!['codex','claude'].includes(binding.host_runtime)||!/^[a-f0-9]{64}$/.test(binding.host_session_sha256||''))fail('owner-window-binding-unsupported');
  const sidecar=binding.kind==='unit-execution'&&!native;
- if(svnSnapshotLimits!==undefined&&(!sidecar||!request))fail('owner-window-svn-snapshot-policy-unsupported');
+ if(svnSnapshotLimits!==undefined&&(!request||binding.kind==='unit-execution'&&!sidecar))fail('owner-window-svn-snapshot-policy-unsupported');
  if(!metadata?.owner_token||!metadata.generation)fail('owner-window-unmeasured');
  const runFile=runs.runFile(owner,binding.task_id),runBytes=read(runFile),run=JSON.parse(runBytes);
  if(run.id!==binding.task_id||run.kind!==(binding.kind==='unit-execution'?'milestone':'task')||run.host_runtime!==binding.host_runtime||digest(run.session_id||'')!==binding.host_session_sha256)fail('owner-window-run-binding-mismatch');
  if(!request)return{owner,seen,run,metadata};
- const measured=binding.kind==='unit-execution'?measureExecution({owner,request,receiptCopy,binding,metadata,bootWitness,svnSnapshotLimits:readSvnSnapshotLimits(svnSnapshotLimits)}):measureTask({owner,request,receiptCopy}),q=measured.request;
+ const limits=readSvnSnapshotLimits(svnSnapshotLimits);
+ const measured=binding.kind==='unit-execution'?measureExecution({owner,request,receiptCopy,binding,metadata,bootWitness,svnSnapshotLimits:limits}):measureTask({owner,request,receiptCopy,svnSnapshotLimits:limits}),q=measured.request;
  if((binding.kind==='unit-execution'?q.runId:q.taskId)!==binding.task_id||q.dispatchId!==binding.dispatch_id||(binding.kind==='unit-execution'?q.route?.host_runtime:q.hostRuntime)!==binding.host_runtime
    ||measured.scope.request_sha256!==binding.request_sha256||measured.scope.run_sha256!==digest(runBytes))fail('owner-window-request-mismatch');
  const scope={...measured.scope,binding_sha256:seen.sha256,binding,custody:{owner_token:metadata.owner_token,generation:metadata.generation,
-  ...(sidecar||measured.scope.measurement_profile===REJECTED_PREPARATION?{holder_pid:metadata.holder_pid}:{})}};
+  ...(sidecar||[REJECTED_PREPARATION,NESTED_SVN_PLAN].includes(measured.scope.measurement_profile)?{holder_pid:metadata.holder_pid}:{})}};
  return{...measured,seen,metadata,scope,observation_sha256:digest(scope)};
 }
 function inspect(options){
@@ -344,12 +397,22 @@ async function observeStopped(adapter,challenge,{requirePreviousOwnerStopped=tru
  const previous=challenge.previous_coordinator,coordinator=proof.previous_coordinator;
  if(previous&&(coordinator?.state!=='joined'||coordinator.pid!==previous.pid||coordinator.lock_generation!==previous.lock_generation
    ||typeof coordinator.reference!=='string'||!coordinator.reference.trim()||coordinator.reference.length>2048))fail('owner-window-previous-coordinator-unproven');
- let closedSidecarReference;
+ let closedSidecarReference, closedSidecar;
  if(challenge.scope.measurement_profile===REJECTED_PREPARATION){
   const terminal=challenge.scope.rejected_terminal,worker=proof.closed_sidecar;
   if(worker?.state!=='joined'||worker.pid!==terminal.worker_pid||worker.close_sha256!==terminal.close_sha256
    ||typeof worker.reference!=='string'||!worker.reference.trim()||worker.reference.length>2048)fail('owner-window-writer-unproven');
   closedSidecarReference=worker.reference;
+ }
+ if (challenge.scope.measurement_profile === NESTED_SVN_PLAN) {
+  const worker = proof.closed_sidecar;
+  const retained = challenge.scope.retained_plan;
+  if (!previous || worker?.state !== 'joined' || !Number.isSafeInteger(worker.pid) || worker.pid <= 0
+      || worker.pid === previous.pid || worker.pid === process.pid
+      || worker.dispatch_id !== challenge.scope.dispatch_id || worker.returned_request_sha256 !== retained.returned_request_sha256
+      || typeof worker.reference !== 'string' || !worker.reference.trim() || worker.reference.length > 2048) fail('owner-window-writer-unproven');
+  closedSidecarReference = worker.reference;
+  closedSidecar = { pid: worker.pid, dispatch_id: worker.dispatch_id, returned_request_sha256: worker.returned_request_sha256 };
  }
  if(challenge.scope.measurement_profile==='native-execution-orphan-coordination-v1'){
   const scope=challenge.scope.native_relay,host=proof.native_host_process,relay=proof.native_relay_process,joined=value=>value&&value.state==='joined'&&typeof value.reference==='string'&&value.reference.trim()&&value.reference.length<=2048;
@@ -363,7 +426,8 @@ async function observeStopped(adapter,challenge,{requirePreviousOwnerStopped=tru
    ||!reconciliation.reference.trim()||reconciliation.reference.length>2048)fail('owner-window-reconciliation-required');
  return{writer_reference:proof.reference,reconciliation_reference:reconciliation.reference,
   ...(previous?{previous_coordinator_reference:coordinator.reference}:{}),
-  ...(closedSidecarReference?{closed_sidecar_reference:closedSidecarReference}:{})};
+  ...(closedSidecarReference?{closed_sidecar_reference:closedSidecarReference}:{}),
+  ...(closedSidecar?{closed_sidecar:closedSidecar}:{})};
 }
 function auditFile(owner,scopeSha,nonce){
  const base=windows.controlRoot(owner),directory=path.join(base,'owner-window-recovery');
@@ -378,14 +442,15 @@ async function recover({owner,request,receiptCopy,expected,adapter,svnSnapshotLi
  if(!current.scope||typeof expected!=='string'||current.observation_sha256!==expected)fail('owner-window-recovery-conflict');
  if(entry.actor.hostRuntime!==current.seen.binding.host_runtime)fail('owner-window-cross-host-unsupported');
  const sameSession=digest(entry.actor.sessionId)===current.seen.binding.host_session_sha256;
- if(sameSession&&!['milestone-execution-coordination-v1',REJECTED_PREPARATION].includes(current.scope.measurement_profile))fail('owner-window-current-session-use-settle');
+ const rejectedPreparation=[REJECTED_PREPARATION,NESTED_SVN_PLAN].includes(current.scope.measurement_profile);
+ if(sameSession&&!rejectedPreparation&&current.scope.measurement_profile!=='milestone-execution-coordination-v1')fail('owner-window-current-session-use-settle');
  const nonce=crypto.randomBytes(16).toString('hex'),challenge={operation:'recover-orphan-owner-window',nonce,actor:actorWire(entry.actor),scope_sha256:expected,scope:current.scope};
- if(sameSession){
+ if(sameSession||current.scope.measurement_profile===NESTED_SVN_PLAN){
   const {holder_pid:pid,generation:lock_generation}=current.scope.custody;
   if(!Number.isSafeInteger(pid)||pid<=0||pid===process.pid)fail('owner-window-previous-coordinator-unproven');
   challenge.previous_coordinator={pid,lock_generation};
  }
- const proof=await observeStopped(adapter,challenge,{requirePreviousOwnerStopped: !sameSession||current.scope.measurement_profile!==REJECTED_PREPARATION});
+ const proof=await observeStopped(adapter,challenge,{requirePreviousOwnerStopped: !sameSession||!rejectedPreparation});
  if(capture(options).observation_sha256!==expected)fail('owner-window-recovery-conflict');
  const file=auditFile(current.owner,expected,nonce),audit={schema_version:1,outcome:'authorized',actor:actorWire(entry.actor),scope:current.scope,...proof,at:new Date().toISOString()};
  try{fs.writeFileSync(file,JSON.stringify(audit,null,2)+'\n',{flag:'wx',mode:0o600});}

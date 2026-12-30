@@ -373,6 +373,18 @@ to the joined worker PID and verified close digest in `scope.rejected_terminal`.
 This releases coordination only. The invalid output and failed receipt remain
 in place, with no promotion, transfer, or new inference.
 
+A standalone read-only Claude plan can also have returned a structurally valid
+candidate before preflight rejected its implicit execution root with
+`root-checkout-required`. The `nested-svn-plan-rejection-v1` profile measures
+the enclosing SVN checkout for reconciliation when the request named its nested
+owner as the code directory. It checks the original failed receipt, returned
+dispatch, preserved candidate digest and unchanged owner surface. The host
+attests actual sidecar termination for that dispatch and returned request
+digest and the actual coordinator join.
+Recovery releases the window and preserves the original request and receipt.
+A later preparation must supply the physical checkout explicitly; the measured
+checkout in the recovery scope grants no execution or replay authority.
+
 The assistant performs this step; the operator need not implement a lock wrapper.
 Use only tools actually exposed by the current host, with their real schemas.
 Identify the previous owner session and the complete set of its possible native
