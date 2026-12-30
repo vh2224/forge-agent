@@ -4,6 +4,7 @@ const lab = require('./forge-code-roots.test'), roots = require('./forge-code-ro
 const wrapper = require('./forge-native-execution'), native = require('./forge-native-invocation');
 const crypto = require('crypto'), delivery = require('./forge-native-recovery-delivery');
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
+const heldPathSpelling = 'Held-After-Join.txt';
 function fixture({ sharedOwner = false, secondTruth = false, vcs = 'git', runId = 'native-milestone-fixture', singleRoot = false } = {}) {
   const f = lab.fixture(vcs), oldEnv = { ...process.env };
   if (sharedOwner) {
@@ -23,7 +24,9 @@ function fixture({ sharedOwner = false, secondTruth = false, vcs = 'git', runId 
   put(path.join(f.owner, '.gsd/forge-prefs.jsonc'), JSON.stringify({ tier_models: { standard: ['gpt-5.6-sol'] }, effort: { 'execute-task': 'high' } }));
   const base = path.join(f.owner, '.gsd/milestones/M901/slices/S01');
   const planFile = path.join(base, 'tasks/T01/T01-PLAN.md');
-  const basePlan = lab.plan(f.contract);
+  const heldAlias = singleRoot && process.platform === 'win32';
+  const basePlan = heldAlias ? lab.plan(f.contract).replace('expected_output:', "  - 'alpha::" + heldPathSpelling + "'\nexpected_output:")
+    : lab.plan(f.contract);
   const planWithTruths = secondTruth ? basePlan.replace('  artifacts:\n', "    - 'Both roots expose a named regression witness.'\n  artifacts:\n") : basePlan;
   const plan = planWithTruths.replace('id: T-roots', 'id: T01').replace('effort: medium', 'effort: high')
     .replace('must_haves:', 'verify:\n  - node check.cjs\nmust_haves:');
@@ -35,7 +38,7 @@ function fixture({ sharedOwner = false, secondTruth = false, vcs = 'git', runId 
   const runs = require('./forge-runs'), claims = require('./forge-write-claim'), controller = require('./forge-unit-controller');
   runs.add(f.owner, { id: runId, kind: 'milestone', session_id: 'fixture-native', host_runtime: 'codex' });
   const claim = claims.recordClaim(f.owner, runId, { schema_version: 2, source: 'plan-writes', unit: 'execute-task/T01',
-    execution_contract: f.contract, paths: f.contract.code_roots.map(row => ({ root_id: row.id, path: 'same.txt' })) });
+    execution_contract: f.contract, paths: roots.validatePlan(plan, f.contract).writes.map(roots.wire) });
   require('./forge-state').write(f.owner, { milestone: 'M901', phase: 'idle', active_slice: 'S01', active_task: '—', auto_mode: 'on' });
   controller.begin(f.owner, { milestone: 'M901', unit: 'execute-task/T01', slice: 'S01', host_runtime: 'codex',
     owner_token: 'fixture-owner', idempotency_key: 'fresh-native-begin', ttl_ms: 300000 });
@@ -369,6 +372,44 @@ async function partialPauseCase({ unclaimedDrift = false } = {}) {
       assert.equal(pause().reason_code, 'attempt-evidence-changed');
       assertUnpaused();
       fs.writeFileSync(primary, 'after\n');
+      if (process.platform === 'win32') {
+        const held = path.join(f.a, heldPathSpelling.toLowerCase());
+        fs.writeFileSync(held, 'held path\n');
+        try {
+          let requested = false;
+          const refused = pause({ ...live, attestNativePartialChanges: value => {
+            requested = true;
+            return value.delta_sha256;
+          } });
+          assert.equal(refused.reason_code, 'attempt-evidence-changed');
+          assert.equal(requested, false, 'alternate spelling of a held path has no owner delta to attest');
+          assertUnpaused();
+        } finally { fs.unlinkSync(held); }
+      }
+      const svn = (file, ...args) => require('child_process').execFileSync('svn',
+        [...args, '--', file], { cwd: f.a, windowsHide: true, stdio: 'pipe' });
+      svn(primary, 'propset', 'forge:fixture', 'changed');
+      try {
+        assert.equal(pause().reason_code, 'attempt-evidence-changed');
+        assertUnpaused();
+      } finally { svn(primary, 'propdel', 'forge:fixture'); }
+      svn(ownerFile, 'add');
+      try {
+        assert.equal(pause().reason_code, 'attempt-evidence-changed');
+        assertUnpaused();
+      } finally { svn(ownerFile, 'revert'); }
+      assert.equal(fs.readFileSync(ownerFile, 'utf8'), 'owner product change\n');
+      let observedPropertyChange = false;
+      try {
+        const refused = pause({ ...live, attestNativePartialChanges: value => {
+          svn(primary, 'propset', 'forge:fixture', 'changed after census');
+          observedPropertyChange = true;
+          return value.delta_sha256;
+        } });
+        assert.equal(refused.reason_code, 'attempt-evidence-changed');
+        assert.equal(observedPropertyChange, true);
+        assertUnpaused();
+      } finally { if (observedPropertyChange) svn(primary, 'propdel', 'forge:fixture'); }
       const inspected = delivery.inspectReturnedPartial({
         request, identity: recovery.requestIdentity(recovery.canonicalRequest(request)), receiptFile: receiptPath,
         receiptSha: sha(receiptBytes), checkInputs: true,

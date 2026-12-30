@@ -620,8 +620,12 @@ function inspectUnclaimedPartialChanges(contract, claim, returned, observed) {
     if (!now || old && old.path !== now.path || !/^[a-f0-9]{64}$/.test(now.hash)
         || old && !/^[a-f0-9]{64}$/.test(old.hash)) fail('native-partial-code-changed');
     const entry = roots.resolvePath(contract, { root_id: root.id, path: now.path });
-    const occupied = claim.paths.some(held => roots.covers(held, entry)
-      || (held.root_id === root.id && roots.key(held.path).startsWith(key + '/')));
+    const occupied = claim.paths.some(held => {
+      if (held.root_id !== root.id) return false;
+      const heldPath = roots.key(held.path);
+      return roots.covers({ root_id: root.id, path: heldPath }, { root_id: root.id, path: key })
+        || heldPath.startsWith(key + '/');
+    });
     const stat = fs.lstatSync(entry.absolute);
     if (occupied || !stat.isFile() || stat.nlink !== 1 || stat.isSymbolicLink()
         || hash(readInput(entry.absolute)) !== now.hash) fail('native-partial-code-changed');
@@ -630,6 +634,37 @@ function inspectUnclaimedPartialChanges(contract, claim, returned, observed) {
   }
   if (!changes.length) fail('native-partial-code-changed');
   return changes;
+}
+
+function capturePartialSvnEvidence(root, observed) {
+  const roots = api('forge-code-roots');
+  const snapshot = api('forge-surgical-reset').captureAttemptSnapshot(root.path);
+  if (snapshot.vcs !== 'svn' || snapshot.start_sha !== observed.start_sha
+      || roots.digest(snapshot.pre_dirty) !== roots.digest(observed.pre_dirty))
+    fail('native-partial-code-changed');
+  return snapshot.svn_state;
+}
+
+function samePartialSvnBaseline(original, current) {
+  const roots = api('forge-code-roots');
+  return original.baseline.fingerprint === current.baseline.fingerprint
+    && roots.digest(original.baseline.local_nodes) === roots.digest(current.baseline.local_nodes);
+}
+
+function assertPartialSvnMetadata(original, current) {
+  const roots = api('forge-code-roots');
+  if (!api('forge-vcs').validateSvnStrictSnapshot(original)
+      || original.coverage.scope !== 'all-local-descendants'
+      || !samePartialSvnBaseline(original, current))
+    fail('native-partial-code-changed');
+  // The executed receipt records content. Require the original property bytes
+  // for the drift exception because an older result cannot prove later props.
+  const empty = hash('[]');
+  const properties = snapshot => snapshot.entries
+    .filter(entry => entry.properties_hash !== empty)
+    .map(entry => [roots.key(entry.path), entry.properties_hash]).sort((a, b) => a[0].localeCompare(b[0]));
+  if (roots.digest(properties(original)) !== roots.digest(properties(current)))
+    fail('native-partial-code-changed');
 }
 
 // The controller supplies the original BEGIN-bound request and freshly reconciles
@@ -687,6 +722,10 @@ function inspectReturnedPartial({ request, identity, receiptFile, receiptSha, ch
   if (roots.digest(currentState) !== roots.digest(receipt.code_state)) {
     if (typeof attestUnclaimedChanges !== 'function') fail('native-partial-code-changed');
     const changes = inspectUnclaimedPartialChanges(contract, claim, receipt.code_state, currentState);
+    const root = contract.code_roots[0];
+    const current = capturePartialSvnEvidence(root, currentState[0]);
+    assertPartialSvnMetadata(readSnapshotSvnState(resultFile, manifest.prepared.snapshots[0]), current);
+    const codeEvidence = execution.svnCodeEvidence(root, current);
     // Validate original worker attribution before considering the later delta.
     execution.verifyRetainedPartialResult(request.cwd, manifest.prepared, receipt.result, receipt.code_state[0]);
     const challenge = { root_id: contract.primary_root_id, receipt_sha256: receiptSha,
@@ -694,12 +733,10 @@ function inspectReturnedPartial({ request, identity, receiptFile, receiptSha, ch
     const digest = roots.digest(challenge);
     if (attestUnclaimedChanges({ ...structuredClone(challenge), delta_sha256: digest }) !== digest)
       fail('native-partial-unclaimed-unattested');
-    const root = contract.code_roots[0];
-    const reset = api('forge-surgical-reset');
-    const recheck = reset.captureSnapshot(root.path, 'svn');
-    const baseline = api('forge-vcs').baselineId(root.path, { vcs: 'svn' });
-    if (!baseline.ok || reset.parseSvnBaseline(baseline.id).range !== currentState[0].start_sha
-        || roots.digest(recheck) !== roots.digest(currentState[0].pre_dirty)) fail('native-partial-code-changed');
+    const recheck = capturePartialSvnEvidence(root, currentState[0]);
+    if (!samePartialSvnBaseline(current, recheck)
+        || roots.digest(execution.svnCodeEvidence(root, recheck)) !== roots.digest(codeEvidence))
+      fail('native-partial-code-changed');
   } else {
     execution.verifyResult(request.cwd, manifest.prepared, receipt.result);
   }

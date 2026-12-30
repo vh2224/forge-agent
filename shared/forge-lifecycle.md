@@ -338,7 +338,9 @@ The live dependency contract is:
   independently attributed delta. The controller rechecks the current census,
   binds that digest in the pause, and requires the same evidence on resume.
   The retained before/after census still determines the original worker's
-  attribution. Changed claimed paths or SVN baselines remain refused.
+  attribution. Claimed paths are compared using the platform's path identity.
+  The strict SVN baseline, local scheduling and original properties must match,
+  and the current strict code census is remeasured after attestation.
 - `replaySavedResponse` uses the original request's validation/publication path.
   Consumption stays blocked while a candidate requires that path.
 - `captureEntryBaseline` returns `{sha256, roots}` from a fresh verified baseline;
