@@ -1076,7 +1076,19 @@ function assertSliceGeneration(cwd, scope) {
     refuse('plan-generation-completion-missing', `the enrolled ${unitKey} lineage ended (${classified.terminal_action}) without a successful completion`);
   }
   assertNoOpenMutation(cwd, classified.milestone, classified);
-  if (classified.status === 'unenrolled') return classified;
+  if (classified.status === 'unenrolled') {
+    const owner = physicalMutationOwner(cwd);
+    const chain = readMutationChain(owner, classified.milestone, classified.slice);
+    const tail = chainTail(chain);
+    if (chain.records.some(row => row.kind === 'admission' && row.operation === 'amend-writes'
+        && row.base.kind === 'unenrolled')) {
+      const scope = { milestone: classified.milestone, slice: classified.slice };
+      const current = inspectKnownPlan(collectOwnerSlicePlan(owner.real, scope), scope);
+      if (!admittedUnenrolledWritesBase(tail, mutationBaseOf(classified), current.semantic_sha256))
+        refuse('plan-generation-drift', 'the admitted writes amendment no longer matches the slice');
+    }
+    return classified;
+  }
   return verifyCompletedGeneration(cwd, { ...(scope.owner !== undefined ? { owner: scope.owner } : {}), milestone: classified.milestone,
     slice: classified.slice, validation_key: classified.validation_key });
 }
@@ -1259,6 +1271,11 @@ function verifyMutationRecord(record, prior, owner, milestone, slice) {
   checkMutationBase(record.base, record.operation, label);
   if (record.kind === 'intent') {
     verifyIntentRecord(record, label);
+    const followsWritesAmendment = prior.some(row => row.kind === 'admission' && row.operation === 'amend-writes'
+      && sameBase(row.base, record.base));
+    if (record.base.kind === 'unenrolled' && (record.operation === 'amend-writes' || followsWritesAmendment)
+        && !admittedUnenrolledWritesBase(previous, record.base, record.base.semantic_sha256))
+      invalidChain(`${label} has no matching strict owner admission`);
     // An intent follows nothing, an admission, or an obsolete intent of a superseded base.
     if (previous && previous.kind === 'intent' && sameBase(previous.base, record.base)) invalidChain(`${label} opens a second mutation over an open one`);
     return;
@@ -1272,7 +1289,6 @@ function checkMutationBase(base, operation, label) {
   exactKeys(base, MUTATION_BASE_KEYS, 'plan-mutation-evidence-invalid', `${label} base`);
   if (base.kind === 'unenrolled') {
     if (base.generation_key !== null || base.validation_key !== null) invalidChain(`${label} unenrolled base carries a generation`);
-    if (operation === 'amend-writes') invalidChain(`${label} amend-writes amends only an enrolled, completed generation`);
   } else if (base.kind === 'completed') {
     if (operation === 'add-slice' || typeof base.generation_key !== 'string' || !SHA256_HEX.test(base.generation_key) || !opaqueKey(base.validation_key)) {
       invalidChain(`${label} completed base is invalid`);
@@ -1366,7 +1382,7 @@ function verifyAdmissionRecord(record, intent, label) {
     checkSourceRef(entry, taskPlanPath(scope, ids[index]), ['id', 'path', 'sha256'], code, `${label} source.task_plans[${index}]`);
   });
   // Only an addition over a genuine historical (unenrolled) slice may keep legacy known tasks.
-  const legacyAllowed = !complete && intent.base.kind === 'unenrolled';
+  const legacyAllowed = !complete && !amend && intent.base.kind === 'unenrolled';
   const added = evidence.added_task_ids;
   if (!Array.isArray(added) || new Set(added).size !== added.length || added.some(id => !ids.includes(id))) invalidChain(`${label} added_task_ids are invalid`);
   if (amend ? added.length !== 0 : sortedIds(added) !== sortedIds(intent.changed_task_ids)) invalidChain(`${label} admits another task set than its intent`);
@@ -1599,7 +1615,11 @@ function inspectKnownPlan(collected, scope) {
 }
 // add-task and decompose amend an existing slice: its admitted state, the new IDs absent,
 // the decompose parent markable, and the exact before inventory.
-function prepareTaskAmendment(owner, input, base) {
+function admittedUnenrolledWritesBase(tail, base, semantic) {
+  return tail?.kind === 'admission' && sameBase(tail.base, base)
+    && tail.evidence.graph_status === 'valid' && tail.evidence.semantic_sha256 === semantic;
+}
+function prepareTaskAmendment(owner, input, base, tail) {
   const scope = { owner: owner.real, milestone: input.milestone, slice: input.slice };
   // An enrolled slice is amended only from its current admitted state (no drift).
   const current = base.kind === 'completed' ? verifyCompletedGeneration(owner.real, { ...scope, validation_key: base.validation_key }) : null;
@@ -1607,9 +1627,8 @@ function prepareTaskAmendment(owner, input, base) {
   const known = inspectKnownPlan(collected, scope);
   const semantic = current ? current.semantic_sha256 : known.semantic_sha256;
   if (input.operation === 'amend-writes') {
-    // Only an admitted (enrolled, completed) generation has writes to amend; an unenrolled
-    // slice has no admitted semantic state and its plan is never compared for drift.
-    if (base.kind !== 'completed') refuse('plan-mutation-invalid', `amend-writes amends only an enrolled, completed plan-slice generation of ${input.slice}`);
+    if (base.kind !== 'completed' && !admittedUnenrolledWritesBase(tail, base, semantic))
+      refuse('plan-mutation-invalid', `amend-writes requires a completed generation or its matching strict owner admission in ${input.slice}`);
     const amended = [];
     for (const id of input.changed) {
       const at = known.listed.indexOf(id);
@@ -1784,8 +1803,8 @@ function beginOwnerPlanMutation(cwd, request) {
       refuse('plan-mutation-pending', `${input.slice} has an open ${open.operation} owner mutation`, { mutation_ref: mutationRefOf(open), slice: input.slice });
     }
     if (chain.records.length + 2 > MAX_MUTATION_RECORDS) invalidChain(`${input.milestone}/${input.slice} has no room for another mutation`, 'limit');
-    const prepared = input.operation === 'add-slice' ? prepareSliceCreation(owner, input) : prepareTaskAmendment(owner, input, base);
     const tail = chainTail(chain);
+    const prepared = input.operation === 'add-slice' ? prepareSliceCreation(owner, input) : prepareTaskAmendment(owner, input, base, tail);
     const record = {
       schema: MUTATION_SCHEMA, kind: 'intent', sequence: chain.records.length + 1, previous_sha256: tail ? tail.record_sha256 : null,
       operation: input.operation, requirement: REQUIREMENT, requirement_sha256: REQUIREMENT_SHA256, owner: owner.key,

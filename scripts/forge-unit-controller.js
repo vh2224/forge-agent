@@ -4084,11 +4084,19 @@ function inspectSettledAttempt(cwd, begin, options, statuses, { replaySource = t
     const observed = options.reconcileRoots({ cwd, root, context, inspection, begin: clone(begin) });
     if (!observed || observed.root_id !== root.root_id || observed.process_stopped !== true || observed.reconciled !== true) throw new ControllerError('roots-unreconciled', 'actual root reconciliation required');
   }
+  let unclaimedDelta;
   if (nativePartial) {
     try {
       receipt = require('./forge-native-recovery-delivery').inspectReturnedPartial({
         request, identity, receiptFile: context.receipt_path, receiptSha: inspection.receipt_sha256, checkInputs: replaySource,
         reactivatingOwner: reactivatingOwner !== undefined,
+        ...(typeof options.attestNativePartialChanges === 'function' ? {
+          attestUnclaimedChanges(challenge) {
+            const accepted = options.attestNativePartialChanges({ ...challenge, begin_key: begin.idempotency_key });
+            if (accepted === challenge.delta_sha256) unclaimedDelta = accepted;
+            return accepted;
+          },
+        } : {}),
       });
     } catch {
       throw new ControllerError('attempt-evidence-changed', 'native partial custody or root state differs');
@@ -4104,7 +4112,8 @@ function inspectSettledAttempt(cwd, begin, options, statuses, { replaySource = t
   const pending = mergePendingQuestions(retained, receipt.result.questions || []);
   return { begin_key: begin.idempotency_key, begin_checksum: sha(begin), receipt_sha256: inspection.receipt_sha256,
     request_sha256: archived ? archived.caller_request_sha256 : recovery.callerRequestHash(context.request), claim_sha256: rootsApi.digest(context.request.claim || null),
-    status: receipt.result.status, roots, pending_questions: mergePendingQuestions(pending, context.pending_questions || []) };
+    status: receipt.result.status, roots, pending_questions: mergePendingQuestions(pending, context.pending_questions || []),
+    ...(unclaimedDelta === undefined ? {} : { native_unclaimed_delta_sha256: unclaimedDelta }) };
 }
 // A settled ready attempt can be administratively paused for repair.
 // This records no accepted parent delivery and cannot be supplied as JSON proof.

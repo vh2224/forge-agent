@@ -368,7 +368,7 @@ function assertProtected(root, before) {
   if (!managed) fail('execution-protected-metadata');
   try { fail('execution-protected-metadata'); } catch (error) { error.managed_surfaces = managed; throw error; }
 }
-function verifyResult(cwd, prepared, result) {
+function verifyResultAgainst(cwd, prepared, result, observeSnapshot) {
   if (prepared.runtime_view) {
     const member = require('./forge-execution-batch').resolveMemberExecution(prepared.memberHandle, prepared.memberRequest);
     if (member.runtime_view.runtime_view_sha256 !== prepared.runtime_view.runtime_view_sha256
@@ -389,7 +389,7 @@ function verifyResult(cwd, prepared, result) {
   // Independently inspect every checkout; a caller's files_changed is never the
   // authoritative census, including deletion, rename and omitted new files.
   for (const snapshot of prepared.snapshots) {
-    const now = require('./forge-surgical-reset').captureAttemptSnapshot(snapshot.code_dir);
+    const now = observeSnapshot(snapshot);
     if (now.start_sha !== snapshot.start_sha || now.vcs !== snapshot.vcs) fail('execution-baseline-changed');
     const before = new Map(snapshot.pre_dirty.map(p => [p.path, p.hash]));
     const after = new Map(now.pre_dirty.map(p => [p.path, p.hash]));
@@ -412,6 +412,19 @@ function verifyResult(cwd, prepared, result) {
     }
   }
   return files;
+}
+function verifyResult(cwd, prepared, result) {
+  return verifyResultAgainst(cwd, prepared, result,
+    snapshot => require('./forge-surgical-reset').captureAttemptSnapshot(snapshot.code_dir));
+}
+
+// The native pause inspector first binds the executed receipt and independently
+// proves that its claimed bytes are still current. Check worker attribution
+// against the returned census, not against owner changes made after join.
+function verifyRetainedPartialResult(cwd, prepared, result, returned) {
+  if (prepared.snapshots.length !== 1 || returned.vcs !== 'svn'
+      || returned.root_id !== prepared.snapshots[0].root_id) fail('execution-retained-partial-root');
+  return verifyResultAgainst(cwd, prepared, result, () => returned);
 }
 function assertReplay(r, record) {
   if (r.memberHandle) {
@@ -461,5 +474,5 @@ function replayState(cwd, contract, { onSvnEvidence } = {}) {
     return { root_id: root.id, identity_sha256: root.identity_sha256, ...project(state) };
   });
 }
-module.exports = { locations, prepare, protectedSnapshot, assertProtected, verifyResult, assertReplay, replayState, withAutoPlanGate,
+module.exports = { locations, prepare, protectedSnapshot, assertProtected, verifyResult, verifyRetainedPartialResult, assertReplay, replayState, withAutoPlanGate,
   createAutoPlanGateAdapter, withAutoPlanGateAdapter, withAutoPlanGateAdapterSync, autoGateAllowed, milestonePlanFile, svnCodeEvidence };

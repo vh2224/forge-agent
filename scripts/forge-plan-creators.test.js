@@ -1081,6 +1081,27 @@ test('amend-writes refuses completed, unknown and unenrolled tasks, and admits o
   refused(begin(legacy, 'amend-writes', ['T01']), 'plan-mutation-invalid', 'an unenrolled slice');
 });
 
+test('amend-writes can extend a strict owner admission without enrolling the slice', () => {
+  const dir = owner('aw-admitted-unenrolled');
+  writePlan(dir, VALID());
+  const add = ok(begin(dir, 'add-task', ['T03']), 'add').mutation;
+  writeSlice(dir, slicePlan(['T01', 'T02', 'T03']));
+  const before = taskPlan('T03', { depends: 'depends: [T02]' });
+  writeTask(dir, 'T03', before);
+  assert.strictEqual(ok(finish(dir, add.mutation_ref), 'strict admission').admission.graph_status, 'valid');
+  const amended = before.replace('  - "src/t03.js"\nmust_haves:', '  - "src/t03.js"\n  - "src/extra.js"\nmust_haves:');
+  assert.notStrictEqual(amended, before);
+  writeTask(dir, 'T03', amended);
+  refused(begin(dir, 'amend-writes', ['T03']), 'plan-mutation-invalid', 'unadmitted drift');
+  writeTask(dir, 'T03', before);
+  const amendment = ok(begin(dir, 'amend-writes', ['T03']), 'authoritative admission').mutation;
+  writeTask(dir, 'T03', amended);
+  assert.strictEqual(ok(finish(dir, amendment.mutation_ref), 'admit writes').admission.graph_status, 'valid');
+  assert.strictEqual(ok(check(dir), 'validate').readiness.status, 'unenrolled');
+  writeTask(dir, 'T03', before);
+  refused(check(dir), 'plan-generation-drift', 'admitted writes cannot regress');
+});
+
 test('amend-writes refuses a task with a committed successful execute completion', () => {
   for (const advance of [false, true]) {
     const label = `aw3-${advance ? 'advance' : 'keep'}`, f = planned(label, VALID()), dir = f.dir;

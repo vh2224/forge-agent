@@ -4,11 +4,15 @@ const lab = require('./forge-code-roots.test'), roots = require('./forge-code-ro
 const wrapper = require('./forge-native-execution'), native = require('./forge-native-invocation');
 const crypto = require('crypto'), delivery = require('./forge-native-recovery-delivery');
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
-function fixture({ sharedOwner = false, secondTruth = false, vcs = 'git', runId = 'native-milestone-fixture' } = {}) {
+const heldPathSpelling = 'Held-After-Join.txt';
+function fixture({ sharedOwner = false, secondTruth = false, vcs = 'git', runId = 'native-milestone-fixture', singleRoot = false } = {}) {
   const f = lab.fixture(vcs), oldEnv = { ...process.env };
   if (sharedOwner) {
     f.owner = f.a;
     f.contract = roots.validateContract({ ...f.contract, owner: f.owner });
+  }
+  if (singleRoot) {
+    f.contract = roots.validateContract({ ...f.contract, code_roots: [f.contract.code_roots[0]] });
   }
   const put = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
   const home = path.join(f.dir, 'home'), forge = path.join(home, 'forge');
@@ -20,7 +24,9 @@ function fixture({ sharedOwner = false, secondTruth = false, vcs = 'git', runId 
   put(path.join(f.owner, '.gsd/forge-prefs.jsonc'), JSON.stringify({ tier_models: { standard: ['gpt-5.6-sol'] }, effort: { 'execute-task': 'high' } }));
   const base = path.join(f.owner, '.gsd/milestones/M901/slices/S01');
   const planFile = path.join(base, 'tasks/T01/T01-PLAN.md');
-  const basePlan = lab.plan(f.contract);
+  const heldAlias = singleRoot && process.platform === 'win32';
+  const basePlan = heldAlias ? lab.plan(f.contract).replace('expected_output:', "  - 'alpha::" + heldPathSpelling + "'\nexpected_output:")
+    : lab.plan(f.contract);
   const planWithTruths = secondTruth ? basePlan.replace('  artifacts:\n', "    - 'Both roots expose a named regression witness.'\n  artifacts:\n") : basePlan;
   const plan = planWithTruths.replace('id: T-roots', 'id: T01').replace('effort: medium', 'effort: high')
     .replace('must_haves:', 'verify:\n  - node check.cjs\nmust_haves:');
@@ -32,7 +38,7 @@ function fixture({ sharedOwner = false, secondTruth = false, vcs = 'git', runId 
   const runs = require('./forge-runs'), claims = require('./forge-write-claim'), controller = require('./forge-unit-controller');
   runs.add(f.owner, { id: runId, kind: 'milestone', session_id: 'fixture-native', host_runtime: 'codex' });
   const claim = claims.recordClaim(f.owner, runId, { schema_version: 2, source: 'plan-writes', unit: 'execute-task/T01',
-    execution_contract: f.contract, paths: f.contract.code_roots.map(row => ({ root_id: row.id, path: 'same.txt' })) });
+    execution_contract: f.contract, paths: roots.validatePlan(plan, f.contract).writes.map(roots.wire) });
   require('./forge-state').write(f.owner, { milestone: 'M901', phase: 'idle', active_slice: 'S01', active_task: '—', auto_mode: 'on' });
   controller.begin(f.owner, { milestone: 'M901', unit: 'execute-task/T01', slice: 'S01', host_runtime: 'codex',
     owner_token: 'fixture-owner', idempotency_key: 'fresh-native-begin', ttl_ms: 300000 });
@@ -53,7 +59,7 @@ function fixture({ sharedOwner = false, secondTruth = false, vcs = 'git', runId 
     securityFile: planFile.replace('-PLAN.md', '-SECURITY.md'), workflowId: 'fresh-native-fixture', dispatchId: 'fresh-native-attempt',
     resultFile: path.join(f.dir, 'durable-native-result.json'), prompt: 'Change only both claimed fixture files.',
     constraints: { auto_commit: false, deploy: false },
-    verification: { commandTimeoutMs: 30000, commandsByRoot: { alpha: ['node check.cjs'], beta: ['node check.cjs'] } } };
+    verification: { commandTimeoutMs: 30000, commandsByRoot: Object.fromEntries(f.contract.code_roots.map(row => [row.id, ['node check.cjs']])) } };
   const requiredInputs = new Map([[request.contextFile, 'NATIVE_CONTEXT_EVIDENCE: preserve the scoped implementation.\n'],
     [request.researchFile, 'NATIVE_RESEARCH_EVIDENCE: both original files contain before.\n'],
     [request.securityFile, 'NATIVE_SECURITY_EVIDENCE: preserve claims and owner metadata.\n']]);
@@ -64,7 +70,7 @@ function fixture({ sharedOwner = false, secondTruth = false, vcs = 'git', runId 
       models: ['gpt-5.6-sol'], reasoning_efforts: ['high'], fork_turns: ['none'] },
     prompt: request.prompt, forkTurns: 'none', taskName: 'fresh_native_milestone' };
   const result = () => ({ status: 'done', summary: 'Both claimed outputs changed.',
-    files_changed: ['alpha::same.txt', 'beta::same.txt'], must_haves_status:
+    files_changed: f.contract.code_roots.map(row => row.id + '::same.txt'), must_haves_status:
       require('./forge-delivery').inventoryPlan(plan, planFile, { type: 'task', milestone: 'M901', slice: 'S01', id: 'T01' }).criteria.map(c => ({
         kind: c.origin, index: c.index, item: c.text, note: 'Observed fixture assertion.', status: 'met',
         root_id: c.origin === 'artifact' ? roots.resolvePath(f.contract, c.artifact_path).root_id : '',
@@ -259,8 +265,8 @@ async function retainedStderrVerification({ aggregateOnly = false } = {}) {
     console.log('PASS retained native stderr evidence with exact successful captures and no new invocation');
   } finally { f.cleanup(); }
 }
-async function partialPauseCase() {
-  const f = fixture({ sharedOwner: true, vcs: 'svn', runId: 'M901' });
+async function partialPauseCase({ unclaimedDrift = false } = {}) {
+  const f = fixture({ sharedOwner: true, vcs: 'svn', runId: 'M901', singleRoot: unclaimedDrift });
   try {
     const adapter = require('./forge-long-workflow-adapter');
     const controller = require('./forge-unit-controller');
@@ -302,7 +308,7 @@ async function partialPauseCase() {
     const context = { request, receipt_path: receiptPath, begin_key: begin.idempotency_key, begin_checksum: beginChecksum,
       roots: request.execution_contract.code_roots.map(root => ({ root_id: root.id, path: root.path })),
       pending_questions: [pending, { id: resolved.id, question: resolved.question }] };
-    const live = {
+    let live = {
       inspectAttempt: () => context,
       processProbe: () => worker?.status === 0 && worker.signal === null ? 'stopped' : 'unknown',
       reconcileRoots: ({ root }) => ({ root_id: root.root_id, process_stopped: true, reconciled: true }),
@@ -328,7 +334,7 @@ async function partialPauseCase() {
     assert.equal(pause({ ...live, processProbe: () => 'unknown' }).reason_code, 'process-not-stopped');
     assertUnpaused();
     const nonreconciled = pause({ ...live, reconcileRoots: ({ root }) =>
-      ({ root_id: root.root_id, process_stopped: true, reconciled: root.root_id !== 'beta' }) });
+      ({ root_id: root.root_id, process_stopped: true, reconciled: root.root_id !== 'alpha' }) });
     assert.equal(nonreconciled.reason_code, 'roots-unreconciled');
     assertUnpaused();
     try {
@@ -346,6 +352,71 @@ async function partialPauseCase() {
       assert.equal(pause().reason_code, 'attempt-evidence-changed');
       assertUnpaused();
     } finally { fs.writeFileSync(primary, 'after\n'); }
+    let acceptedDelta;
+    const ownerFile = path.join(f.a, 'owner-after-join.txt');
+    if (unclaimedDrift) {
+      fs.writeFileSync(ownerFile, 'owner product change\n');
+      assert.equal(pause().reason_code, 'attempt-evidence-changed');
+      assert.equal(pause({ ...live, attestNativePartialChanges: () => true }).reason_code, 'attempt-evidence-changed');
+      assertUnpaused();
+      live = { ...live, attestNativePartialChanges: challenge => {
+        assert.equal(challenge.begin_key, begin.idempotency_key);
+        assert.equal(challenge.receipt_sha256, sha(receiptBytes));
+        assert.deepEqual(challenge.changes.map(({ path, before, after }) => ({ path, before, after })), [
+          { path: 'owner-after-join.txt', before: null, after: sha('owner product change\n') },
+        ]);
+        acceptedDelta = challenge.delta_sha256;
+        return acceptedDelta;
+      } };
+      fs.writeFileSync(primary, 'late claimed change\n');
+      assert.equal(pause().reason_code, 'attempt-evidence-changed');
+      assertUnpaused();
+      fs.writeFileSync(primary, 'after\n');
+      if (process.platform === 'win32') {
+        const held = path.join(f.a, heldPathSpelling.toLowerCase());
+        fs.writeFileSync(held, 'held path\n');
+        try {
+          let requested = false;
+          const refused = pause({ ...live, attestNativePartialChanges: value => {
+            requested = true;
+            return value.delta_sha256;
+          } });
+          assert.equal(refused.reason_code, 'attempt-evidence-changed');
+          assert.equal(requested, false, 'alternate spelling of a held path has no owner delta to attest');
+          assertUnpaused();
+        } finally { fs.unlinkSync(held); }
+      }
+      const svn = (file, ...args) => require('child_process').execFileSync('svn',
+        [...args, '--', file], { cwd: f.a, windowsHide: true, stdio: 'pipe' });
+      svn(primary, 'propset', 'forge:fixture', 'changed');
+      try {
+        assert.equal(pause().reason_code, 'attempt-evidence-changed');
+        assertUnpaused();
+      } finally { svn(primary, 'propdel', 'forge:fixture'); }
+      svn(ownerFile, 'add');
+      try {
+        assert.equal(pause().reason_code, 'attempt-evidence-changed');
+        assertUnpaused();
+      } finally { svn(ownerFile, 'revert'); }
+      assert.equal(fs.readFileSync(ownerFile, 'utf8'), 'owner product change\n');
+      let observedPropertyChange = false;
+      try {
+        const refused = pause({ ...live, attestNativePartialChanges: value => {
+          svn(primary, 'propset', 'forge:fixture', 'changed after census');
+          observedPropertyChange = true;
+          return value.delta_sha256;
+        } });
+        assert.equal(refused.reason_code, 'attempt-evidence-changed');
+        assert.equal(observedPropertyChange, true);
+        assertUnpaused();
+      } finally { if (observedPropertyChange) svn(primary, 'propdel', 'forge:fixture'); }
+      const inspected = delivery.inspectReturnedPartial({
+        request, identity: recovery.requestIdentity(recovery.canonicalRequest(request)), receiptFile: receiptPath,
+        receiptSha: sha(receiptBytes), checkInputs: true,
+        attestUnclaimedChanges: value => live.attestNativePartialChanges({ ...value, begin_key: begin.idempotency_key }),
+      });
+      assert.equal(inspected.result.status, 'partial');
+    }
     const paused = pause();
     assert.equal(paused.lifecycle, 'paused', JSON.stringify(paused));
     assert.deepEqual(paused.snapshot.pending_questions, [resolved, pending]);
@@ -354,6 +425,7 @@ async function partialPauseCase() {
     assert.deepEqual([terminal.phase, terminal.action, terminal.result.status], ['committed', 'pause', 'cancelled']);
     assert.deepEqual([partial.begin_checksum, partial.receipt_sha256, partial.request_sha256, partial.claim_sha256, partial.status],
       [beginChecksum, sha(receiptBytes), recovery.callerRequestHash(request), roots.digest(claimBefore), 'partial']);
+    assert.equal(partial.native_unclaimed_delta_sha256, acceptedDelta);
     assert.equal(lease.observe(f.owner, begin.unit.key).lease, null);
     assert.equal(admit().status, 'begun');
     const inspectPaused = () => controller.inspectPausedAttempt(f.owner, runs.get(f.owner, request.runId), live);
@@ -366,6 +438,13 @@ async function partialPauseCase() {
     });
     assert.throws(() => resumeOwner({ ...live, processProbe: () => 'unknown' }), { code: 'process-not-stopped' });
     assert(fs.readFileSync(runFile).equals(inactiveBytes));
+    if (unclaimedDrift) {
+      fs.appendFileSync(ownerFile, 'another change\n');
+      assert.throws(() => resumeOwner({ ...live, attestNativePartialChanges: value => value.delta_sha256 }),
+        { code: 'attempt-evidence-changed' });
+      assert(fs.readFileSync(runFile).equals(inactiveBytes));
+      fs.writeFileSync(ownerFile, 'owner product change\n');
+    }
     const resumed = resumeOwner();
     assert.equal(resumed.status, 'reactivated');
     assert.deepEqual(resumed.record.write_claim, claimBefore);
@@ -376,7 +455,9 @@ async function partialPauseCase() {
     assert.equal(controller.incompleteUnits(f.owner, begin.milestone).length, 1);
     for (const suffix of ['SUMMARY.md', 'DELIVERY.json'])
       assert(!fs.existsSync(request.planFile.replace('PLAN.md', suffix)));
-    console.log('PASS native SVN partial receipt: stopped and reconciled pause admits owner mutation without completing the task');
+    if (unclaimedDrift) assert.equal(fs.readFileSync(ownerFile, 'utf8'), 'owner product change\n');
+    console.log(unclaimedDrift ? 'PASS native SVN partial: attested outside-claim drift survives pause and remains pinned on resume'
+      : 'PASS native SVN partial receipt: stopped and reconciled pause admits owner mutation without completing the task');
   } finally { f.cleanup(); }
 }
 async function main() {
@@ -389,6 +470,7 @@ async function main() {
   if (process.argv.includes('--auto-gate-only')) return autoGateCase();
   if (process.argv.includes('--bounded-inputs-only')) return boundedInputs();
   if (process.argv.includes('--partial-pause-only')) return partialPauseCase();
+  if (process.argv.includes('--partial-drift-only')) return partialPauseCase({ unclaimedDrift: true });
   leaseRenewalSharedOwner();
   await retainedStderrVerification();
   await retainedStderrVerification({ aggregateOnly: true });
@@ -464,6 +546,7 @@ async function main() {
     console.log('PASS fresh native cloned route and precomposed canonical prompt: one module, root publication and replay'); return;
   }
   await partialPauseCase();
+  await partialPauseCase({ unclaimedDrift: true });
   const bad = fixture();
   try {
     const options = { ...bad.options, invocationOptions: { ...bad.options.invocationOptions,

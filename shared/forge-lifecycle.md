@@ -332,6 +332,15 @@ The live dependency contract is:
   checks the retained manifest, current claim and returned code before pausing.
   The receipt stays in `executed`, the write claim stays held and pending
   questions carry forward. The owner can then use normal plan-mutation admission.
+  For a single SVN root, later modifications or additions of ordinary files
+  outside the claim may survive this pause. The live owner callback
+  `attestNativePartialChanges` must return the exact `delta_sha256` for a
+  independently attributed delta. The controller rechecks the current census,
+  binds that digest in the pause, and requires the same evidence on resume.
+  The retained before/after census still determines the original worker's
+  attribution. Claimed paths are compared using the platform's path identity.
+  The strict SVN baseline, local scheduling and original properties must match,
+  and the current strict code census is remeasured after attestation.
 - `replaySavedResponse` uses the original request's validation/publication path.
   Consumption stays blocked while a candidate requires that path.
 - `captureEntryBaseline` returns `{sha256, roots}` from a fresh verified baseline;

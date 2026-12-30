@@ -592,9 +592,85 @@ function publicationRead(file,maxBytes){
   return observed.buffer;
 }
 
+// Only ordinary SVN files outside the retained claim may carry later changes into a pause.
+function inspectUnclaimedPartialChanges(contract, claim, returned, observed) {
+  const roots = api('forge-code-roots');
+  if (contract.code_roots.length !== 1 || returned.length !== 1 || observed.length !== 1)
+    fail('native-partial-code-changed');
+  const [before] = returned, [after] = observed, [root] = contract.code_roots;
+  if (before.vcs !== 'svn' || after.vcs !== 'svn' || root.vcs !== 'svn'
+      || before.root_id !== root.id || after.root_id !== root.id
+      || before.identity_sha256 !== root.identity_sha256 || after.identity_sha256 !== root.identity_sha256
+      || before.start_sha !== after.start_sha) fail('native-partial-code-changed');
+
+  const census = rows => {
+    const entries = new Map();
+    for (const row of rows) {
+      const key = roots.key(row.path);
+      if (entries.has(key)) fail('native-partial-code-changed');
+      entries.set(key, row);
+    }
+    return entries;
+  };
+  const original = census(before.pre_dirty), current = census(after.pre_dirty);
+  const changes = [];
+  for (const key of [...new Set([...original.keys(), ...current.keys()])].sort()) {
+    const old = original.get(key), now = current.get(key);
+    if (roots.digest(old || null) === roots.digest(now || null)) continue;
+    if (!now || old && old.path !== now.path || !/^[a-f0-9]{64}$/.test(now.hash)
+        || old && !/^[a-f0-9]{64}$/.test(old.hash)) fail('native-partial-code-changed');
+    const entry = roots.resolvePath(contract, { root_id: root.id, path: now.path });
+    const occupied = claim.paths.some(held => {
+      if (held.root_id !== root.id) return false;
+      const heldPath = roots.key(held.path);
+      return roots.covers({ root_id: root.id, path: heldPath }, { root_id: root.id, path: key })
+        || heldPath.startsWith(key + '/');
+    });
+    const stat = fs.lstatSync(entry.absolute);
+    if (occupied || !stat.isFile() || stat.nlink !== 1 || stat.isSymbolicLink()
+        || hash(readInput(entry.absolute)) !== now.hash) fail('native-partial-code-changed');
+    changes.push({ path: entry.path, before: old?.hash ?? null, after: now.hash,
+      before_entry_sha256: old ? roots.digest(old) : null, after_entry_sha256: roots.digest(now) });
+  }
+  if (!changes.length) fail('native-partial-code-changed');
+  return changes;
+}
+
+function capturePartialSvnEvidence(root, observed) {
+  const roots = api('forge-code-roots');
+  const snapshot = api('forge-surgical-reset').captureAttemptSnapshot(root.path);
+  if (snapshot.vcs !== 'svn' || snapshot.start_sha !== observed.start_sha
+      || roots.digest(snapshot.pre_dirty) !== roots.digest(observed.pre_dirty))
+    fail('native-partial-code-changed');
+  return snapshot.svn_state;
+}
+
+function samePartialSvnBaseline(original, current) {
+  const roots = api('forge-code-roots');
+  return original.baseline.fingerprint === current.baseline.fingerprint
+    && roots.digest(original.baseline.local_nodes) === roots.digest(current.baseline.local_nodes);
+}
+
+function assertPartialSvnMetadata(original, current) {
+  const roots = api('forge-code-roots');
+  if (!api('forge-vcs').validateSvnStrictSnapshot(original)
+      || original.coverage.scope !== 'all-local-descendants'
+      || !samePartialSvnBaseline(original, current))
+    fail('native-partial-code-changed');
+  // The executed receipt records content. Require the original property bytes
+  // for the drift exception because an older result cannot prove later props.
+  const empty = hash('[]');
+  const properties = snapshot => snapshot.entries
+    .filter(entry => entry.properties_hash !== empty)
+    .map(entry => [roots.key(entry.path), entry.properties_hash]).sort((a, b) => a[0].localeCompare(b[0]));
+  if (roots.digest(properties(original)) !== roots.digest(properties(current)))
+    fail('native-partial-code-changed');
+}
+
 // The controller supplies the original BEGIN-bound request and freshly reconciles
 // the stopped writer. This checks its returned evidence without running verification.
-function inspectReturnedPartial({ request, identity, receiptFile, receiptSha, checkInputs, reactivatingOwner }) {
+function inspectReturnedPartial({ request, identity, receiptFile, receiptSha, checkInputs, reactivatingOwner,
+  attestUnclaimedChanges }) {
   const roots = api('forge-code-roots');
   const execution = api('forge-task-execution');
   const recovery = api('forge-attempt-recovery');
@@ -642,10 +718,28 @@ function inspectReturnedPartial({ request, identity, receiptFile, receiptSha, ch
         || roots.digest(roots.validatePlan(plan.toString('utf8'), contract).writes) !== roots.digest(writes))
       fail('native-partial-input-changed');
   }
-  if (roots.digest(execution.replayState(request.cwd, contract)) !== roots.digest(receipt.code_state))
-    fail('native-partial-code-changed');
-  // Verify only attribution and claimed paths from the original baseline.
-  execution.verifyResult(request.cwd, manifest.prepared, receipt.result);
+  const currentState = execution.replayState(request.cwd, contract);
+  if (roots.digest(currentState) !== roots.digest(receipt.code_state)) {
+    if (typeof attestUnclaimedChanges !== 'function') fail('native-partial-code-changed');
+    const changes = inspectUnclaimedPartialChanges(contract, claim, receipt.code_state, currentState);
+    const root = contract.code_roots[0];
+    const current = capturePartialSvnEvidence(root, currentState[0]);
+    assertPartialSvnMetadata(readSnapshotSvnState(resultFile, manifest.prepared.snapshots[0]), current);
+    const codeEvidence = execution.svnCodeEvidence(root, current);
+    // Validate original worker attribution before considering the later delta.
+    execution.verifyRetainedPartialResult(request.cwd, manifest.prepared, receipt.result, receipt.code_state[0]);
+    const challenge = { root_id: contract.primary_root_id, receipt_sha256: receiptSha,
+      claim_sha256: roots.digest(claim), changes };
+    const digest = roots.digest(challenge);
+    if (attestUnclaimedChanges({ ...structuredClone(challenge), delta_sha256: digest }) !== digest)
+      fail('native-partial-unclaimed-unattested');
+    const recheck = capturePartialSvnEvidence(root, currentState[0]);
+    if (!samePartialSvnBaseline(current, recheck)
+        || roots.digest(execution.svnCodeEvidence(root, recheck)) !== roots.digest(codeEvidence))
+      fail('native-partial-code-changed');
+  } else {
+    execution.verifyResult(request.cwd, manifest.prepared, receipt.result);
+  }
   if (hash(read(manifestFile)) !== receipt.manifest_sha256 || hash(read(receiptFile)) !== receiptSha)
     fail('native-partial-evidence-changed');
   return receipt;
