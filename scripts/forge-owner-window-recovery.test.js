@@ -5,6 +5,97 @@ const lab=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'forge-win
 const put=(p,s)=>{fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,s);};
 const command=(bin,args,cwd)=>{const r=cp.spawnSync(bin,args,{cwd,encoding:'utf8',windowsHide:true});assert.equal(r.status,0,r.stderr);return r.stdout;};
 const actor=(host,name)=>{process.env.CODEX_THREAD_ID=name;process.env.FORGE_CLAUDE_OWNER_SESSION_ID=name;process.env.FORGE_CLAUDE_OWNER_SOURCE='claude-sessionstart-env-v1';};
+
+async function recoverNestedSvnPlan() {
+ const svn = require('./forge-code-roots.test');
+ const checkout = svn.checkout(path.join(lab, 'nested-svn'), 'svn');
+ const owner = path.join(checkout, 'widget');
+ fs.mkdirSync(path.join(owner, '.gsd'), { recursive: true });
+ svn.command('svn', ['add', '--depth', 'empty', 'widget'], checkout);
+ svn.command('svn', ['commit', '-m', 'fixture widget', 'widget'], checkout);
+ owners.push(owner);
+ const host = 'codex', taskId = 'T-20261230211000-nested-svn';
+ actor(host, 'nested-svn-plan-owner');
+ const session = runs.observeHostSession(host).sessionId;
+ runs.add(owner, { id: taskId, kind: 'task', session_id: session, host_runtime: host });
+ windows.ensureTask(owner, taskId);
+ const request = { schema_version: 1, scope: 'standalone-task', phase: 'plan', taskId, cwd: owner,
+   contextRoot: owner, hostRuntime: host, workflowId: taskId, dispatchId: 'svn-preflight-rejection', resultFile: path.join(lab, 'svn-result.json') };
+ const prep = require('./forge-task-preparation');
+ const fingerprint = prep.preparationRequestFingerprint(prep.validateRequest(request));
+ const artifact = prep.requiredArtifact(request);
+ const binding = { kind: 'artifact-preparation', coordination: 'observed-host-session-v1', task_id: taskId,
+   dispatch_id: request.dispatchId, request_sha256: fingerprint, host_runtime: host, host_session_sha256: roots.digest(session) };
+ const bindingFile = path.join(lab, 'nested-svn-binding.json');
+ put(bindingFile, JSON.stringify(binding));
+ const coordinator = Number(command(process.execPath, ['-e',
+   `require(process.argv[1]).open(process.argv[2],JSON.parse(require('fs').readFileSync(process.argv[3])));console.log(process.pid)`,
+   path.join(__dirname,'forge-owner-transport-window.js'), owner, bindingFile], owner));
+ const sidecar = cp.spawn(process.execPath, ['-e', 'process.stdin.resume();'], { stdio: ['pipe','ignore','ignore'], windowsHide: true });
+ let sidecarJoined = false;
+ const joined = new Promise(resolve => sidecar.once('close', code => { sidecarJoined = code === 0; resolve(code); }));
+ children.push({writer:sidecar,joined});
+ const plan = [
+  '---', 'tier: standard', 'effort: medium', 'depends: []', 'writes: [widget.js]', 'expected_output: [widget.js]',
+  'must_haves:', '  truths: [Widget draws]', '  artifacts: []', '  key_links: []', '---',
+  '## Steps', 'Draw.', '## Must-Haves', 'Draws.', '## Standards', 'Reuse.', '## Files to Change', 'widget.js', '',
+ ].join('\n');
+ assert.deepEqual(prep.inspectPhaseContent('plan', taskId, plan), {ok:true});
+ const returned = {status:'done', summary:'fixture', questions:[], artifacts:[{path:artifact,content:plan}]};
+ const requestHash = 'a'.repeat(64);
+ const surface = require('./forge-task-execution').protectedSnapshot(owner);
+ const receipt = {phase:'failed', dispatch_id:request.dispatchId, request_fingerprint:fingerprint,
+   route:{worker_mode:'sidecar', resolved_worker_engine:'claude', host_runtime:host},
+   before_state:{[artifact]:null}, preparation_surface:surface,
+   final_evidence:{stage:'returned',provider_called:true,transport:'claude-cli',scope:request.scope,phase:'plan',unit_type:'plan-milestone',
+     dispatch_id:request.dispatchId,host,worker:'claude',request:{sha256:requestHash}},
+   saved_candidate:{sha256:roots.digest(returned),result:returned,plan_sha256:null},
+   failure:{reason_code:'root-checkout-required',provider_called:true,recovery:'operator-required'}};
+ const receiptFile = request.resultFile + '.receipt.json';
+ const writeReceipt = value => put(receiptFile, JSON.stringify(value));
+ writeReceipt(receipt);
+ const snapshot = () => api.capture({owner,request});
+ assert.equal(snapshot().scope.measurement_profile, 'nested-svn-plan-rejection-v1');
+ assert.equal(snapshot().scope.code_states[0].path, fs.realpathSync.native(checkout));
+ const expected = snapshot().observation_sha256;
+ const adapter = (override = {}) => doctor.createOwnerRecoveryAdapter({hostRuntime:host,
+   observeWriters: challenge => ({
+     coverage_complete:true, previous_session_sha256:challenge.scope.previous_host_session_sha256,
+     joined:sidecarJoined, possible_writers: sidecarJoined ? 0 : 1,
+     writers:[{state:sidecarJoined ? 'joined' : 'active', reference:'fixture child close callback'}],
+     previous_coordinator:{ ...challenge.previous_coordinator,pid:coordinator,state:'joined',reference:'fixture coordinator synchronously joined' },
+     closed_sidecar:{ state:'joined',pid:sidecar.pid,dispatch_id:request.dispatchId,returned_request_sha256:requestHash,reference:'fixture sidecar close' },
+     reference:'fixture process family observed', ...override,
+   }),
+   reconcile:()=>({reconciled:true,reference:'fixture SVN and owner measurements compared'}),
+ });
+ await assert.rejects(api.recover({owner,request,expected,adapter:adapter()}), /owner-window-writer-unproven/);
+ sidecar.stdin.end();
+ assert.equal(await joined, 0);
+ await assert.rejects(api.recover({owner,request,expected,adapter:adapter({closed_sidecar:null})}), /owner-window-writer-unproven/);
+ for (const pid of [coordinator, process.pid]) {
+   const closed_sidecar = { state:'joined', pid, dispatch_id:request.dispatchId,
+     returned_request_sha256:requestHash, reference:'invalid joined PID' };
+   await assert.rejects(api.recover({owner,request,expected,adapter:adapter({closed_sidecar})}), /owner-window-writer-unproven/);
+ }
+ writeReceipt({...receipt,saved_candidate:{...receipt.saved_candidate,sha256:'0'.repeat(64)}});
+ assert.throws(snapshot, /root-checkout-required/);
+ writeReceipt(receipt);
+ put(path.join(owner,'.gsd','foreign-edit.txt'),'foreign');
+ assert.throws(snapshot, /owner-window-surface-drift/);
+ fs.unlinkSync(path.join(owner,'.gsd','foreign-edit.txt'));
+ assert.equal(snapshot().observation_sha256, expected);
+ const result = await api.recover({owner,request,expected,adapter:adapter()});
+ assert.equal(result.recovered,true);
+ const audit = JSON.parse(fs.readFileSync(result.audit_file, 'utf8'));
+ assert.deepEqual(audit.closed_sidecar, { pid:sidecar.pid, dispatch_id:request.dispatchId, returned_request_sha256:requestHash });
+ assert.equal(windows.observed(owner),null);
+ assert.equal(fs.readFileSync(receiptFile,'utf8'),JSON.stringify(receipt));
+ assert.equal(fs.existsSync(path.join(owner,artifact)),false);
+ assert.equal(runs.get(owner,taskId).session_id,session);
+ assert.deepEqual(require('./forge-task-execution').protectedSnapshot(owner),surface);
+}
+
 (async()=>{
  for(const host of ['codex','claude']){
   const owner=path.join(lab,host,'owner'),code=path.join(lab,host,'code');
@@ -140,6 +231,7 @@ const actor=(host,name)=>{process.env.CODEX_THREAD_ID=name;process.env.FORGE_CLA
  assert.equal(recoveryAudit.scope.rejected_terminal.close_sha256,closed.close_sha256);
  assert.deepEqual(JSON.parse(fs.readFileSync(rejectedFile)),rejectedReceipt);assert(!fs.existsSync(path.join(owner,artifact)));
  assert.deepEqual(require('./forge-task-execution').protectedSnapshot(owner),surface);
+ await recoverNestedSvnPlan();
  console.log('PASS real orphan custody across both hosts and same-session rejected read-only plan custody');
 })().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{
  for(const child of children)child.writer.stdin.end();await Promise.all(children.map(child=>child.joined));

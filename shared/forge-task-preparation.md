@@ -170,6 +170,12 @@ adapter. Required unanswered decisions remain pending.
 
 O caller passa execution_contract v2 completo em todas as fases. preflightPlan mede raízes e valida o PLAN inteiro, resolve execute-task e verifica sua capability (incluindo invocação nativa observada), antes de publicar ready. O receipt guarda plan_contract com hashes do plano, raízes e capability; a execução revalida estes fatos e o claim atual. Contrato legado single-root mantém paths relativos; normalização de absolutos é explícita e devolve mapping e hashes.
 
+Um plano novo com raiz implícita passa pela medição do checkout antes da resolução
+da rota e da chamada ao provedor. Quando o owner é um pacote dentro de uma cópia
+SVN, use a raiz física da cópia no `cwd` e no `execution_contract` e mantenha o
+pacote no `contextRoot`. Os caminhos graváveis no plano são relativos à raiz do
+contrato. O readback de tentativas existentes mantém a identidade original.
+
 Perguntas são objetos com id estável e question. Continuation carrega answers: [{id, answer}], from_dispatch_id e result_file originais; respostas parciais persistem em .questions.json externo, vinculadas ao receipt original. Strings antigas de pergunta ganham ID determinístico; respostas antigas sem ID devem ser reenviadas com os IDs exibidos, nunca adivinhadas. Pending impede publicação done e novas ações dependentes. Para falhas, use forge-attempt-recovery.js --preparation recovery-request.json conforme shared/forge-bidirectional-sidecar.md; não recomece preparação nem invente novo consentimento.
 
 Transport question entries accept legacy strings or strict `{id, question}` objects (no extra fields). Preparation retains the existing limits: 32 questions, 16 KiB UTF-8 per entry (the full serialized object, including ID), 64 KiB summary and the aggregate payload bound. Receipts keep original `input_pending_questions` separate from accumulated `pending_questions`, so replay preserves the request fingerprint.

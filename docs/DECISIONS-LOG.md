@@ -1394,3 +1394,10 @@ The original lease identity and publisher binding must be current before moving 
 A stopped single-root native task can be paused after the owner attests an exact set of newly added or modified ordinary SVN files outside the original write claim. The controller validates the returned receipt against its original census, verifies the current claimed bytes and SVN revision range, remembers the attested delta in the pause and demands the same delta at resume. Unattributed changes, claimed drift and changed baselines remain closed.
 
 An unenrolled slice may amend writes when its owner mutation history already admits an identical, strict graph. The mutation keeps the original slice unenrolled and maintains a checked semantic anchor. A historical slice with no such admission still cannot use this path.
+
+
+## 2026-12-30 - Reconcile a rejected standalone plan from a nested SVN owner (#689)
+
+Fresh standalone plan preparation validates its implicit checkout before routing. Nested SVN owners supply an explicit checkout contract and keep their own task metadata root.
+
+A historical sidecar plan rejected during publication can release its owner window after independent observation of the original writers and reconciliation of the enclosing SVN checkout and protected owner state. The original request, receipt and saved candidate stay available. A new plan attempt uses a valid checkout contract and goes through the normal planning gate.
